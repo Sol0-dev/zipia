@@ -86,6 +86,7 @@ from zipia_discovery import (
     assess_anomalies,
     browser_xss_oracle,
     build_novelty_scorer,
+    build_graph_html,
     build_state_graph,
     decide_escalation,
     dom_xss_oracle,
@@ -97,6 +98,7 @@ from zipia_discovery import (
     race_oracle,
     save_state_graph,
     second_order_oracle,
+    start_graph_server,
     synthetic_novel_payloads,
     timing_oracle,
 )
@@ -438,6 +440,8 @@ def _colorize_line(line: str) -> str:
         code = _C_GREEN
     elif stripped.startswith(":: Evidence") or stripped.startswith(":: Tokens") or stripped.startswith(":: Telemetry"):
         code = _C_VIOLET
+    elif stripped.startswith(":: Graph"):
+        code = _C_ROSE
     elif stripped.startswith(":: Report") or stripped.startswith(":: Formats") or stripped.startswith(":: Artifacts"):
         code = _C_SKY
     elif stripped.startswith("::"):
@@ -4258,6 +4262,69 @@ def run_fuzz(args: argparse.Namespace) -> int:
     print(f":: Output : {args.output}", file=sys.stderr)
     if args.verbose:
         print(":: Mode   : VERBOSE :: color ON :: buckled up for endpoint mapping -> multi-target fuzzing -> deep analysis", file=sys.stderr)
+
+    graph_html_path = os.path.join(args.output, "graph.html")
+    graph_json_path = os.path.join(args.output, "graph.json")
+    graph_server: Optional[Dict[str, Any]] = None
+
+    def write_graph_files(graph: Dict[str, Any], generated_at: Optional[str] = None) -> None:
+        now = generated_at or dt.datetime.now(dt.timezone.utc).isoformat()
+        payload = {
+            "nodes": graph.get("nodes") or [],
+            "edges": graph.get("edges") or [],
+            "summary": graph.get("summary") or {},
+            "sequences": graph.get("sequences") or [],
+            "target": tmpl.url,
+            "version": TOOL_VERSION,
+            "generated_at": now,
+            "live": True,
+        }
+        with open(graph_json_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        html_text = build_graph_html(
+            graph,
+            target_url=tmpl.url,
+            version=f"v{TOOL_VERSION}",
+            generated_at=now,
+            live=True,
+        )
+        with open(graph_html_path, "w", encoding="utf-8") as fh:
+            fh.write(html_text)
+
+    def update_live_graph(
+        *,
+        identities: Optional[List[Dict[str, Any]]] = None,
+        baseline_d: Optional[Dict[str, Any]] = None,
+        enriched: Optional[List[Dict[str, Any]]] = None,
+        findings_d: Optional[List[Dict[str, Any]]] = None,
+        authz_d: Optional[Dict[str, Any]] = None,
+        feedback: Optional[List[Dict[str, Any]]] = None,
+        rounds: Optional[List[Dict[str, Any]]] = None,
+        surface_map: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        graph = build_state_graph(
+            tmpl.url,
+            tmpl.keyword,
+            identities or [],
+            baseline_d or {"status": None, "length": None},
+            enriched or [],
+            findings_d or [],
+            authz_d,
+            feedback or [],
+            rounds or [],
+            surface_map=surface_map,
+        )
+        write_graph_files(graph)
+        return graph
+
+    # Start the live graph immediately when Zipia starts.
+    try:
+        update_live_graph()
+        graph_server = start_graph_server(args.output)
+        print(f":: Graph  : live at {graph_server['url']} (saved at {graph_html_path})", file=sys.stderr)
+    except Exception as exc:
+        warnings.append(f"live graph server unavailable: {sanitize_error_message(exc)}")
+        print(f":: Graph  : saved at {graph_html_path}", file=sys.stderr)
     print(
         f":: Stages : auth -> map -> baseline -> payload-plan -> fuzz x{args.rounds} -> "
         f"analyze/adapt -> " + ("authz -> " if args.authz else "") + "report",
@@ -4444,6 +4511,10 @@ def run_fuzz(args: argparse.Namespace) -> int:
         warnings.append(msg)
     target_by_id: Dict[str, FuzzTarget] = {t.id: t for t in targets}
     fuzz_url_mode = bool(tmpl.fuzz_in_url() or any(t.template.fuzz_in_url() for t in targets))
+    update_live_graph(
+        identities=identities_public(primary, secondary),
+        surface_map=endpoint_map,
+    )
 
     print(":: Stage  : 3/7 baseline characterisation", file=sys.stderr)
     baseline = probe_baseline(tmpl, primary, base_cookie, args.timeout, verify_tls)
@@ -4489,6 +4560,12 @@ def run_fuzz(args: argparse.Namespace) -> int:
     timings["pairwise"] = round(time.monotonic() - pairwise_started, 3)
 
     pub_ids = identities_public(primary, secondary)
+    update_live_graph(
+        identities=pub_ids,
+        baseline_d=baseline,
+        enriched=pairwise_hits,
+        surface_map=endpoint_map,
+    )
     base_extra: Dict[str, Any] = {}
     if user_prompt:
         base_extra["user_instruction"] = user_prompt[:600]
@@ -4598,6 +4675,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
     analysis_ok_rounds = 0
     all_enriched: List[Dict[str, Any]] = []
     all_feedback: List[Dict[str, Any]] = []
+    authz_report: Optional[Dict[str, Any]] = None
     feedbacks_by_round: Dict[int, List[Dict[str, Any]]] = {}
     escalation_events: List[Dict[str, Any]] = []
     mutation_lineage: List[Dict[str, Any]] = []
@@ -5096,6 +5174,16 @@ def run_fuzz(args: argparse.Namespace) -> int:
             f"leads={len(leads)} (+{round_leads_added}) deterministic_promotions={deterministic_added}",
             file=sys.stderr,
         )
+        update_live_graph(
+            identities=pub_ids,
+            baseline_d=baseline,
+            enriched=all_enriched,
+            findings_d=findings,
+            authz_d=authz_report,
+            feedback=all_feedback,
+            rounds=round_reports,
+            surface_map=endpoint_map,
+        )
         if args.verbose:
             for f in findings:
                 print(
@@ -5235,7 +5323,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
     # ------------------------------------------------------------------
     print(":: Stage  : 4/6 post-fuzzing checks (authorization/framework)", file=sys.stderr)
     args._framework_selection = selection
-    authz_report: Optional[Dict[str, Any]] = None
+    authz_report = None
     if args.authz and not baseline_failed:
         if not (primary.authenticated or (secondary and secondary.authenticated)):
             print(
@@ -5341,6 +5429,9 @@ def run_fuzz(args: argparse.Namespace) -> int:
     )
     state_graph_path = os.path.join(dirs["hits"], "state_graph.json")
     save_state_graph(state_graph_path, state_graph)
+    write_graph_files(state_graph)
+    if graph_server is not None:
+        print(f":: Graph  : live at {graph_server['url']} (final snapshot at {graph_html_path})", file=sys.stderr)
     sg_summary = state_graph.get("summary") or {}
     print(
         f"[state] graph nodes={sg_summary.get('nodes', 0)} edges={sg_summary.get('edges', 0)} "
@@ -5613,6 +5704,8 @@ def run_fuzz(args: argparse.Namespace) -> int:
         "state_graph": {
             "summary": sg_summary,
             "artifact": "hits/state_graph.json",
+            "html_artifact": "graph.html",
+            "graph_json": "graph.json",
         },
         "surface_map": surface_map_report,
         "mapping": mapping_metrics,
@@ -5752,6 +5845,8 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "oracles_dir": dirs.get("oracles"),
             "oracle_results": os.path.join(dirs["oracles"], "oracles_results.json") if dirs.get("oracles") else None,
             "state_graph": state_graph_path,
+            "graph_html": graph_html_path,
+            "graph_json": graph_json_path,
             "surface_map": surface_map_path,
             "endpoint_map": endpoint_map_path,
             "oast_dir": (oast_preview or {}).get("artifacts", {}).get("dir") if oast_preview else None,
@@ -7049,6 +7144,7 @@ def write_markdown_report(path: str, report: Dict[str, Any]) -> None:
         lines.append("- `oast/` - interactsh probes, raw interactions, redacted client logs, `oast_results.json`")
     lines.append("- `oracles/` - verification oracle checks and results (`oracles_results.json`)")
     lines.append("- `hits/state_graph.json` - stateful endpoint/identity/resource/sequence graph and `feedback_round*.json`")
+    lines.append("- `graph.html` + `graph.json` - live interactive exploration graph (updates while Zipia runs)")
     lines.append("- `findings/` - confirmed `findings.json` and unconfirmed `leads.json`")
     lines.append("")
     refs = report.get("references") or []
@@ -8292,6 +8388,7 @@ Good to know:
   - Mapping runs automatically first (URLs, endpoints, URL parameters, parameters, custom headers), feeds the AI coverage intake, then fuzzing begins.
   - Deep discovery (novelty, feedback, oracles, state graph) is ON by default.
   - Reports: report.md, report.json, report.html and report.pdf in the output folder.
+  - Live graph starts automatically: open the Graph URL printed at run start (also saved as graph.html).
   - Recon map inventory: URLs, endpoints, URL parameters, all parameters, custom headers.
   - Saved to hits/surface_map.json and given to the AI first for coverage.
   - Need wordlists, OWASP modes, SSRF, cookies or tuning flags? See all flags:

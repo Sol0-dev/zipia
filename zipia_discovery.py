@@ -22,6 +22,7 @@ without a positive, correlatable observation.
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import math
 import os
@@ -1442,4 +1443,643 @@ def second_order_oracle(
             if confirmed
             else "marker not observed on follow-up endpoints"
         ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Live exploration graph visualization
+# ---------------------------------------------------------------------------
+def build_graph_html(
+    graph: Dict[str, Any],
+    *,
+    target_url: str = "",
+    version: str = "",
+    generated_at: str = "",
+    live: bool = True,
+) -> str:
+    """Render a polished, self-contained interactive HTML graph for Zipia.
+
+    When served by Zipia's live graph server, the page polls graph.json every
+    second and updates in real time. The latest snapshot is also embedded so the
+    file remains viewable after the run finishes or when opened directly.
+    """
+    nodes = []
+    for raw in (graph or {}).get("nodes") or []:
+        if not isinstance(raw, dict):
+            continue
+        nid = str(raw.get("id") or "")
+        if not nid:
+            continue
+        extra = {
+            k: v
+            for k, v in raw.items()
+            if k not in ("id", "type", "label")
+            and not isinstance(v, (dict, list))
+        }
+        tags = raw.get("risk_tags") or raw.get("tags") or []
+        nodes.append(
+            {
+                "id": nid,
+                "type": str(raw.get("type") or "node"),
+                "label": str(raw.get("label") or nid)[:240],
+                "risk_tags": [str(t) for t in (tags or [])][:8],
+                "extra": extra,
+            }
+        )
+    edges = []
+    for raw in (graph or {}).get("edges") or []:
+        if not isinstance(raw, dict):
+            continue
+        src = str(raw.get("from") or "")
+        dst = str(raw.get("to") or "")
+        if not src or not dst:
+            continue
+        edges.append(
+            {
+                "from": src,
+                "to": dst,
+                "type": str(raw.get("type") or "edge"),
+                "label": str(raw.get("label") or raw.get("type") or "")[:160],
+            }
+        )
+    payload = {
+        "nodes": nodes,
+        "edges": edges,
+        "summary": (graph or {}).get("summary") or {},
+        "sequences": (graph or {}).get("sequences") or [],
+        "target": target_url,
+        "version": version,
+        "generated_at": generated_at,
+        "live": bool(live),
+    }
+    data_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    safe_target = html.escape(target_url or "target")
+    safe_version = html.escape(version or "")
+    safe_time = html.escape(generated_at or "")
+    template = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zipia Graph - __TARGET__</title>
+<style>
+  :root {
+    --bg: #f3f6fb; --panel: #ffffff; --panel-2: #f8fafc; --ink: #0f172a;
+    --muted: #64748b; --line: #e2e8f0; --line-strong: #cbd5e1;
+    --accent: #4f46e5; --accent-2: #0ea5e9; --good: #16a34a;
+    --shadow: 0 10px 30px rgba(15, 23, 42, .08);
+    --shadow-soft: 0 2px 8px rgba(15, 23, 42, .05);
+    --radius: 16px; --radius-sm: 12px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b1220; --panel: #0f172a; --panel-2: #111c31; --ink: #e2e8f0;
+      --muted: #94a3b8; --line: #1e293b; --line-strong: #334155;
+      --shadow: 0 12px 34px rgba(0, 0, 0, .38);
+      --shadow-soft: 0 2px 8px rgba(0, 0, 0, .22);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--ink); overflow: hidden; }
+  button, input { font: inherit; }
+  header { height: 64px; padding: 0 18px; background: var(--panel); border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 14px; position: relative; z-index: 10; }
+  .brand-mark { width: 34px; height: 34px; border-radius: 11px; background: linear-gradient(135deg, #4f46e5, #0ea5e9); color: #fff; display: grid; place-items: center; font-weight: 800; font-size: 15px; box-shadow: 0 6px 16px rgba(79, 70, 229, .28); flex: none; }
+  .brand-text { display: flex; flex-direction: column; line-height: 1.15; }
+  .brand-text strong { font-size: 15px; letter-spacing: -.01em; }
+  .brand-text span { font-size: 11px; color: var(--muted); }
+  .target-chip { flex: 1; min-width: 0; max-width: 520px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 999px; padding: 7px 13px; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .header-spacer { flex: 1; }
+  .stat-chip, .live-chip { display: inline-flex; align-items: center; gap: 7px; border-radius: 999px; padding: 7px 12px; font-size: 12px; font-weight: 650; background: var(--panel-2); border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .live-chip { color: #15803d; }
+  .live-dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 4px rgba(34, 197, 94, .14); animation: pulse 1.8s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  .menu-btn { display: none; width: 36px; height: 36px; border: 1px solid var(--line); background: var(--panel); border-radius: 10px; cursor: pointer; color: var(--ink); align-items: center; justify-content: center; }
+  .shell { height: calc(100% - 64px); display: grid; grid-template-columns: 292px minmax(0, 1fr); }
+  aside { background: var(--panel); border-right: 1px solid var(--line); padding: 16px; display: flex; flex-direction: column; gap: 16px; overflow: auto; z-index: 8; }
+  aside h3 { margin: 0 0 8px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+  .search-wrap { position: relative; }
+  .search-wrap svg { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; }
+  .search { width: 100%; padding: 10px 12px 10px 34px; border-radius: 11px; border: 1px solid var(--line); background: var(--panel-2); color: var(--ink); font-size: 12.5px; outline: none; transition: border-color .15s, box-shadow .15s; }
+  .search:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(79, 70, 229, .14); }
+  .filter-list { display: flex; flex-direction: column; gap: 6px; }
+  .filter-btn { width: 100%; display: flex; align-items: center; gap: 9px; border: 1px solid transparent; background: transparent; color: var(--ink); border-radius: 10px; padding: 8px 9px; cursor: pointer; font-size: 12.5px; text-align: left; transition: background .12s, border-color .12s, opacity .12s; }
+  .filter-btn:hover { background: var(--panel-2); border-color: var(--line); }
+  .filter-btn.off { opacity: .38; }
+  .dot { width: 10px; height: 10px; border-radius: 4px; flex: none; }
+  .filter-btn .count { margin-left: auto; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .edge-key { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--muted); padding: 3px 0; }
+  .edge-key .line { width: 22px; height: 3px; border-radius: 2px; flex: none; }
+  .edge-key .count { margin-left: auto; font-variant-numeric: tabular-nums; }
+  .side-card { background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; font-size: 11.5px; color: var(--muted); line-height: 1.55; }
+  .side-card strong { color: var(--ink); }
+  .sidebar-footer { margin-top: auto; }
+  main { position: relative; min-width: 0; min-height: 0; overflow: hidden; background: radial-gradient(circle at 1px 1px, var(--line-strong) 1px, transparent 0) 0 0 / 24px 24px; }
+  #canvas { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+  #canvas.dragging { cursor: grabbing; }
+  .toolbar { position: absolute; left: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 7px; z-index: 4; }
+  .toolbar button { width: 38px; height: 38px; border-radius: 11px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); font-weight: 750; cursor: pointer; box-shadow: var(--shadow-soft); transition: transform .1s, border-color .12s; }
+  .toolbar button:hover { border-color: var(--line-strong); transform: translateY(-1px); }
+  .toolbar button:focus-visible, .filter-btn:focus-visible, .search:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .hud-hint { position: absolute; left: 66px; bottom: 18px; z-index: 4; font-size: 11px; color: var(--muted); background: color-mix(in srgb, var(--panel) 85%, transparent); border: 1px solid var(--line); padding: 7px 11px; border-radius: 999px; backdrop-filter: blur(8px); }
+  .minimap { position: absolute; right: 16px; bottom: 16px; width: 190px; height: 124px; background: color-mix(in srgb, var(--panel) 88%, transparent); border: 1px solid var(--line); border-radius: 13px; box-shadow: var(--shadow-soft); padding: 7px; z-index: 4; backdrop-filter: blur(8px); }
+  .minimap svg { width: 100%; height: 100%; display: block; border-radius: 8px; background: color-mix(in srgb, var(--panel-2) 70%, transparent); cursor: crosshair; }
+  .inspector { position: absolute; top: 16px; right: 16px; width: min(360px, calc(100% - 32px)); max-height: calc(100% - 170px); background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); padding: 16px; z-index: 6; transform: translateX(calc(100% + 26px)); transition: transform .22s ease; display: flex; flex-direction: column; gap: 12px; }
+  .inspector.open { transform: translateX(0); }
+  .inspector-head { display: flex; align-items: flex-start; gap: 10px; }
+  .inspector-head .badge-dot { width: 12px; height: 12px; border-radius: 4px; margin-top: 3px; flex: none; }
+  .inspector-head h4 { margin: 0; font-size: 13.5px; line-height: 1.35; word-break: break-word; }
+  .inspector-head small { display: block; color: var(--muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em; margin-top: 2px; }
+  .icon-btn { border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 18px; line-height: 1; padding: 2px 4px; border-radius: 8px; margin-left: auto; }
+  .icon-btn:hover { background: var(--panel-2); color: var(--ink); }
+  .inspector-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+  .tag { font-size: 10.5px; font-weight: 650; padding: 4px 8px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); color: var(--muted); }
+  .kv-grid { display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 6px 10px; font-size: 11.5px; }
+  .kv-grid dt { color: var(--muted); }
+  .kv-grid dd { margin: 0; color: var(--ink); word-break: break-word; }
+  .json-box { margin: 0; padding: 10px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--line); font-size: 10.5px; line-height: 1.5; max-height: 190px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: var(--muted); }
+  .empty-state { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; flex-direction: column; gap: 8px; color: var(--muted); pointer-events: none; }
+  .empty-state.show { display: flex; }
+  .empty-state strong { color: var(--ink); font-size: 14px; }
+  .empty-state span { font-size: 12px; }
+  .node-card { width: 100%; height: 100%; border-radius: 13px; background: var(--panel); border: 1px solid var(--line); box-shadow: 0 3px 10px rgba(15, 23, 42, .07); padding: 8px 10px 7px 14px; position: relative; overflow: hidden; cursor: pointer; transition: border-color .12s, box-shadow .12s, transform .12s; }
+  .node-card:hover { border-color: var(--line-strong); box-shadow: 0 7px 18px rgba(15, 23, 42, .11); }
+  .node-card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(79, 70, 229, .18), 0 7px 18px rgba(15, 23, 42, .12); }
+  .node-accent { position: absolute; left: 0; top: 0; bottom: 0; width: 5px; }
+  .node-head { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
+  .node-cat { font-size: 9px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  .node-risk { margin-left: auto; font-size: 9px; font-weight: 750; padding: 2px 6px; border-radius: 999px; background: var(--panel-2); color: var(--muted); border: 1px solid var(--line); }
+  .node-title { font-size: 11.5px; font-weight: 650; line-height: 1.3; color: var(--ink); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+  .node-tags { display: flex; gap: 4px; margin-top: 5px; overflow: hidden; white-space: nowrap; }
+  .node-tag { font-size: 8.5px; font-weight: 650; color: var(--muted); background: var(--panel-2); border: 1px solid var(--line); border-radius: 999px; padding: 1px 5px; }
+  .edge-path { fill: none; stroke-width: 1.8; opacity: .62; transition: opacity .12s, stroke-width .12s; }
+  .edge-group:hover .edge-path { opacity: 1; stroke-width: 2.6; }
+  .edge-label { font-size: 8.5px; fill: var(--muted); paint-order: stroke; stroke: var(--bg); stroke-width: 3.5px; stroke-linejoin: round; opacity: 0; transition: opacity .12s; pointer-events: none; }
+  .edge-group:hover .edge-label { opacity: 1; }
+  .node-group, .edge-group { transition: opacity .15s; }
+  .dimmed { opacity: .1 !important; pointer-events: none; }
+  .hidden { display: none !important; }
+  .scrim { display: none; }
+  @media (max-width: 900px) {
+    .shell { grid-template-columns: minmax(0, 1fr); }
+    aside { position: absolute; left: 0; top: 64px; bottom: 0; width: min(300px, 86vw); transform: translateX(-105%); transition: transform .2s ease; box-shadow: var(--shadow); }
+    aside.open { transform: translateX(0); }
+    .scrim.show { display: block; position: fixed; inset: 64px 0 0; background: rgba(15, 23, 42, .28); z-index: 7; }
+    .menu-btn { display: inline-flex; }
+    .target-chip { display: none; }
+    .stat-chip { display: none; }
+    .hud-hint { display: none; }
+    .minimap { width: 132px; height: 90px; }
+    .inspector { top: auto; bottom: 12px; left: 12px; right: 12px; width: auto; max-height: 48vh; transform: translateY(calc(100% + 24px)); }
+    .inspector.open { transform: translateY(0); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <button class="menu-btn" id="menu-btn" aria-label="Toggle filters">&#9776;</button>
+  <div class="brand-mark">Z</div>
+  <div class="brand-text"><strong>Zipia Graph</strong><span>Live recon, coverage and findings map</span></div>
+  <div class="target-chip" title="__TARGET__">__TARGET__</div>
+  <div class="header-spacer"></div>
+  <span class="stat-chip" id="stats-pill">0 nodes</span>
+  <span class="live-chip"><span class="live-dot"></span><span id="live-label">LIVE</span></span>
+</header>
+<div class="shell">
+  <aside id="sidebar">
+    <div>
+      <h3>Search</h3>
+      <div class="search-wrap">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+        <input class="search" id="search" placeholder="Find endpoint, parameter, finding..." autocomplete="off">
+      </div>
+    </div>
+    <div>
+      <h3>Node types</h3>
+      <div class="filter-list" id="legend"></div>
+    </div>
+    <div>
+      <h3>Edges</h3>
+      <div id="edge-keys"></div>
+    </div>
+    <div class="side-card sidebar-footer">
+      <strong>Live view</strong><br>
+      Graph updates while Zipia runs. Click a card for details. Scroll to zoom, drag to pan.
+    </div>
+  </aside>
+  <div class="scrim" id="scrim"></div>
+  <main id="stage">
+    <svg id="canvas" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Zipia exploration graph">
+      <defs id="defs"></defs>
+      <g id="viewport">
+        <g id="edges"></g>
+        <g id="nodes"></g>
+      </g>
+    </svg>
+    <div class="empty-state" id="empty-state"><strong>Waiting for recon</strong><span>The graph will populate when mapping starts.</span></div>
+    <div class="toolbar" aria-label="Graph controls">
+      <button id="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
+      <button id="zoom-out" title="Zoom out" aria-label="Zoom out">-</button>
+      <button id="fit" title="Fit graph" aria-label="Fit graph">FIT</button>
+    </div>
+    <div class="hud-hint">Drag to pan / scroll to zoom / click a node for details</div>
+    <div class="minimap" title="Minimap - click to jump">
+      <svg id="minimap-svg" viewBox="0 0 200 120" preserveAspectRatio="xMidYMid meet"></svg>
+    </div>
+    <section class="inspector" id="inspector" aria-live="polite">
+      <div class="inspector-head">
+        <span class="badge-dot" id="ins-dot"></span>
+        <div><h4 id="ins-title">Node</h4><small id="ins-type">node</small></div>
+        <button class="icon-btn" id="ins-close" aria-label="Close details">&times;</button>
+      </div>
+      <div class="inspector-tags" id="ins-tags"></div>
+      <dl class="kv-grid" id="ins-kv"></dl>
+      <pre class="json-box" id="ins-json"></pre>
+    </section>
+  </main>
+</div>
+<script id="graph-data" type="application/json">__GRAPH_DATA__</script>
+<script>
+(function(){
+  const initial = JSON.parse(document.getElementById('graph-data').textContent || '{}');
+  const TYPE_COLORS = {
+    endpoint: '#2563eb', parameter: '#16a34a', identity: '#7c3aed',
+    response: '#0891b2', observation: '#d97706', resource: '#ea580c',
+    finding: '#dc2626', sequence: '#0d9488', node: '#64748b'
+  };
+  const EDGE_COLORS = {
+    injects_into: '#16a34a', can_request: '#7c3aed', baseline_response: '#94a3b8',
+    fuzzed_with: '#0891b2', reveals_resource: '#ea580c', confirmed_finding: '#dc2626',
+    observed_feedback: '#d97706', probe: '#0d9488'
+  };
+  const NODE_W = 248, NODE_H = 78, GAP_X = 116, GAP_Y = 28;
+  const state = {
+    data: initial, hidden: new Set(), search: '', selected: null,
+    transform: {x: 60, y: 80, k: 1}, dragging: false, dragStart: null, fitted: false
+  };
+  const $ = id => document.getElementById(id);
+  const svg = $('canvas'), viewport = $('viewport'), edgesEl = $('edges'), nodesEl = $('nodes'), defsEl = $('defs');
+  const stage = $('stage'), legendEl = $('legend'), edgeKeysEl = $('edge-keys');
+  const inspector = $('inspector'), searchEl = $('search'), statsPill = $('stats-pill');
+  const emptyEl = $('empty-state'), minimap = $('minimap-svg');
+  const nodeById = new Map();
+  let layout = {pos:{}, width:0, height:0};
+  let lastEdgeColors = [];
+
+  function esc(v){ return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+  function short(s, n){ s = String(s == null ? '' : s); return s.length > n ? s.slice(0, n - 1) + '...' : s; }
+  function typeColor(t){ return TYPE_COLORS[t] || TYPE_COLORS.node; }
+  function edgeColor(t){
+    const low = String(t || '');
+    if (EDGE_COLORS[low]) return EDGE_COLORS[low];
+    if (low.includes('hypothesis') || low.includes('shared') || low.includes('producer')) return '#a855f7';
+    return '#94a3b8';
+  }
+  function isDashed(t){ const low = String(t || ''); return low.includes('hypothesis') || low.includes('shared') || low.includes('producer'); }
+  function visibleSet(){
+    const q = state.search.trim().toLowerCase();
+    const ids = new Set();
+    for (const n of state.data.nodes || []) {
+      if (state.hidden.has(n.type)) continue;
+      if (q && !(String(n.label).toLowerCase().includes(q) || String(n.id).toLowerCase().includes(q) || (n.risk_tags || []).some(t => String(t).toLowerCase().includes(q)))) continue;
+      ids.add(n.id);
+    }
+    return ids;
+  }
+  function computeLayout(){
+    const nodes = state.data.nodes || [];
+    const edges = (state.data.edges || []).filter(e => nodeById.has(e.from) && nodeById.has(e.to));
+    const layer = {};
+    nodes.forEach(n => layer[n.id] = 0);
+    for (let it = 0; it < Math.min(nodes.length, 50); it++) {
+      let changed = false;
+      for (const e of edges) {
+        const cand = layer[e.from] + 1;
+        if (cand <= 12 && layer[e.to] < cand) { layer[e.to] = cand; changed = true; }
+      }
+      if (!changed) break;
+    }
+    const order = {identity:0, endpoint:1, parameter:2, response:3, observation:4, resource:5, finding:6, sequence:7};
+    const byLayer = {};
+    nodes.forEach(n => { (byLayer[layer[n.id]] ||= []).push(n); });
+    const stageH = Math.max(420, stage.clientHeight || 700);
+    const maxPerCol = Math.max(4, Math.min(9, Math.floor((stageH - 130) / (NODE_H + GAP_Y))));
+    const pos = {};
+    let col = 0;
+    for (const L of Object.keys(byLayer).map(Number).sort((a,b)=>a-b)) {
+      const arr = byLayer[L].sort((a,b) =>
+        (order[a.type] ?? 9) - (order[b.type] ?? 9) ||
+        String(a.label).localeCompare(String(b.label)) ||
+        String(a.id).localeCompare(String(b.id))
+      );
+      for (let i = 0; i < arr.length; i += maxPerCol) {
+        const chunk = arr.slice(i, i + maxPerCol);
+        const x = col * (NODE_W + GAP_X);
+        chunk.forEach((n, idx) => { pos[n.id] = {x, y: idx * (NODE_H + GAP_Y), col, layer: L}; });
+        col++;
+      }
+    }
+    const maxY = Math.max(0, ...Object.values(pos).map(p => p.y + NODE_H));
+    Object.values(pos).forEach(p => { p.y -= maxY / 2; });
+    const minX = Math.min(0, ...Object.values(pos).map(p => p.x));
+    Object.values(pos).forEach(p => { p.x -= minX; });
+    const maxX = Math.max(0, ...Object.values(pos).map(p => p.x + NODE_W));
+    return {pos, width: maxX + 120, height: maxY + 100};
+  }
+  function edgePath(a, b){
+    const ay = a.y + NODE_H / 2, by = b.y + NODE_H / 2;
+    const forward = b.x >= a.x;
+    const x1 = forward ? a.x + NODE_W : a.x;
+    const x2 = forward ? b.x : b.x + NODE_W;
+    const bend = Math.max(52, Math.abs(x2 - x1) * 0.42);
+    const c1 = x1 + (forward ? bend : -bend);
+    const c2 = x2 + (forward ? -bend : bend);
+    return {d:`M${x1},${ay} C${c1},${ay} ${c2},${by} ${x2},${by}`, mx:(x1+x2)/2, my:(ay+by)/2};
+  }
+  function uniqueEdgeColors(){
+    const colors = new Set(Object.values(EDGE_COLORS));
+    colors.add('#a855f7'); colors.add('#94a3b8');
+    for (const e of state.data.edges || []) colors.add(edgeColor(e.type));
+    return [...colors];
+  }
+  function renderDefs(){
+    lastEdgeColors = uniqueEdgeColors();
+    defsEl.innerHTML = lastEdgeColors.map((c, i) =>
+      `<marker id="arrow-${i}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="${c}"/></marker>`
+    ).join('');
+  }
+  function arrowFor(color){
+    const i = lastEdgeColors.indexOf(color);
+    return `url(#arrow-${i >= 0 ? i : 0})`;
+  }
+  function renderGraph(){
+    const nodes = state.data.nodes || [];
+    const edges = state.data.edges || [];
+    nodeById.clear();
+    nodes.forEach(n => nodeById.set(n.id, n));
+    layout = computeLayout();
+    renderDefs();
+    const visible = visibleSet();
+    const q = state.search.trim().toLowerCase();
+    const matched = id => {
+      if (!q) return true;
+      const n = nodeById.get(id);
+      if (!n) return false;
+      return String(n.label).toLowerCase().includes(q) || String(n.id).toLowerCase().includes(q) || (n.risk_tags || []).some(t => String(t).toLowerCase().includes(q));
+    };
+    const edgeParts = [];
+    for (const e of edges) {
+      const a = layout.pos[e.from], b = layout.pos[e.to];
+      if (!a || !b) continue;
+      const color = edgeColor(e.type);
+      const p = edgePath(a, b);
+      const hidden = !visible.has(e.from) || !visible.has(e.to);
+      const dim = !hidden && q && !(matched(e.from) && matched(e.to));
+      const dash = isDashed(e.type) ? ' stroke-dasharray="6 5"' : '';
+      edgeParts.push(`<g class="edge-group${hidden ? ' hidden' : ''}${dim ? ' dimmed' : ''}"><path class="edge-path" d="${p.d}" stroke="${color}"${dash} marker-end="${arrowFor(color)}"><title>${esc(e.type)}: ${esc(e.label)}</title></path><text class="edge-label" x="${p.mx}" y="${p.my - 6}" text-anchor="middle">${esc(short(e.type, 26))}</text></g>`);
+    }
+    edgesEl.innerHTML = edgeParts.join('');
+    const nodeParts = [];
+    for (const n of nodes) {
+      const p = layout.pos[n.id];
+      if (!p) continue;
+      const hidden = !visible.has(n.id);
+      const dim = !hidden && q && !matched(n.id);
+      const color = typeColor(n.type);
+      const selected = state.selected === n.id ? ' selected' : '';
+      const risk = n.extra && n.extra.risk_score != null ? Number(n.extra.risk_score) : null;
+      const tags = (n.risk_tags || []).slice(0, 2).map(t => `<span class="node-tag">${esc(t)}</span>`).join('');
+      const riskHtml = risk ? `<span class="node-risk">R ${esc(risk)}</span>` : '';
+      nodeParts.push(`<g class="node-group${hidden ? ' hidden' : ''}${dim ? ' dimmed' : ''}" data-id="${esc(n.id)}" transform="translate(${p.x},${p.y})"><foreignObject x="0" y="0" width="${NODE_W}" height="${NODE_H}"><div xmlns="http://www.w3.org/1999/xhtml" class="node-card${selected}"><span class="node-accent" style="background:${color}"></span><div class="node-head"><span class="dot" style="background:${color}"></span><span class="node-cat">${esc(short(n.type, 16))}</span>${riskHtml}</div><div class="node-title" title="${esc(n.label)}">${esc(n.label)}</div><div class="node-tags">${tags}</div></div></foreignObject></g>`);
+    }
+    nodesEl.innerHTML = nodeParts.join('');
+    emptyEl.classList.toggle('show', nodes.length === 0);
+    statsPill.textContent = `${nodes.length} nodes / ${edges.length} edges`;
+    renderLegend();
+    renderMinimapNodes();
+    applyTransform();
+  }
+  function renderLegend(){
+    const counts = {};
+    for (const n of state.data.nodes || []) counts[n.type] = (counts[n.type] || 0) + 1;
+    legendEl.innerHTML = Object.keys(counts).sort().map(t =>
+      `<button class="filter-btn${state.hidden.has(t) ? ' off' : ''}" data-type="${esc(t)}" aria-pressed="${state.hidden.has(t) ? 'false' : 'true'}"><span class="dot" style="background:${typeColor(t)}"></span><span>${esc(t)}</span><span class="count">${counts[t]}</span></button>`
+    ).join('');
+    legendEl.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+      const t = b.getAttribute('data-type');
+      if (state.hidden.has(t)) state.hidden.delete(t); else state.hidden.add(t);
+      renderGraph();
+    }));
+    const edgeTypes = {};
+    for (const e of state.data.edges || []) edgeTypes[e.type] = (edgeTypes[e.type] || 0) + 1;
+    edgeKeysEl.innerHTML = Object.keys(edgeTypes).sort().map(t => {
+      const c = edgeColor(t);
+      const style = isDashed(t) ? `background:repeating-linear-gradient(90deg,${c} 0 5px,transparent 5px 8px)` : `background:${c}`;
+      return `<div class="edge-key"><span class="line" style="${style}"></span><span>${esc(t)}</span><span class="count">${edgeTypes[t]}</span></div>`;
+    }).join('');
+  }
+  function renderMinimapNodes(){
+    const nodes = state.data.nodes || [];
+    const w = Math.max(1, layout.width), h = Math.max(1, layout.height);
+    const pad = 6, mw = 200, mh = 104;
+    const k = Math.min((mw - pad * 2) / w, (mh - pad * 2) / h);
+    const ox = (mw - w * k) / 2, oy = (mh - h * k) / 2;
+    const mini = nodes.map(n => {
+      const p = layout.pos[n.id]; if (!p) return '';
+      if (state.hidden.has(n.type)) return '';
+      return `<rect x="${ox + p.x * k}" y="${oy + p.y * k}" width="${Math.max(2, NODE_W * k)}" height="${Math.max(2, NODE_H * k)}" rx="1.5" fill="${typeColor(n.type)}" opacity=".72"/>`;
+    }).join('');
+    const vp = `<rect id="mini-view" x="0" y="0" width="0" height="0" fill="none" stroke="#4f46e5" stroke-width="2" rx="3"/>`;
+    minimap.innerHTML = `<rect x="0" y="0" width="200" height="120" fill="transparent"/>${mini}${vp}`;
+    minimap.onclick = ev => {
+      const r = minimap.getBoundingClientRect();
+      const x = (ev.clientX - r.left) / r.width * 200;
+      const y = (ev.clientY - r.top) / r.height * 120;
+      const gx = (x - ox) / k, gy = (y - oy) / k;
+      state.transform.x = stage.clientWidth / 2 - gx * state.transform.k;
+      state.transform.y = stage.clientHeight / 2 - gy * state.transform.k;
+      state.fitted = true;
+      applyTransform();
+    };
+  }
+  function applyTransform(){
+    viewport.setAttribute('transform', `translate(${state.transform.x},${state.transform.y}) scale(${state.transform.k})`);
+    const vp = document.getElementById('mini-view');
+    if (!vp || !layout.width || !layout.height) return;
+    const w = Math.max(1, layout.width), h = Math.max(1, layout.height);
+    const mw = 200, mh = 120, pad = 6;
+    const k = Math.min((mw - pad * 2) / w, (mh - pad * 2) / h);
+    const ox = (mw - w * k) / 2, oy = (mh - h * k) / 2;
+    const sw = stage.clientWidth, sh = stage.clientHeight;
+    const t = state.transform;
+    const viewX = (-t.x / t.k), viewY = (-t.y / t.k);
+    const viewW = sw / t.k, viewH = sh / t.k;
+    vp.setAttribute('x', ox + Math.max(0, viewX) * k);
+    vp.setAttribute('y', oy + Math.max(0, viewY) * k);
+    vp.setAttribute('width', Math.min(w, viewW) * k);
+    vp.setAttribute('height', Math.min(h, viewH) * k);
+  }
+  function fit(){
+    const w = stage.clientWidth || 900, h = stage.clientHeight || 680;
+    const k = Math.min((w - 110) / Math.max(1, layout.width), (h - 110) / Math.max(1, layout.height), 1.3);
+    state.transform.k = Math.max(0.12, k);
+    state.transform.x = (w - layout.width * state.transform.k) / 2;
+    state.transform.y = (h - layout.height * state.transform.k) / 2;
+    state.fitted = true;
+    applyTransform();
+  }
+  function zoomBy(factor, cx, cy){
+    const mx = cx == null ? stage.clientWidth / 2 : cx;
+    const my = cy == null ? stage.clientHeight / 2 : cy;
+    const old = state.transform.k;
+    const next = Math.max(0.08, Math.min(4, old * factor));
+    state.transform.x = mx - (mx - state.transform.x) * next / old;
+    state.transform.y = my - (my - state.transform.y) * next / old;
+    state.transform.k = next;
+    applyTransform();
+  }
+  function selectNode(id){
+    const n = nodeById.get(id);
+    if (!n) return;
+    state.selected = id;
+    inspector.classList.add('open');
+    $('ins-dot').style.background = typeColor(n.type);
+    $('ins-type').textContent = n.type || 'node';
+    $('ins-title').textContent = n.label || n.id;
+    $('ins-tags').innerHTML = (n.risk_tags || []).map(t => `<span class="tag">${esc(t)}</span>`).join('');
+    const kv = { id: n.id, type: n.type, ...(n.extra || {}) };
+    $('ins-kv').innerHTML = Object.keys(kv).slice(0, 10).map(k => `<dt>${esc(k)}</dt><dd>${esc(short(kv[k], 180))}</dd>`).join('');
+    $('ins-json').textContent = JSON.stringify({ id: n.id, type: n.type, label: n.label, risk_tags: n.risk_tags || [], ...(n.extra || {}) }, null, 2);
+    renderGraph();
+  }
+  nodesEl.addEventListener('click', ev => {
+    const g = ev.target.closest('.node-group');
+    if (g) selectNode(g.getAttribute('data-id'));
+  });
+  svg.addEventListener('wheel', ev => {
+    ev.preventDefault();
+    const r = svg.getBoundingClientRect();
+    zoomBy(ev.deltaY < 0 ? 1.12 : 0.89, ev.clientX - r.left, ev.clientY - r.top);
+  }, {passive:false});
+  svg.addEventListener('mousedown', ev => {
+    if (ev.target.closest('.node-group')) return;
+    state.dragging = true;
+    state.dragStart = {x: ev.clientX, y: ev.clientY, tx: state.transform.x, ty: state.transform.y};
+    svg.classList.add('dragging');
+  });
+  window.addEventListener('mousemove', ev => {
+    if (!state.dragging) return;
+    state.transform.x = state.dragStart.tx + (ev.clientX - state.dragStart.x);
+    state.transform.y = state.dragStart.ty + (ev.clientY - state.dragStart.y);
+    state.fitted = true;
+    applyTransform();
+  });
+  window.addEventListener('mouseup', () => { state.dragging = false; svg.classList.remove('dragging'); });
+  $('zoom-in').onclick = () => zoomBy(1.2);
+  $('zoom-out').onclick = () => zoomBy(0.83);
+  $('fit').onclick = fit;
+  $('ins-close').onclick = () => { inspector.classList.remove('open'); state.selected = null; renderGraph(); };
+  searchEl.addEventListener('input', () => { state.search = searchEl.value; renderGraph(); });
+  $('menu-btn').onclick = () => { $('sidebar').classList.toggle('open'); $('scrim').classList.toggle('show'); };
+  $('scrim').onclick = () => { $('sidebar').classList.remove('open'); $('scrim').classList.remove('show'); };
+  window.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape') { inspector.classList.remove('open'); $('sidebar').classList.remove('open'); $('scrim').classList.remove('show'); }
+    if (ev.key === 'f' && !ev.metaKey && !ev.ctrlKey && document.activeElement !== searchEl) fit();
+  });
+  window.addEventListener('resize', () => {
+    if (!state.data.nodes || !state.data.nodes.length) return;
+    const oldPositions = Object.keys(layout.pos).length;
+    if (!state.fitted) fit();
+    applyTransform();
+  });
+  async function refresh(){
+    if (!state.data.live) return;
+    try {
+      const r = await fetch('graph.json?ts=' + Date.now(), {cache:'no-store'});
+      if (!r.ok) return;
+      const next = await r.json();
+      if (next && next.generated_at !== state.data.generated_at) {
+        state.data = next;
+        renderGraph();
+        if (!state.fitted) fit();
+        if (state.selected && nodeById.has(state.selected)) selectNode(state.selected);
+      }
+    } catch (e) { /* file:// fallback keeps the embedded snapshot */ }
+  }
+  renderGraph();
+  fit();
+  setInterval(refresh, 1000);
+})();
+</script>
+</body>
+</html>
+"""
+    return (
+        template.replace("__TARGET__", safe_target)
+        .replace("__VERSION__", safe_version)
+        .replace("__GENERATED__", safe_time)
+        .replace("__GRAPH_DATA__", data_json)
+    )
+
+
+
+def start_graph_server(output_dir: str, host: str = "127.0.0.1", port: int = 0) -> Dict[str, Any]:
+    """Serve graph.html and graph.json on localhost for live browser updates.
+
+    Only these two files are exposed (no directory listing or run secrets).
+    The server runs in a daemon thread and stops automatically when Zipia exits.
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    root = os.path.abspath(output_dir)
+
+    class _GraphHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            files = {
+                "/": ("graph.html", "text/html; charset=utf-8"),
+                "/graph.html": ("graph.html", "text/html; charset=utf-8"),
+                "/graph.json": ("graph.json", "application/json; charset=utf-8"),
+            }
+            if path not in files:
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"not found")
+                return
+            filename, content_type = files[path]
+            target = os.path.abspath(os.path.join(root, filename))
+            if not target.startswith(root + os.sep) or not os.path.isfile(target):
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"not found")
+                return
+            try:
+                with open(target, "rb") as fh:
+                    body = fh.read()
+            except OSError:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store, max-age=0")
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer((host, int(port)), _GraphHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    actual_port = int(server.server_address[1])
+    return {
+        "server": server,
+        "thread": thread,
+        "host": host,
+        "port": actual_port,
+        "url": f"http://{host}:{actual_port}/graph.html",
     }

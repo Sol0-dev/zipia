@@ -14,6 +14,7 @@ Zipia is a smart fuzzing tool that maps the target surface first, keeps **ffuf**
 ## What it does
 
 - Automatically maps URLs, endpoints, URL parameters, parameters and custom headers first for recon and coverage, then lets the AI brain intake that surface before deeper fuzzing
+- Starts a live interactive exploration graph at run start (graph.html + graph.json) that updates in real time
 - Risk-ranks targets before fuzzing (BOLA/object-id, SSRF, LFI, injection, state-changing, admin/auth)
 - Seeds the state graph with mapped endpoints, parameters and relationship hypotheses
 - Runs bounded pairwise multi-parameter probes without combinatorial explosion
@@ -106,7 +107,9 @@ zipia 'http://target.local/search?q=FUZZ' --user alice --password pass
 zipia 'http://target.local/search?q=FUZZ' --no-map --no-pairwise
 ```
 
-The run directory keeps `hits/surface_map.json` with `urls`, `endpoints`, `url_parameters`, `parameters`, `custom_headers`, risk tags, relationship hypotheses and a bounded pairwise test plan, plus `hits/endpoint_map.json` for compatibility. The AI planner receives this recon intake first so it knows what to cover before fuzzing deeper. Reports include endpoint/parameter coverage, map completeness, cross-endpoint chain depth and time-to-map metrics. Relationship edges are hypotheses until a verified test exercises them.
+The run directory keeps `hits/surface_map.json` with `urls`, `endpoints`, `url_parameters`, `parameters`, `custom_headers`, risk tags, relationship hypotheses and a bounded pairwise test plan, plus `hits/endpoint_map.json` for compatibility. The AI planner receives this recon intake first so it knows what to cover before fuzzing deeper.
+
+A live graph starts automatically when Zipia starts. Open the `:: Graph` URL printed at run start to watch nodes and edges appear in real time as mapping, probing, responses, observations and findings are added. The final snapshot is always saved as `graph.html` and `graph.json` in the run folder, and the graph page polls `graph.json` every second while the server is running. It supports pan, zoom, type filters, search, minimap navigation and a node details inspector. Reports include endpoint/parameter coverage, map completeness, cross-endpoint chain depth and time-to-map metrics. Relationship edges are hypotheses until a verified test exercises them.
 
 ## Login and two account testing
 
@@ -219,6 +222,8 @@ Environment variables: `ZIPIA_API_BASE`, `ZIPIA_API_KEY`, `ZIPIA_API_MODEL`.
 ```text
 runs/<timestamp>/
   report.md, report.json, report.html, report.pdf
+  graph.html     live interactive exploration graph (updates while Zipia runs)
+  graph.json     live graph data polled by graph.html
   auth/          session state and public identity summary
   plans/         payload plans and fast input files
   raw/           raw ffuf output and logs
