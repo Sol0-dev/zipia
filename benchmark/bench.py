@@ -95,9 +95,9 @@ VERSION_META = {
     },
     "v6": {
         "label": "Map-First, Relationship-Driven Discovery",
-        "description": "Automatically maps the authorized surface first for recon and coverage, feeds a compact intake to the AI brain before deeper fuzzing, risk-ranks endpoints/parameters, seeds the existing state graph, adds bounded pairwise multi-parameter probes, and reports coverage/chain-depth metrics.",
+        "description": "Automatically maps URLs, endpoints, URL parameters, parameters and custom headers first for recon and coverage, feeds a compact intake to the AI brain before deeper fuzzing, risk-ranks targets, seeds the existing state graph, adds bounded pairwise multi-parameter probes, and reports coverage/chain-depth metrics.",
         "changes": [
-            "Mandatory automatic recon/map phase (OpenAPI/Swagger probe before crawl, HTML/forms, JS bundles, robots/sitemap, bounded GET confirmation) with surface_map.json artifact and AI recon intake",
+            "Mandatory automatic recon/map phase inventories URLs, endpoints, URL parameters, all parameters and custom headers before testing/fuzzing, with surface_map.json artifact and AI recon intake",
             "Risk tagging and ranking before fuzzing: BOLA/object-id, SSRF, LFI, injection/SQLi/XSS, state-changing, admin/auth and mapping error anomalies",
             "Existing v5 state graph seeded with mapped endpoints, parameters and unverified relationship hypotheses (verified chain depth still required)",
             "Bounded risk/dependency-guided pairwise multi-parameter probes (no Cartesian explosion) merged into analysis/evidence flow",

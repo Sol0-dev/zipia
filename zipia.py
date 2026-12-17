@@ -4438,11 +4438,22 @@ def run_fuzz(args: argparse.Namespace) -> int:
         base_extra["recon_intake"] = {
             "purpose": "Intake the mapped surface first for recon and coverage, then plan deeper AI-guided fuzzing.",
             "coverage_goal": {
+                "urls_mapped": map_summary.get("urls", len(endpoint_map.get("urls") or [])),
                 "endpoints_mapped": map_summary.get("endpoints", len(endpoint_map.get("endpoints") or [])),
+                "url_parameters_mapped": map_summary.get("url_parameters", len(endpoint_map.get("url_parameters") or [])),
                 "parameters_mapped": map_summary.get("parameters", 0),
+                "custom_headers_mapped": map_summary.get("custom_headers", len(endpoint_map.get("custom_headers") or [])),
                 "targets_planned": len(targets),
                 "risk_tags": map_summary.get("risk_tags") or {},
             },
+            "url_parameters": [
+                {"name": p.get("name"), "endpoints": (p.get("endpoints") or [])[:3], "tags": p.get("tags") or []}
+                for p in (endpoint_map.get("url_parameters") or [])[:12]
+            ],
+            "custom_headers": [
+                {"name": h.get("name"), "direction": h.get("direction"), "endpoints": (h.get("endpoints") or [])[:3]}
+                for h in (endpoint_map.get("custom_headers") or [])[:10]
+            ],
             "highest_risk_targets": [
                 {
                     "label": t.label,
@@ -4569,11 +4580,14 @@ def run_fuzz(args: argparse.Namespace) -> int:
     )
     if targets or endpoint_map.get("endpoints"):
         focus += (
-            f" First intake the mapped surface ({map_summary.get('endpoints', 0)} endpoint(s), "
-            f"{map_summary.get('parameters', 0)} parameter(s), {len(targets)} coverage target(s), "
-            "risk tags and relationship hints) before deeper fuzzing. Plan payloads that cover every "
-            "mapped endpoint/parameter context, start with highest-risk targets, and prioritize "
-            "high-signal cross-endpoint/cross-context probes."
+            f" First intake the mapped surface ({map_summary.get('urls', 0)} URL(s), "
+            f"{map_summary.get('endpoints', 0)} endpoint(s), "
+            f"{map_summary.get('url_parameters', 0)} URL parameter(s), "
+            f"{map_summary.get('parameters', 0)} parameter(s), "
+            f"{map_summary.get('custom_headers', 0)} custom header(s), "
+            f"{len(targets)} coverage target(s), risk tags and relationship hints) before deeper fuzzing. "
+            "Plan payloads that cover every mapped endpoint/parameter context, start with highest-risk targets, "
+            "and prioritize high-signal cross-endpoint/cross-context probes."
         )
     if framework_mode:
         deep_focus = build_deep_focus(selection)
@@ -5460,7 +5474,10 @@ def run_fuzz(args: argparse.Namespace) -> int:
         if "pairwise" in json.dumps(f, ensure_ascii=False).lower()
     )
     mapping_metrics = {
+        "urls_mapped": len(endpoint_map.get("urls") or []),
         "endpoints_mapped": endpoints_mapped_n,
+        "url_parameters_mapped": len(endpoint_map.get("url_parameters") or []),
+        "custom_headers_mapped": len(endpoint_map.get("custom_headers") or []),
         "parameters_mapped": params_mapped_n,
         "targets_planned": len(targets),
         "endpoints_tested": endpoints_tested_n,
@@ -8212,10 +8229,11 @@ Common options:
   -v, --verbose          Show detailed progress
 
 Good to know:
-  - Mapping runs automatically first, feeds the AI coverage intake, then fuzzing begins.
+  - Mapping runs automatically first (URLs, endpoints, URL parameters, parameters, custom headers), feeds the AI coverage intake, then fuzzing begins.
   - Deep discovery (novelty, feedback, oracles, state graph) is ON by default.
   - Reports: report.md, report.json, report.html and report.pdf in the output folder.
-  - The automatic recon map is saved to hits/surface_map.json and given to the AI first.
+  - Recon map inventory: URLs, endpoints, URL parameters, all parameters, custom headers.
+  - Saved to hits/surface_map.json and given to the AI first for coverage.
   - Need wordlists, OWASP modes, SSRF, cookies or tuning flags? See all flags:
       zipia fuzz --help-all
   - More copy/paste examples: zipia examples

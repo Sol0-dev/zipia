@@ -94,6 +94,40 @@ _ADMIN_PATH_RE = re.compile(r"(?:^|/)(?:admin|internal|manage|management|staff|d
 _AUTH_PATH_RE = re.compile(r"(?:^|/)(?:login|logout|signin|signup|register|token|oauth|auth|session)(?:/|$)", re.I)
 _STATE_CHANGE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
+STANDARD_REQUEST_HEADERS = {
+    "host", "connection", "content-length", "transfer-encoding", "expect",
+    "accept", "accept-encoding", "accept-language", "user-agent", "referer",
+    "origin", "content-type", "cache-control", "pragma", "upgrade-insecure-requests",
+    "te", "dnt", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user",
+    "if-none-match", "if-modified-since",
+}
+STANDARD_RESPONSE_HEADERS = {
+    "date", "server", "connection", "keep-alive", "transfer-encoding", "content-length",
+    "content-type", "content-encoding", "content-language", "cache-control", "expires",
+    "vary", "pragma", "etag", "last-modified", "accept-ranges", "age", "via",
+}
+SENSITIVE_HEADER_RE = re.compile(
+    r"(?:authorization|proxy-authorization|cookie|set-cookie|token|secret|api[-_]?key|auth)",
+    re.I,
+)
+_COOKIE_HEADER_RE = re.compile(r"^Cookie$", re.I)
+
+
+def _redact_header_value(name: str, value: str) -> str:
+    if SENSITIVE_HEADER_RE.search(str(name or "")):
+        return "***REDACTED***"
+    return str(value or "")[:120]
+
+
+def _is_custom_request_header(name: str) -> bool:
+    return str(name or "").strip().lower() not in STANDARD_REQUEST_HEADERS
+
+
+def _is_custom_response_header(name: str) -> bool:
+    low = str(name or "").strip().lower()
+    return low not in STANDARD_RESPONSE_HEADERS and low != "set-cookie"
+
+
 RISK_WEIGHTS = {
     "bola-candidate": 14,
     "ssrf-candidate": 14,
@@ -741,12 +775,24 @@ class _MappedEndpoint:
     form_fields: List[Dict[str, Any]] = field(default_factory=list)
     json_body: Optional[Dict[str, Any]] = None
     extra_headers: Dict[str, str] = field(default_factory=dict)
+    request_headers: List[str] = field(default_factory=list)
+    response_headers: List[str] = field(default_factory=list)
     priority: int = 0
     order: int = 0
 
     def add_source(self, source: str) -> None:
         if source and source not in self.sources:
             self.sources.append(source)
+
+    def add_request_header(self, name: str) -> None:
+        name = str(name or "").strip()
+        if name and not any(h.lower() == name.lower() for h in self.request_headers):
+            self.request_headers.append(name[:100])
+
+    def add_response_header(self, name: str) -> None:
+        name = str(name or "").strip()
+        if name and not any(h.lower() == name.lower() for h in self.response_headers):
+            self.response_headers.append(name[:100])
 
     def add_param(self, p: _MappedParam) -> None:
         for existing in self.params:
@@ -790,6 +836,8 @@ class _MappedEndpoint:
             "sources": list(self.sources),
             "params": [p.public() for p in self.params],
             "response_fields": list(self.response_fields[:20]),
+            "request_headers": list(self.request_headers[:20]),
+            "response_headers": list(self.response_headers[:30]),
             "has_body": bool(self.form_kind),
             "tags": tags,
             "risk_score": self.risk_score(),
@@ -829,6 +877,7 @@ class _EndpointStore:
             if content_type:
                 ep.content_type = content_type
             ep.priority = max(ep.priority, priority)
+            self._add_query_params(ep, _clean_url(url), source or "url")
             return ep
         if len(self.items) >= self.max_endpoints:
             return None
@@ -850,18 +899,25 @@ class _EndpointStore:
 
     def _add_query_params(self, ep: _MappedEndpoint, url: str, source: str) -> None:
         pairs = parse_qsl(urlparse(url).query, keep_blank_values=True)
+        existing_pairs = parse_qsl(urlparse(ep.url).query, keep_blank_values=True)
+        known = {k for k, _ in existing_pairs}
         for name, value in pairs:
             name = name.strip()
             if not name:
                 continue
+            sample_value = (value or _sample_value("", name))[:200]
             ep.add_param(
                 _MappedParam(
                     name=name[:100],
                     location="query",
-                    sample=(value or _sample_value("", name))[:200],
+                    sample=sample_value,
                     source=source,
                 )
             )
+            if name not in known:
+                existing_pairs.append((name, sample_value))
+                known.add(name)
+                ep.url = _set_query_pairs(ep.url, existing_pairs)
             # Ensure the stored sample URL contains a usable value for other params.
             if "FUZZ" in value or not value:
                 ep.url = _replace_query_value(ep.url, name, _sample_value("", name))
@@ -1617,6 +1673,41 @@ def map_target_surface(
     pages_fetched = 0
     js_assets_fetched = 0
     store = _EndpointStore(max_endpoints=max_endpoints)
+    header_inventory: Dict[str, Dict[str, Any]] = {}
+
+    def note_header(
+        name: str,
+        value: str = "",
+        *,
+        source: str = "",
+        direction: str = "request",
+        endpoint: str = "",
+    ) -> None:
+        name = str(name or "").strip()
+        if not name:
+            return
+        if direction == "request" and not _is_custom_request_header(name):
+            return
+        if direction == "response" and not _is_custom_response_header(name):
+            return
+        key = name.lower()
+        entry = header_inventory.setdefault(
+            key,
+            {
+                "name": name[:100],
+                "direction": direction,
+                "sources": [],
+                "endpoints": [],
+                "sample": _redact_header_value(name, value),
+                "sensitive": bool(SENSITIVE_HEADER_RE.search(name)),
+            },
+        )
+        if source and source not in entry["sources"]:
+            entry["sources"].append(source)
+        if endpoint and endpoint not in entry["endpoints"]:
+            entry["endpoints"].append(endpoint)
+            if len(entry["endpoints"]) > 20:
+                entry["endpoints"] = entry["endpoints"][:20]
     if not origin:
         return {
             "enabled": True,
@@ -1663,6 +1754,55 @@ def map_target_surface(
     )
     if seed_ep is not None:
         store.add_path_params(seed_ep, source="seed")
+        # Inventory custom request headers from the seed and authenticated context.
+        for k, v in seed_headers:
+            if _is_custom_request_header(k):
+                seed_ep.add_request_header(k)
+                note_header(k, v, source="seed", direction="request", endpoint=seed_ep.path)
+                if k.lower() == "cookie" or keyword in str(v):
+                    # Cookie names are useful parameters; values stay redacted.
+                    if k.lower() == "cookie":
+                        for part in str(v).split(";"):
+                            if "=" in part:
+                                cname = part.strip().split("=", 1)[0].strip()
+                                if cname:
+                                    seed_ep.add_param(
+                                        _MappedParam(
+                                            name=cname[:100],
+                                            location="cookie",
+                                            sample="***REDACTED***",
+                                            source="seed",
+                                            field_type="cookie",
+                                        )
+                                    )
+                    else:
+                        seed_ep.add_param(
+                            _MappedParam(
+                                name=k[:100],
+                                location="header",
+                                sample=_redact_header_value(k, str(v)),
+                                source="seed",
+                                field_type="header",
+                            )
+                        )
+        for k, v in headers.items():
+            if _is_custom_request_header(k) and not any(h.lower() == k.lower() for h in seed_ep.request_headers):
+                seed_ep.add_request_header(k)
+                note_header(k, v, source="auth-session", direction="request", endpoint=seed_ep.path)
+                if k.lower() == "cookie":
+                    for part in str(v).split(";"):
+                        if "=" in part:
+                            cname = part.strip().split("=", 1)[0].strip()
+                            if cname:
+                                seed_ep.add_param(
+                                    _MappedParam(
+                                        name=cname[:100],
+                                        location="cookie",
+                                        sample="***REDACTED***",
+                                        source="auth-session",
+                                        field_type="cookie",
+                                    )
+                                )
         ctype = ""
         for k, v in seed_headers:
             if k.lower() == "content-type":
@@ -1727,11 +1867,21 @@ def map_target_surface(
         js_seen.add(cleaned)
         js_assets.append(cleaned)
 
-    def record_endpoint_from_response(url: str, status: int, content_type: str, body: str, source: str) -> Optional[_MappedEndpoint]:
+    def record_endpoint_from_response(
+        url: str,
+        status: int,
+        content_type: str,
+        body: str,
+        source: str,
+        response_headers: Optional[Mapping[str, str]] = None,
+    ) -> Optional[_MappedEndpoint]:
         ep = store.ensure("GET", url, source, status=status, content_type=content_type, priority=5 if source != "seed" else 20)
         if ep is None:
             return None
         store.add_path_params(ep, source=source)
+        for hname, hvalue in (response_headers or {}).items():
+            ep.add_response_header(hname)
+            note_header(str(hname), str(hvalue), source=source, direction="response", endpoint=ep.path)
         if "json" in (content_type or "").lower() or (body or "").lstrip().startswith(("{", "[")):
             try:
                 obj = json.loads(body)
@@ -1776,6 +1926,11 @@ def map_target_surface(
                         segment_index=segment_index,
                     )
                 )
+                if loc == "header":
+                    hname = str(p.get("name") or "")
+                    hsample = str(p.get("sample") or "")
+                    ep.add_request_header(hname)
+                    note_header(hname, hsample, source="openapi", direction="request", endpoint=ep.path)
             if item.get("body_kind"):
                 ep.form_kind = str(item.get("body_kind"))
                 ep.json_body = item.get("json_body")
@@ -1827,7 +1982,11 @@ def map_target_surface(
         final_url = _clean_url(resp.url or url)
         if not _same_origin(final_url, origin):
             continue
-        record_endpoint_from_response(final_url, resp.status_code, ctype, body, "seed" if url == _clean_url(fetch_url) else "crawl")
+        record_endpoint_from_response(
+            final_url, resp.status_code, ctype, body,
+            "seed" if url == _clean_url(fetch_url) else "crawl",
+            response_headers=resp.headers,
+        )
         if depth + 1 <= max_depth:
             if _is_html_response(ctype, body):
                 parsed = analyze_html_page(body, final_url)
@@ -1912,7 +2071,7 @@ def map_target_surface(
             pages_fetched += 1
             body = _decode_text(resp)
             ctype = resp.headers.get("content-type", "")
-            record_endpoint_from_response(cand_url, resp.status_code, ctype, body, "probe")
+            record_endpoint_from_response(cand_url, resp.status_code, ctype, body, "probe", response_headers=resp.headers)
         except Exception:
             continue
 
@@ -1938,6 +2097,123 @@ def map_target_surface(
     )
     endpoints_public = store.serialize()
     relationships = build_relationships(endpoints_public)
+
+    # Explicit inventories: URLs, URL parameters, parameters and custom headers.
+    url_index: Dict[str, Dict[str, Any]] = {}
+
+    def add_url_entry(
+        url: str,
+        *,
+        method: str = "GET",
+        source: str = "",
+        status: Optional[int] = None,
+        kind: str = "page",
+        endpoint_id: str = "",
+    ) -> None:
+        if not url or not _same_origin(url, origin):
+            return
+        clean = _clean_url(url)
+        key = f"{method.upper()} {clean}"
+        entry = url_index.get(key)
+        if entry is None:
+            p = urlparse(clean)
+            entry = {
+                "url": clean,
+                "path": p.path or "/",
+                "method": method.upper(),
+                "query_params": [k for k, _ in parse_qsl(p.query, keep_blank_values=True) if k],
+                "kind": kind,
+                "sources": [],
+                "status": status,
+                "endpoint_id": endpoint_id,
+                "static_asset": _is_static_asset(clean),
+            }
+            url_index[key] = entry
+        if source and source not in entry["sources"]:
+            entry["sources"].append(source)
+        if status is not None:
+            entry["status"] = status
+        if endpoint_id and not entry.get("endpoint_id"):
+            entry["endpoint_id"] = endpoint_id
+
+    for ep in endpoints_public:
+        qparams = sorted(
+            {
+                str(p.get("name"))
+                for p in (ep.get("params") or [])
+                if p.get("location") == "query" and p.get("name")
+            }
+        )
+        add_url_entry(
+            str(ep.get("url") or ""),
+            method=str(ep.get("method") or "GET"),
+            source=(ep.get("sources") or [""])[0],
+            status=ep.get("status"),
+            kind="endpoint",
+            endpoint_id=str(ep.get("id") or ""),
+        )
+        key = f"{str(ep.get('method') or 'GET').upper()} {_clean_url(str(ep.get('url') or ''))}"
+        if key in url_index and qparams:
+            merged = list(dict.fromkeys(list(url_index[key].get("query_params") or []) + qparams))
+            url_index[key]["query_params"] = merged
+    for page_url in sorted(visited_pages):
+        add_url_entry(page_url, method="GET", source="crawl", kind="page")
+    for asset_url in js_assets:
+        add_url_entry(asset_url, method="GET", source="javascript", kind="asset")
+    urls_inventory = sorted(
+        url_index.values(),
+        key=lambda u: (u.get("kind") != "endpoint", u.get("path") or "", u.get("method") or ""),
+    )
+
+    url_param_index: Dict[str, Dict[str, Any]] = {}
+    flat_params: List[Dict[str, Any]] = []
+    param_loc_counts: Dict[str, int] = {}
+    for ep in endpoints_public:
+        for p in ep.get("params") or []:
+            loc = str(p.get("location") or "unknown")
+            param_loc_counts[loc] = param_loc_counts.get(loc, 0) + 1
+            flat_params.append(
+                {
+                    "endpoint_id": ep.get("id"),
+                    "method": ep.get("method"),
+                    "path": ep.get("path"),
+                    "url": ep.get("url"),
+                    "name": p.get("name"),
+                    "location": loc,
+                    "source": p.get("source"),
+                    "field_type": p.get("field_type"),
+                    "tags": list(p.get("tags") or []),
+                    "risk_score": p.get("risk_score", 0),
+                }
+            )
+            if loc == "query":
+                name = str(p.get("name") or "")
+                item = url_param_index.setdefault(
+                    name,
+                    {
+                        "name": name,
+                        "endpoints": [],
+                        "sources": [],
+                        "tags": [],
+                        "risk_score": 0,
+                    },
+                )
+                ep_ref = f"{ep.get('method')} {ep.get('path')}"
+                if ep_ref not in item["endpoints"]:
+                    item["endpoints"].append(ep_ref)
+                if p.get("source") and p.get("source") not in item["sources"]:
+                    item["sources"].append(p.get("source"))
+                for tag in p.get("tags") or []:
+                    if tag not in item["tags"]:
+                        item["tags"].append(tag)
+                item["risk_score"] = max(int(item["risk_score"]), int(p.get("risk_score") or 0))
+    url_parameters_inventory = sorted(
+        url_param_index.values(), key=lambda x: (-int(x.get("risk_score") or 0), x.get("name") or "")
+    )
+    custom_headers_inventory = sorted(
+        header_inventory.values(),
+        key=lambda h: (str(h.get("direction") or ""), str(h.get("name") or "").lower()),
+    )
     by_location: Dict[str, int] = {}
     by_source: Dict[str, int] = {}
     tag_counts: Dict[str, int] = {}
@@ -1963,12 +2239,18 @@ def map_target_surface(
     )
     params_total = sum(len(ep.params) for ep in store.items)
     summary = {
+        "urls": len(urls_inventory),
         "endpoints": len(endpoints_public),
+        "url_parameters": len(url_parameters_inventory),
         "parameters": params_total,
+        "custom_headers": len(custom_headers_inventory),
+        "custom_request_headers": sum(1 for h in custom_headers_inventory if h.get("direction") == "request"),
+        "custom_response_headers": sum(1 for h in custom_headers_inventory if h.get("direction") == "response"),
         "targets": len(targets),
         "pairwise_probes_planned": len(pairwise_plan),
         "relationships": len(relationships),
         "by_location": by_location,
+        "by_parameter_location": param_loc_counts,
         "by_source": by_source,
         "risk_tags": tag_counts,
         "high_risk": high_risk[:10],
@@ -1983,7 +2265,11 @@ def map_target_surface(
         "seed_url": seed_url_original,
         "origin": origin,
         "elapsed_seconds": round(time.monotonic() - started, 3),
+        "urls": urls_inventory,
         "endpoints": endpoints_public,
+        "url_parameters": url_parameters_inventory,
+        "parameters": flat_params,
+        "custom_headers": custom_headers_inventory,
         "targets": targets,
         "relationships": relationships,
         "test_plan": {

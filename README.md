@@ -13,7 +13,7 @@ Zipia is a smart fuzzing tool that maps the target surface first, keeps **ffuf**
 
 ## What it does
 
-- Automatically maps authorized endpoints/parameters first for recon and coverage, then lets the AI brain intake that surface before deeper fuzzing
+- Automatically maps URLs, endpoints, URL parameters, parameters and custom headers first for recon and coverage, then lets the AI brain intake that surface before deeper fuzzing
 - Risk-ranks targets before fuzzing (BOLA/object-id, SSRF, LFI, injection, state-changing, admin/auth)
 - Seeds the state graph with mapped endpoints, parameters and relationship hypotheses
 - Runs bounded pairwise multi-parameter probes without combinatorial explosion
@@ -87,7 +87,7 @@ Beginner help stays short: `zipia --help`, `zipia fuzz --help`, and `zipia auth 
 
 ## Endpoint and parameter mapping
 
-Zipia maps the authorized attack surface automatically before fuzzing. Discovery checks OpenAPI/Swagger documents first, then same-origin links/forms, JavaScript bundles, robots/sitemap and bounded GET confirmation. The map risk-tags parameters (BOLA/object-id, SSRF, LFI, injection/SQLi/XSS, state-changing, admin/auth) before spending fuzzing or LLM budget.
+Zipia maps the authorized attack surface automatically before any testing or fuzzing. Discovery checks OpenAPI/Swagger documents first, then same-origin links/forms, JavaScript bundles, robots/sitemap and bounded GET confirmation. The inventory explicitly records URLs, endpoints, URL parameters, all parameters (query, path, form, JSON, header, cookie) and custom request/response headers, with risk tags (BOLA/object-id, SSRF, LFI, injection/SQLi/XSS, state-changing, admin/auth) before spending fuzzing or LLM budget.
 
 ```bash
 # Normal run: map automatically first, then fuzz the mapped endpoints/parameters.
@@ -103,7 +103,7 @@ zipia 'http://target.local/search?q=FUZZ' --user alice --password pass
 zipia 'http://target.local/search?q=FUZZ' --no-map --no-pairwise
 ```
 
-The run directory keeps `hits/surface_map.json` (versioned endpoint/parameter inventory, risk tags, relationship hypotheses and bounded pairwise test plan), plus `hits/endpoint_map.json` for compatibility. The AI planner receives this intake first so it knows the mapped coverage targets before fuzzing deeper. Reports include endpoint/parameter coverage, map completeness, cross-endpoint chain depth and time-to-map metrics. Relationship edges are hypotheses until a verified test exercises them.
+The run directory keeps `hits/surface_map.json` with `urls`, `endpoints`, `url_parameters`, `parameters`, `custom_headers`, risk tags, relationship hypotheses and a bounded pairwise test plan, plus `hits/endpoint_map.json` for compatibility. The AI planner receives this recon intake first so it knows what to cover before fuzzing deeper. Reports include endpoint/parameter coverage, map completeness, cross-endpoint chain depth and time-to-map metrics. Relationship edges are hypotheses until a verified test exercises them.
 
 ## Login and two account testing
 
