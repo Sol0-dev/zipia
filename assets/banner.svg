@@ -46,7 +46,7 @@
     <g transform="translate(770,62)" font-size="13">
       <rect x="0" y="0" width="458" height="44" rx="9" fill="#0f172a" stroke="#1e293b"/>
       <circle cx="22" cy="22" r="5" fill="#34d399"/>
-      <text x="38" y="27" fill="#cbd5e1">single executable · zipia + ffuf-ai alias</text>
+      <text x="38" y="27" fill="#cbd5e1">single executable · zipia</text>
 
       <rect x="0" y="54" width="458" height="44" rx="9" fill="#0f172a" stroke="#1e293b"/>
       <circle cx="22" cy="76" r="5" fill="#22d3ee"/>

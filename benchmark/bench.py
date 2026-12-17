@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark harness for ffuf-ai against local OWASP Juice Shop.
+"""Benchmark harness for zipia against local OWASP Juice Shop.
 
 Runs scenarios, computes a raw metrics matrix, stores results per version in
 benchmark/runs/<version>/ and updates benchmark/matrix.json.
@@ -51,7 +51,7 @@ VERSION_META = {
         "description": "Tuned after v1 benchmark: reduced token/speed overhead further, stronger noise reduction, better report/UX and single-executable packaging.",
         "changes": [
             "Tightened hit selection and context trimming based on v1 measurements",
-            "Single-executable ffuf-ai build with custom OpenAI-compatible provider support",
+            "Single-executable zipia build with custom OpenAI-compatible provider support",
             "Beginner-friendly CLI aliases, hints, simplified defaults and help examples",
             "Report and folder-layout refinements",
         ],
@@ -776,7 +776,7 @@ def build_version_metrics(version: str, results: Dict[str, Any]) -> Dict[str, An
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Benchmark ffuf-ai against OWASP Juice Shop")
+    ap = argparse.ArgumentParser(description="Benchmark zipia against OWASP Juice Shop")
     ap.add_argument("--version", required=True, help="version id, e.g. v0, v1, v2")
     ap.add_argument("--import-v0", action="store_true", help="import existing baseline artifacts instead of running")
     ap.add_argument("--skip", action="append", default=[], help="scenario to skip (search/auth/authz/register/silent)")

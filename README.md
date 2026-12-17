@@ -1,4 +1,4 @@
-# Zipia (ffuf-ai)
+# Zipia
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue?style=flat-square)](https://www.python.org/)
 [![ffuf engine](https://img.shields.io/badge/engine-ffuf%202.1-111827?style=flat-square)](https://github.com/ffuf/ffuf)
@@ -9,7 +9,7 @@
 
 ![zipia banner](assets/banner.svg)
 
-Zipia is a smart fuzzing tool that keeps **ffuf** as the fuzzing engine and adds an AI brain on top. The brain plans payloads, reviews results across several rounds, removes noise, authenticates when needed, and tests authorization differences between accounts. It ships as one executable and is also installed as **`ffuf-ai`**.
+Zipia is a smart fuzzing tool that keeps **ffuf** as the fuzzing engine and adds an AI brain on top. The brain plans payloads, reviews results across several rounds, removes noise, authenticates when needed, and tests authorization differences between accounts. It ships as one executable and is also installed as `zipia`.
 
 ## What it does
 
@@ -32,7 +32,7 @@ cd zipia
 ./install.sh
 ```
 
-The installer checks Python 3.9+, installs missing Python packages, checks `ffuf`, `opencode`, optional `interactsh-client` and SecLists, builds one executable, installs both `zipia` and `ffuf-ai`, and runs a self test plus `zipia doctor`.
+The installer checks Python 3.9+, installs missing Python packages, checks `ffuf`, `opencode`, optional `interactsh-client` and SecLists, builds one executable, installs `zipia`, and runs a self test plus `zipia doctor`.
 
 Custom install location:
 
@@ -58,8 +58,7 @@ Manual install:
 ```bash
 python3 build_single.py
 cp dist/zipia /usr/local/bin/zipia
-cp dist/zipia /usr/local/bin/ffuf-ai
-chmod +x /usr/local/bin/zipia /usr/local/bin/ffuf-ai
+chmod +x /usr/local/bin/zipia
 ```
 
 ## First run

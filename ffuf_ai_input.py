@@ -40,7 +40,7 @@ def load_plan(path: str) -> List[str]:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="ffuf-ai AI payload input provider")
+    ap = argparse.ArgumentParser(description="zipia AI payload input provider")
     ap.add_argument("--plan", required=True, help="JSON plan or plain wordlist")
     ap.add_argument(
         "--num",

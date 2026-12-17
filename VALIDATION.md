@@ -1,10 +1,10 @@
-# Zipia (ffuf-ai alias) Validation & Capability Matrix (v2.4.0 / v5)
+# Zipia Validation & Capability Matrix (v2.4.0 / v5)
 
-Validated in December 2026 against current web/API security testing references and an OWASP Juice Shop v20.5.0 local benchmark. The benchmark table below covers v0-v5. v5 builds on v4 detection optimization with anomaly-escalated two-tier reasoning, feedback-guided mutation, known-corpus novelty scoring plus a 25% exploration budget, a stateful session graph and verification oracles beyond SSRF (timing / DOM-XSS / optional race & second-order). Beginner usage stays one command: all v5 layers are automatic by default, `-prompt "..."` gives custom follow/avoid direction, and `zipia examples` (ffuf-ai alias) prints a short guided list.
+Validated in December 2026 against current web/API security testing references and an OWASP Juice Shop v20.5.0 local benchmark. The benchmark table below covers v0-v5. v5 builds on v4 detection optimization with anomaly-escalated two-tier reasoning, feedback-guided mutation, known-corpus novelty scoring plus a 25% exploration budget, a stateful session graph and verification oracles beyond SSRF (timing / DOM-XSS / optional race & second-order). Beginner usage stays one command: all v5 layers are automatic by default, `-prompt "..."` gives custom follow/avoid direction, and `zipia examples` prints a short guided list.
 
 ## Reference sources checked
 
-| Source | What was used to validate ffuf-ai |
+| Source | What was used to validate zipia |
 | --- | --- |
 | **OWASP WSTG v4.2 (stable) / v5.0 (dev)** - https://github.com/OWASP/wstg | 12 test categories reviewed: injection/input validation, authentication, authorization, session, error handling, configuration, API testing. Findings map to WSTG-v42 IDs (including CONF-07 for exposed listings/keys/secrets). |
 | **OWASP Top 10 2025** - https://owasp.org/Top10/2025/ | Category coverage checked: A01 Broken Access Control, A02 Security Misconfiguration, A05 Injection, A07 Authentication Failures, A10 Mishandling Exceptional Conditions; out-of-scope categories are explicit below. |
@@ -17,9 +17,9 @@ Validated in December 2026 against current web/API security testing references a
 
 ## Capability validation matrix
 
-Legend: **Native** = deterministic implementation in `ffuf-ai`; **AI-guided** = model generates payloads/analysis with canary/deterministic support; **Passive** = observed in baseline/report without active exploit; **Not covered** = intentionally out of scope / separate tool needed.
+Legend: **Native** = deterministic implementation in `zipia`; **AI-guided** = model generates payloads/analysis with canary/deterministic support; **Passive** = observed in baseline/report without active exploit; **Not covered** = intentionally out of scope / separate tool needed.
 
-| Area / OWASP mapping | ffuf-ai implementation | Status |
+| Area / OWASP mapping | zipia implementation | Status |
 | --- | --- | --- |
 | SQL injection / NoSQL auth bypass (WSTG-v42-INPV-05, Top10 A05, CWE-89/943) | AI-generated quote/tautology/UNION/operator payloads; deterministic SQL error and data-diff detection; Juice Shop benchmark true positives with zero FP | **Native + AI-guided** |
 | SSTI (WSTG-v42-INPV-18, CWE-1336) | Arithmetic canary evaluation (`{{7*7}}`-style → expected product) + AI follow-up confirmations; verified in local lab | **Native + AI-guided** |
@@ -54,7 +54,7 @@ Legend: **Native** = deterministic implementation in `ffuf-ai`; **AI-guided** = 
 
 - **Two-tier reasoning**: default cheap pass on the pinned `deepseek-v4.1-flash#low`; deep escalation (same pinned model, standard reasoning effort) only when `assess_anomalies` finds focused unexplained anomalies (filter/reflection/timing/partial error/signals) and the cheap pass produced no new confirmation. Per-call tier/tokens and escalation decisions are recorded in `brain/usage.json` + `report.json`.
 - **Feedback-guided mutation**: every round extracts structured feedback (`hits/feedback_round*.json`); next-round analysis receives bounded feedback and deterministic filter-evasion/signal-confirmation mutations are merged with model proposals with parent lineage (`mutation_loop.lineage`).
-- **Novelty + exploration budget**: `ffuf-ai_discovery.NoveltyScorer` scores every planned payload against ~5,000 known corpus entries (built-in classics + local SecLists; PayloadsAllTheThings if present) using a hashed 256-dim char-trigram cosine distance plus structural features; `ensure_exploration_budget` enforces ≥25% high-novelty per round. Query-value SecLists sampling uses syntax-signal ranking and per-file source categories (`seclists-sqli`, `seclists-xss`, …) while keeping SecLists as the baseline source.
+- **Novelty + exploration budget**: `zipia_discovery.NoveltyScorer` scores every planned payload against ~5,000 known corpus entries (built-in classics + local SecLists; PayloadsAllTheThings if present) using a hashed 256-dim char-trigram cosine distance plus structural features; `ensure_exploration_budget` enforces ≥25% high-novelty per round. Query-value SecLists sampling uses syntax-signal ranking and per-file source categories (`seclists-sqli`, `seclists-xss`, …) while keeping SecLists as the baseline source.
 - **Stateful session graph**: `build_state_graph` records identities, endpoint, response nodes/signatures, discovered resource IDs/URLs, feedback observations, findings and sequences (fixed-URL primary→secondary→anonymous probes and observe→analyze→mutate→re-execute rounds) in `hits/state_graph.json`.
 - **Oracles beyond SSRF**: timing oracle (3 baseline vs 3 payload samples, median delta and minimum margin), DOM/static XSS context oracle + optional headless browser check, optional race/state oracle, optional second-order delayed observation. Only confirmed oracle results promote findings/leads; all checks persist in `oracles/oracles_results.json` and the report `## Deep Discovery` section.
 - **Precision fixes while adding depth**: model negative results ("Anonymous access properly denied") are never findings; prototype-pollution findings require explicit observable pollution/differential evidence (moves query-parser-only claims to leads); deterministic SQLi vs verbose SQL error root causes remain separate.

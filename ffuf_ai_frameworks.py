@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OWASP web + API security scan profiles and coverage mapping for ffuf-ai.
+"""OWASP web + API security scan profiles and coverage mapping for zipia.
 
 Supports:
 - -owasp / --owasp          full OWASP Top 10 2025 deep scan

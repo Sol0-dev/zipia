@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Adaptive depth layer for ffuf-ai (v5).
+"""Adaptive depth layer for zipia (v5).
 
 Implements the five v4 discovery recommendations as deterministic, testable
 building blocks with no extra runtime dependencies:

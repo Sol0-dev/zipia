@@ -1,5 +1,5 @@
 ---
-description: Minimal JSON-only security fuzzing brain for ffuf-ai
+description: Minimal JSON-only security fuzzing brain for zipia
 mode: primary
 model: opencode-go/deepseek-v4.1-flash
 steps: 2

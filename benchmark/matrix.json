@@ -997,7 +997,7 @@
       "description": "Tuned after v1 benchmark: reduced token/speed overhead further, stronger noise reduction, better report/UX and single-executable packaging.",
       "changes": [
         "Tightened hit selection and context trimming based on v1 measurements",
-        "Single-executable ffuf-ai build with custom OpenAI-compatible provider support",
+        "Single-executable zipia build with custom OpenAI-compatible provider support",
         "Beginner-friendly CLI aliases, hints, simplified defaults and help examples",
         "Report and folder-layout refinements"
       ]

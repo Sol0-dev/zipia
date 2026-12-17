@@ -1,4 +1,4 @@
-# ffuf-ai Benchmark Matrix
+# zipia Benchmark Matrix
 
 | Metric | v0 | v1 | v2 | v3 | v4 | v5 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -36,4 +36,4 @@
 | Silent mode | no | yes | yes | yes | yes | yes |
 | Reporting score | 50 | 98 | 100 | 100 | 100 | 100 |
 
-_Generated 2026-12-17T04:28:06.501773+00:00 against OWASP Juice Shop v20.5.0._
+_Generated 2026-12-17T04:31:08.209390+00:00 against OWASP Juice Shop v20.5.0._

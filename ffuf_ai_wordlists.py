@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wordlist support for ffuf-ai: SecLists presets and arbitrary custom wordlists.
+"""Wordlist support for zipia: SecLists presets and arbitrary custom wordlists.
 
 - Auto-detects a local SecLists installation (e.g. /usr/share/seclists).
 - Selects relevant SecLists categories from the target/framework context.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local intentionally-vulnerable lab for testing ffuf-ai end-to-end.
+"""Local intentionally-vulnerable lab for testing zipia end-to-end.
 
 Only for localhost testing. Features:
 - CSRF-protected login and registration forms with session cookies

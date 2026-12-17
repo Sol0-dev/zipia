@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automatic authentication / registration helpers for ffuf-ai.
+"""Automatic authentication / registration helpers for zipia.
 
 Handles:
 - raw cookie / bearer / api-key / basic auth injection
@@ -24,7 +24,7 @@ from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) ffuf-ai/1.0"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) zipia/1.0"
 
 LOGIN_PATHS = [
     "/login",

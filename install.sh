@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Easy one-command installer for zipia (ffuf-ai alias).
+# Easy one-command installer for zipia.
 # Usage:
 #   ./install.sh                       # install to /usr/local/bin (or ~/.local/bin fallback)
 #   PREFIX=$HOME/.local/bin ./install.sh
@@ -20,7 +20,7 @@ fi
 say() { printf '%s\n' "$*"; }
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-say "==> zipia installer (ffuf + AI brain; installs zipia + ffuf-ai alias)"
+say "==> zipia installer (ffuf + AI brain; installs zipia)"
 
 # 1) Python
 command -v python3 >/dev/null 2>&1 || fail "python3 not found. Install Python 3.9+ first (e.g. sudo apt-get install -y python3)."
@@ -99,14 +99,13 @@ fi
 say "==> Building single executable..."
 python3 build_single.py
 
-# 5) Install zipia + ffuf-ai alias
+# 5) Install zipia
 install_into() {
   target="$1"
   if [ "$(id -u)" = "0" ] || [ -w "$target" ] || [ -w "$(dirname "$target")" ]; then
     mkdir -p "$target" 2>/dev/null || true
     cp dist/zipia "$target/zipia"
-    cp dist/zipia "$target/ffuf-ai"
-    chmod 0755 "$target/zipia" "$target/ffuf-ai"
+    chmod 0755 "$target/zipia"
     return 0
   fi
   if command -v sudo >/dev/null 2>&1; then
@@ -114,8 +113,7 @@ install_into() {
       say "    Using sudo for $target (you may be prompted for your password)..."
       sudo mkdir -p "$target"
       sudo cp dist/zipia "$target/zipia"
-      sudo cp dist/zipia "$target/ffuf-ai"
-      sudo chmod 0755 "$target/zipia" "$target/ffuf-ai"
+      sudo chmod 0755 "$target/zipia"
       return 0
     fi
   fi
@@ -146,8 +144,7 @@ esac
 
 say ""
 say "Installed successfully:"
-say "  $BIN_DIR/zipia      (primary command)"
-say "  $BIN_DIR/ffuf-ai    (compatibility alias)"
+say "  $BIN_DIR/zipia"
 say ""
 say "Try it:"
 say "  zipia doctor"

@@ -618,16 +618,16 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;fon
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Zipia (ffuf-ai) Benchmark Dashboard - OWASP Juice Shop</title>
-<meta name="description" content="Baseline-to-upgrade benchmark matrix and graphs for Zipia (ffuf-ai alias) against OWASP Juice Shop.">
+<title>Zipia Benchmark Dashboard - OWASP Juice Shop</title>
+<meta name="description" content="Baseline-to-upgrade benchmark matrix and graphs for Zipia against OWASP Juice Shop.">
 <style>{css}</style>
 </head>
 <body>
 <div class="wrap">
 <header class="page-head">
   <p class="eyebrow">Benchmark dashboard · authorized local lab</p>
-  <h1>Zipia (ffuf-ai) improvement matrix</h1>
-  <p class="lede">A baseline-to-upgrade view of Zipia (ffuf + AI brain fuzzing agent, `ffuf-ai` alias) measured on OWASP Juice Shop. Every panel tracks a practical dimension: noise, coverage, creativity, chaining, reliability, silence, reporting, token efficiency, token per vulnerability, speed, productivity and lightweightness.</p>
+  <h1>Zipia improvement matrix</h1>
+  <p class="lede">A baseline-to-upgrade view of Zipia (ffuf + AI brain fuzzing agent, `zipia` alias) measured on OWASP Juice Shop. Every panel tracks a practical dimension: noise, coverage, creativity, chaining, reliability, silence, reporting, token efficiency, token per vulnerability, speed, productivity and lightweightness.</p>
   <div class="meta-row">{header_meta}</div>
 </header>
 
@@ -733,7 +733,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;fon
 <section aria-labelledby="method-title">
   <div class="section-head">
     <h2 id="method-title">Method, references & scope</h2>
-    <p class="section-note">Everything ran against a local Docker instance of OWASP Juice Shop on 127.0.0.1. Use Zipia (ffuf-ai alias) only on systems you are authorized to test.</p>
+    <p class="section-note">Everything ran against a local Docker instance of OWASP Juice Shop on 127.0.0.1. Use Zipia only on systems you are authorized to test.</p>
   </div>
   <div class="two-col">
     <div class="panel">
@@ -766,7 +766,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;fon
 
 
 def build_markdown(matrix: Dict[str, Any], rows: List[Dict[str, Any]]) -> str:
-    lines = ["# ffuf-ai Benchmark Matrix", "", "| Metric | " + " | ".join(r["version"] for r in rows) + " |", "| --- |" + " --- |" * len(rows)]
+    lines = ["# zipia Benchmark Matrix", "", "| Metric | " + " | ".join(r["version"] for r in rows) + " |", "| --- |" + " --- |" * len(rows)]
     fields = [
         ("Overall score", "overall_score", 1),
         ("Noise control", "noise_control_score", 1),

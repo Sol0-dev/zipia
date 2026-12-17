@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DeepSeek V4.1 Flash 1214 (OpenCode Go) brain client for ffuf-ai.
+"""DeepSeek V4.1 Flash 1214 (OpenCode Go) brain client for zipia.
 
 The brain is invoked through `opencode run -m opencode-go/deepseek-v4.1-flash`
 so it uses the existing OpenCode Go authentication on this machine.
@@ -87,7 +87,7 @@ def free_model_candidates(provider: Optional[str] = None) -> List[str]:
 
 
 def _free_model_cache_path() -> str:
-    return os.path.expanduser("~/.cache/ffuf-ai/last_free_model.txt")
+    return os.path.expanduser("~/.cache/zipia/last_free_model.txt")
 
 
 def _cached_free_model() -> Optional[str]:
@@ -475,7 +475,7 @@ class Brain:
                 content = ""
         if not content:
             content = (
-                "---\ndescription: Minimal JSON-only security fuzzing brain for ffuf-ai\n"
+                "---\ndescription: Minimal JSON-only security fuzzing brain for zipia\n"
                 "mode: primary\nmodel: opencode-go/deepseek-v4.1-flash\nsteps: 1\n"
                 "permissions:\n  - action: \"*\"\n    resource: \"*\"\n    effect: deny\n---\n"
                 "You are a JSON-only web security fuzzing brain. Never call tools. "
@@ -859,7 +859,7 @@ class Brain:
                 extra_rules or "",
                 f"Output ONLY compact JSON array of [payload,category,technique] length {count}. Example: [[\"{{{{7*7}}}}\",\"ssti\",\"math canary\"]]",
             ],
-            "ffuf-ai payload generation",
+            "zipia payload generation",
         )
         deep = str(reasoning_tier).lower() == "deep"
         model_override = self.escalation_model if deep else None
@@ -872,7 +872,7 @@ class Brain:
             )
             text = self.ask(
                 ask_prompt,
-                title="ffuf-ai payload generation",
+                title="zipia payload generation",
                 model_override=model_override,
                 tier=tier,
             )
@@ -947,7 +947,7 @@ class Brain:
                 ("URL mode: %20 for spaces, %23 for #." if url_position else "Payloads single-line."),
                 f'Output ONLY JSON object: {{"summary":"...","findings":[{{"title":"...","severity":"critical|high|medium|low|info","confidence":0.0,"category":"...","payload":"...","evidence":"...","recommendation":"...","owasp_refs":["..."]}}]{next_schema}}}. Empty findings if none. No markdown/prose.',
             ],
-            f"ffuf-ai analysis round {round_num}",
+            f"zipia analysis round {round_num}",
         )
         model_override = self.escalation_model if deep else None
         tier = "deep" if deep else "cheap"
@@ -960,7 +960,7 @@ class Brain:
             )
             text = self.ask(
                 ask_prompt,
-                title=f"ffuf-ai analysis round {round_num}" + (" [deep]" if deep else ""),
+                title=f"zipia analysis round {round_num}" + (" [deep]" if deep else ""),
                 model_override=model_override,
                 tier=tier,
             )
@@ -1013,12 +1013,12 @@ class Brain:
                 "TASK: Authorization analysis across identities. Flag real IDOR/BOLA (secondary reads/changes another user's object or body exposes owner identity), broken access control (anonymous gets authenticated data), privilege escalation/BFLA, auth bypass. Compare status, length, body per same payload; 401/403 for anonymous is normal. No duplicate/unsupported claims; include deterministic_signals if present. OWNERSHIP: never claim 'primary-owned'/'user1-owned'/'owned by primary' unless an ownership proof marker is present (ownership_proof=true); else say cross-user accessible.",
                 f"Output ONLY JSON object: {{\"summary\":\"...\",\"findings\":[{{\"title\":\"...\",\"severity\":\"critical|high|medium|low|info\",\"confidence\":0.0,\"category\":\"idor|bola|broken-access-control|privilege-escalation|auth-bypass|...\",\"payload\":\"...\",\"identity\":\"secondary|anonymous|primary\",\"evidence\":\"...\",\"recommendation\":\"...\",\"owasp_refs\":[\"...\"]}}],\"next_payloads\":[[\"payload\",\"category\",\"technique\"]]}} <= {next_count} next_payloads. Evidence <=240 chars. No markdown/prose.",
             ],
-            "ffuf-ai authorization analysis",
+            "zipia authorization analysis",
         )
         deep = str(reasoning_tier).lower() == "deep"
         text = self.ask(
             prompt,
-            title="ffuf-ai authorization analysis",
+            title="zipia authorization analysis",
             model_override=self.escalation_model if deep else None,
             tier="deep" if deep else "cheap",
         )
@@ -1063,6 +1063,6 @@ Return ONLY raw JSON:
 {{"login_url":"...", "method":"POST", "content_type":"form|json", "fields":{{"field_name":"username|password|..."}} }}
 where values are the literal placeholder tokens "username", "password", "email", "confirm_password" or fixed values copied from hidden fields. Do not include real secrets.
 """
-        text = self.ask(prompt, title="ffuf-ai login form planner")
+        text = self.ask(prompt, title="zipia login form planner")
         raw = extract_json(text)
         return raw if isinstance(raw, dict) else {}
