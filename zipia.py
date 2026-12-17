@@ -737,7 +737,7 @@ def canonicalize_body(body: str, payloads: Optional[Iterable[str]] = None) -> st
     """Normalize volatile noise and echoed payloads before comparing responses."""
     if not body:
         return ""
-    tokens = list(payloads or []) + ["__ffufai_baseline__"]
+    tokens = list(payloads or []) + ["__zipia_baseline__"]
     text = _replace_payload_tokens(body, tokens)
     stripped = text.lstrip()
     if stripped[:1] in ("{", "["):
@@ -1014,12 +1014,12 @@ def probe_baseline(
         tmpl,
         identity,
         base_cookie,
-        "__ffufai_baseline__",
+        "__zipia_baseline__",
         timeout=timeout,
         verify_tls=verify_tls,
     )
     probe_ms = round((time.perf_counter() - t_probe) * 1000.0, 2)
-    norm = canonicalize_body(res["body"], ["__ffufai_baseline__"])
+    norm = canonicalize_body(res["body"], ["__zipia_baseline__"])
     headers = res.get("headers") or {}
     observations: List[str] = []
     if headers:
@@ -1140,7 +1140,7 @@ def canary_signals(
     ):
         signals.append("possible_open_redirect_location")
     if headers:
-        if headers.get("x-ffufai-canary") or headers.get("x-ffufai-injected"):
+        if headers.get("x-zipia-canary") or headers.get("x-zipia-injected"):
             signals.append("possible_crlf_header_injection")
     # High-precision deterministic content signals.
     if detect_directory_listing_marker(body):
@@ -1876,7 +1876,7 @@ def run_ssrf_oast_phase(
                                 seen_nonces.add(nonce)
                                 host = f"{nonce}.{domain}"
                                 scheme = "http" if i % 2 == 0 else "https"
-                                payload = f"{scheme}://{host}/ffufai/{nonce}"
+                                payload = f"{scheme}://{host}/zipia/{nonce}"
                                 probes_report.append({"nonce": nonce, "payload": payload, "host": host})
                                 probes_payloads.append(
                                     {
@@ -3647,7 +3647,7 @@ def run_framework_passive_checks(
         "inventory_probe_ran": False,
     }
     origin = f"{urlparse(tmpl.url).scheme}://{urlparse(tmpl.url).netloc}"
-    marker_url = tmpl.url.replace(tmpl.keyword, "__ffufai_check__")
+    marker_url = tmpl.url.replace(tmpl.keyword, "__zipia_check__")
 
     if "A02" in owasp_sel or "API8" in owasp_sel:
         flags["passive_ran"] = True
@@ -3698,7 +3698,7 @@ def run_framework_passive_checks(
     if "API3" in api_sel or "A04" in owasp_sel or "API1" in api_sel:
         flags["sensitive_check_ran"] = True
         res = perform_request(
-            tmpl, primary, base_cookie, "__ffufai_baseline__", timeout=args.timeout, verify_tls=verify_tls
+            tmpl, primary, base_cookie, "__zipia_baseline__", timeout=args.timeout, verify_tls=verify_tls
         )
         body = res.get("body", "")
         keys: set = set()
@@ -3895,7 +3895,7 @@ def run_oracle_phase(
 
     # --- Optional concurrent state/race oracle ------------------------------
     if getattr(args, "race_oracle", False):
-        seed_payload = next((str(h.get("payload")) for h in all_enriched if h.get("payload")), "__ffufai_race_probe__")
+        seed_payload = next((str(h.get("payload")) for h in all_enriched if h.get("payload")), "__zipia_race_probe__")
 
         def normalized_probe(p: str) -> Dict[str, Any]:
             r = probe(p)
@@ -3927,7 +3927,7 @@ def run_oracle_phase(
     # --- Optional second-order delayed observation --------------------------
     second_urls = list(getattr(args, "second_order_url", None) or [])
     if second_urls:
-        marker = str(getattr(args, "second_order_marker", "ffufai-stored-canary") or "ffufai-stored-canary")
+        marker = str(getattr(args, "second_order_marker", "zipia-stored-canary") or "zipia-stored-canary")
         probe_fns = [
             (lambda u=u: fetch_url_with_identity(u, primary, base_cookie, timeout=getattr(args, "timeout", 10), verify_tls=verify_tls))
             for u in second_urls[:8]
@@ -7529,7 +7529,7 @@ def add_scan_options(ap: argparse.ArgumentParser) -> None:
     g.add_argument("--race-oracle", action="store_true", help="opt-in concurrent state/race oracle on the current target request")
     g.add_argument("--browser-oracle", action="store_true", help="opt-in headless-browser XSS confirmation (requires Playwright/Chromium)")
     g.add_argument("--second-order-url", action="append", help="follow-up URL to re-check for stored payload markers (repeatable)")
-    g.add_argument("--second-order-marker", default="ffufai-stored-canary", help="marker to look for in second-order observations")
+    g.add_argument("--second-order-marker", default="zipia-stored-canary", help="marker to look for in second-order observations")
     g.add_argument("--second-order-delay", type=float, default=0.0, help="seconds to wait before second-order re-check (default: 0)")
 
     g = ap.add_argument_group("wordlists (SecLists + custom)")
@@ -8111,9 +8111,9 @@ def run_self_tests() -> None:
 
     race_res = race_oracle(race_probe, "x", concurrency=3)
     assert race_res["confirmed"] is True and race_res["distinct_states"] >= 2, race_res
-    so_yes = second_order_oracle([lambda: {"status": 200, "length": 10, "body": "stored ffufai-canary here"}], "ffufai-canary")
+    so_yes = second_order_oracle([lambda: {"status": 200, "length": 10, "body": "stored zipia-canary here"}], "zipia-canary")
     assert so_yes["confirmed"] is True, so_yes
-    so_no = second_order_oracle([lambda: {"status": 200, "length": 2, "body": "no"}], "ffufai-canary")
+    so_no = second_order_oracle([lambda: {"status": 200, "length": 2, "body": "no"}], "zipia-canary")
     assert so_no["confirmed"] is False, so_no
 
 

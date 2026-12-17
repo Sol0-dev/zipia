@@ -394,7 +394,7 @@ def verify_identity(
     if identity.basic_auth:
         session.auth = identity.basic_auth
     # Use target without keyword replaced by a harmless marker.
-    url = target_url.replace(keyword, "__ffufai_check__")
+    url = target_url.replace(keyword, "__zipia_check__")
     try:
         resp = session.get(url, timeout=timeout, allow_redirects=True)
     except requests.RequestException as exc:
@@ -519,10 +519,10 @@ def _json_login(
 def _generate_credentials(identity: Identity, is_email: bool = True) -> None:
     suffix = secrets.token_hex(4)
     if not identity.username:
-        identity.username = f"ffufai_{suffix}@example.local" if is_email else f"ffufai_{suffix}"
+        identity.username = f"zipia_{suffix}@example.local" if is_email else f"zipia_{suffix}"
     if not identity.password:
         alphabet = string.ascii_letters + string.digits
-        identity.password = "FfufAI_" + "".join(secrets.choice(alphabet) for _ in range(18)) + "!"
+        identity.password = "Zipia_" + "".join(secrets.choice(alphabet) for _ in range(18)) + "!"
     identity.generated = True
 
 

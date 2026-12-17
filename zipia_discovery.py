@@ -1205,7 +1205,7 @@ def save_state_graph(path: str, graph: Dict[str, Any]) -> None:
 def timing_oracle(
     probe_fn: Callable[[str], Dict[str, Any]],
     payload: str,
-    baseline_payload: str = "__ffufai_oracle_baseline__",
+    baseline_payload: str = "__zipia_oracle_baseline__",
     samples: int = 3,
     min_delta: float = 1.2,
     min_margin: float = 0.25,
