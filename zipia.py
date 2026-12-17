@@ -12671,49 +12671,221 @@ def run_task_command(args: argparse.Namespace) -> int:
     return 4
 
 
-def run_retest_command(args: argparse.Namespace) -> int:
-    """CLI entrypoint for `zipia retest`: re-run earlier findings later."""
-    run_dir = os.path.abspath(args.run_dir)
-    store = FindingsStore(run_dir)
-    if not store.list_findings():
-        print(f"[!] no findings found in {run_dir}", file=sys.stderr)
-        return 2
-    base_report = None
+def _retest_load_report(run_dir: str) -> Optional[Dict[str, Any]]:
     report_path = os.path.join(run_dir, "report.json")
-    if os.path.exists(report_path):
+    if not os.path.exists(report_path):
+        return None
+    try:
+        data = json.load(open(report_path, "r", encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _retest_resolve_target(run_dir: str, base_report: Optional[Dict[str, Any]]) -> str:
+    """Find the original target URL for a past run from its saved artifacts."""
+    candidates: List[Any] = []
+    if isinstance(base_report, dict):
+        candidates.extend([base_report.get("target"), base_report.get("url")])
+        dt_link = base_report.get("default_task")
+        if isinstance(dt_link, dict):
+            candidates.append(dt_link.get("target"))
+        for key in ("surface_map", "mapping", "coverage_ledger", "coverage"):
+            obj = base_report.get(key)
+            if isinstance(obj, dict):
+                candidates.extend([obj.get("target"), obj.get("seed_url"), obj.get("origin"), obj.get("url")])
+    for rel in ("hits/surface_map.json", "surface_map.json", "coverage_ledger.json", "hits/endpoint_map.json"):
+        path = os.path.join(run_dir, rel)
+        if not os.path.exists(path):
+            continue
         try:
-            base_report = json.load(open(report_path, "r", encoding="utf-8"))
+            obj = json.load(open(path, "r", encoding="utf-8"))
         except Exception:
-            base_report = None
+            continue
+        if isinstance(obj, dict):
+            candidates.extend([obj.get("target"), obj.get("seed_url"), obj.get("origin"), obj.get("url")])
+            summary = obj.get("summary")
+            if isinstance(summary, dict):
+                candidates.append(summary.get("target"))
+    try:
+        task = load_default_task()
+        for link in reversed(task.get("links") or []):
+            if not isinstance(link, dict):
+                continue
+            if os.path.abspath(str(link.get("run_dir") or "")) == os.path.abspath(run_dir):
+                candidates.extend([link.get("target"), link.get("url")])
+    except Exception:
+        pass
+    for raw in candidates:
+        value = str(raw or "").strip()
+        if value.startswith(("http://", "https://")):
+            return value
+    return ""
+
+
+def _retest_update_graph_goal(run_dir: str, goal: str, target: str) -> bool:
+    """Update or create the task goal in a past exploration graph before resuming."""
+    exp_path = os.path.join(run_dir, "exploration_graph.json")
+    if not os.path.exists(exp_path):
+        return False
+    try:
+        exp_graph = ExplorationGraph(exp_path, task_id="retest", autosave=False)
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        goals = [
+            n for n in exp_graph.nodes.values()
+            if isinstance(n, dict) and n.get("kind") == "goal"
+        ]
+        goals.sort(key=lambda n: str(n.get("created_at") or ""))
+        if goals:
+            primary = goals[0]
+            primary["label"] = str(goal or "")[:1000]
+            primary["status"] = "open"
+            primary["updated_at"] = now
+            data = primary.setdefault("data", {})
+            data["updated_by"] = "retest"
+            data["updated_at"] = now
+            if target:
+                data["target"] = target
+            for key in ("proven_by", "prove_reason", "proven_at"):
+                data.pop(key, None)
+            for other in goals[1:]:
+                if other.get("status") != "met":
+                    other["status"] = "met"
+                    other["updated_at"] = now
+                    other.setdefault("data", {})["superseded_by_retest"] = True
+        else:
+            exp_graph.add_goal(goal, data={"target": target, "updated_by": "retest"}, source="retest")
+        exp_graph.status = "running"
+        exp_graph.closed_reason = ""
+        exp_graph.updated_at = now
+        exp_graph.revision = int(exp_graph.revision or 0) + 1
+        exp_graph.autosave = True
+        exp_graph.save()
+        return True
+    except Exception:
+        return False
+
+
+def _retest_continue_task(args: argparse.Namespace, run_dir: str, target: str, goal: str) -> int:
+    """Continue a past run through the normal task engine in the same run folder."""
+    argv: List[str] = [
+        "task",
+        "-u",
+        target,
+        "--goal",
+        goal,
+        "--output",
+        run_dir,
+        "--once",
+    ]
+    primary_bearer = _primary_bearer_arg(args)
+    primary_cookie = _primary_cookie_arg(args)
+    secondary_bearer = _secondary_bearer_arg(args)
+    secondary_cookie = _secondary_cookie_arg(args)
+    for flag, value in (
+        ("--bearer", primary_bearer),
+        ("--cookie", primary_cookie),
+        ("--user2-bearer", secondary_bearer),
+        ("--user2-cookie", secondary_cookie),
+    ):
+        if value:
+            argv.extend([flag, str(value)])
+    if getattr(args, "authz", False):
+        argv.append("--authz")
+    if getattr(args, "free", False):
+        argv.append("--free")
+    else:
+        argv.extend(["--model", str(getattr(args, "model", DEFAULT_MODEL) or DEFAULT_MODEL)])
+    if getattr(args, "insecure", False):
+        argv.append("--insecure")
+    noise = getattr(args, "noise_profile", None)
+    if noise:
+        argv.extend(["--noise-profile", str(noise)])
+    if getattr(args, "silent", False):
+        argv.append("--silent")
+    try:
+        rc = main(argv)
+        return int(rc or 0)
+    except SystemExit as exc:
+        try:
+            return int(exc.code or 0)
+        except Exception:
+            return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+def run_retest_command(args: argparse.Namespace) -> int:
+    """Retest saved findings and continue the past run with the updated goal and auth."""
+    run_dir = os.path.abspath(args.run_dir)
+    if not os.path.isdir(run_dir):
+        print(f"[!] run directory not found: {run_dir}", file=sys.stderr)
+        return 2
+    base_report = _retest_load_report(run_dir)
+    target = _retest_resolve_target(run_dir, base_report)
+    store = FindingsStore(run_dir)
+    findings = store.list_findings()
     retest_bearer = _resolve_bearer(_primary_bearer_arg(args), "--bearer")
-    retest_auth_headers = {"Authorization": f"Bearer {retest_bearer}"} if retest_bearer else None
-    retester = Retester(
-        store,
-        timeout=float(args.timeout),
-        verify_tls=not bool(args.insecure),
-        delay=max(0.0, float(args.delay or 0.0)),
-        auth_headers=retest_auth_headers,
-    )
-    summary = retester.retest_all(verified_only=not bool(args.all_findings))
+    retest_cookie = _resolve_cookie(_primary_cookie_arg(args), "--cookie")
+    retest_auth_headers: Dict[str, str] = {}
+    if retest_bearer:
+        retest_auth_headers["Authorization"] = f"Bearer {retest_bearer}"
+    if retest_cookie:
+        retest_auth_headers["Cookie"] = retest_cookie
+    summary: Dict[str, Any] = {"retested": 0, "results": [], "by_status": {}, "status": "no_findings"}
+    if findings:
+        retester = Retester(
+            store,
+            timeout=float(args.timeout),
+            verify_tls=not bool(args.insecure),
+            delay=max(0.0, float(args.delay or 0.0)),
+            auth_headers=retest_auth_headers or None,
+        )
+        summary = retester.retest_all(verified_only=not bool(args.all_findings))
+        summary["status"] = "retested"
+    else:
+        summary["note"] = "no saved findings in this run; continuing directly with task testing"
     report_goal = (base_report or {}).get("goal") if isinstance(base_report, dict) else ""
     goal = str(getattr(args, "goal", None) or report_goal or load_default_task().get("goal") or "").strip()
     if not goal:
-        goal = f"Re-test saved findings in {run_dir}"
+        goal = f"Continue testing {target or run_dir}"
     goal = goal[:1200]
     default_task_link = connect_default_task(
         "retest",
         goal,
         run_dir=run_dir,
-        target=str((base_report or {}).get("target") or "") if isinstance(base_report, dict) else "",
+        target=target,
+        extra={"continued": True},
     )
+    _retest_update_graph_goal(run_dir, goal, target)
+    continuation_rc: Optional[int] = None
+    if target:
+        if not getattr(args, "silent", False):
+            print(f":: Continue : resuming past run at {target} with updated goal", file=sys.stderr)
+        continuation_rc = _retest_continue_task(args, run_dir, target, goal)
+        summary["continued"] = True
+        summary["continuation_exit_code"] = continuation_rc
+    else:
+        summary["continued"] = False
+        summary["continuation_note"] = "no target URL found in saved run artifacts"
+    # Reload artifacts changed by the continuation task, then persist the final snapshot.
+    store = FindingsStore(run_dir)
+    base_report = _retest_load_report(run_dir)
     if base_report is not None:
         base_report["retest"] = summary
         base_report["goal"] = goal
         base_report["default_task"] = default_task_link
+        if target:
+            base_report["target"] = base_report.get("target") or target
         store.write_exports(base_report=base_report)
     else:
         store.write_exports(
-            extra={"retest": summary, "target": "", "goal": goal, "default_task": default_task_link}
+            extra={
+                "retest": summary,
+                "target": target,
+                "goal": goal,
+                "default_task": default_task_link,
+            }
         )
     # Mirror retest verdicts onto the saved exploration graph so offline graph
     # artifacts agree with the findings store/report.
@@ -12733,17 +12905,20 @@ def run_retest_command(args: argparse.Namespace) -> int:
                 )
     except Exception:
         pass
-    if not args.silent:
+    if not getattr(args, "silent", False):
         print(
             f":: Retest  : retested={summary.get('retested')} by_status={json.dumps(summary.get('by_status') or {})}",
             file=sys.stderr,
         )
         for r in summary.get("results") or []:
             print(f"  {r.get('finding_id')}: {r.get('display')} — {r.get('note')}", file=sys.stderr)
+        if continuation_rc is not None:
+            print(f":: Continue : past run continued in {run_dir} (exit={continuation_rc})", file=sys.stderr)
     if args.json and not getattr(args, "silent", False):
         print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 0
-
+    if continuation_rc is not None:
+        return continuation_rc
+    return 0 if findings else 2
 
 def run_self_tests() -> None:
     """Unit-style regression checks for canary gating, dedupe and static taxonomy."""
@@ -13471,9 +13646,13 @@ EXAMPLES_TEXT = """zipia examples - copy/paste friendly
   zipia task -u 'http://target/' --goal "Test /api/items URL parameter id and header X-Debug"
   zipia fuzz -u 'http://target/search?q=FUZZ' --goal "focus on IDOR"
   zipia auth -u 'http://target' --user alice --password pass --goal "verify login"
-  zipia retest --run-dir runs/task_demo --goal "Verify findings" --bearer env:TOKEN --free
-  zipia retest --run-dir runs/task_demo --bearer env:TOKEN \
+  zipia retest --run-dir runs/task_demo --goal "Continue testing" --bearer env:TOKEN --free
+  zipia retest --run-dir runs/task_demo --goal "Continue testing" --cookie @cookie.txt \
       --model opencode/deepseek-v4.1-flash-free
+  zipia retest --run-dir runs/task_demo --goal "Continue authz testing" \
+      --bearer env:TOKEN1 --user2-bearer env:TOKEN2 --authz --free
+  zipia retest --run-dir runs/task_demo --goal "Continue authz testing" \
+      --cookie @cookie1.txt --user2-cookie @cookie2.txt --authz --free
 
 Tips: ZIPIA v7 upgrades are ON automatically, and task mode runs 3 concurrent
 workers automatically (override with --workers N when needed).
@@ -13595,35 +13774,45 @@ Good to know:
   - Retest later: zipia retest --run-dir <run>
 """
 
-RETEST_HELP = """ZIPIA RETEST - re-run saved findings later
+RETEST_HELP = """ZIPIA RETEST - re-test saved findings and continue a past run
 
 Usage:
   zipia retest --run-dir <task-run-dir> [--goal "..."] [options]
 
 Examples:
   zipia retest --run-dir runs/task_20261216_120000
-  zipia retest --run-dir runs/task_demo --goal "Verify the SQLi finding" --json
-  zipia retest --run-dir runs/task_demo --bearer env:TOKEN --free
-  zipia retest --run-dir runs/task_demo --bearer env:TOKEN \\
+  zipia retest --run-dir runs/task_demo --goal "Continue testing all endpoints" --json
+  zipia retest --run-dir runs/task_demo --goal "Continue testing" --bearer env:TOKEN --free
+  zipia retest --run-dir runs/task_demo --goal "Continue testing" --cookie @cookie.txt \\
       --model opencode/deepseek-v4.1-flash-free
+  zipia retest --run-dir runs/task_demo --goal "Continue authz testing" \\
+      --bearer env:TOKEN1 --user2-bearer env:TOKEN2 --authz --free
+  zipia retest --run-dir runs/task_demo --goal "Continue authz testing" \\
+      --cookie @cookie1.txt --user2-cookie @cookie2.txt --authz --free
 
 Classifies each finding as: Still reproducible / Fixed / Cannot confirm.
+Past runs with zero findings still continue: the saved target, goal, auth and
+graph are reused and a normal task cycle runs in the same run folder.
 
 Options:
-  --run-dir DIR          Task run folder (contains findings/findings_workflow.json)
-  --goal "..."           Goal to attach/update for retest (saved to default task)
-  --bearer TOKEN         Bearer token for replaying saved findings (@file, env:VAR or $VAR)
-  --model NAME           Model option accepted for consistent commands; retest is deterministic
-  --free                 Free-model option accepted for consistent commands
+  --run-dir DIR          Task run folder (report, graph, ledger, findings)
+  --goal "..."           New goal to attach and use for the continuation run
+  --bearer TOKEN         Primary bearer token for replay and continuation (@file, env:VAR or $VAR)
+  --cookie COOKIE        Primary Cookie header for replay and continuation (@file, env:VAR or $VAR)
+  --user2-bearer TOKEN   Second bearer token for two-account continuation (@file, env:VAR or $VAR)
+  --user2-cookie COOKIE  Second Cookie header for two-account continuation (@file, env:VAR or $VAR)
+  --authz                Run two-account authorization comparisons during continuation
+  --model NAME           Use one model (cannot be combined with --free)
+  --free                 Auto-pick a free model with failover (cannot be combined with --model)
   --insecure             Disable TLS verification
   --json                 Print results as JSON
   -q, --quiet, --silent  Suppress all output (0 bytes/0 lines; flags are equivalent)
 
 Good to know:
-  - Updates report.json / report.md and findings history in place.
-  - Retest auto-connects to the default task (runs/default_task) with its goal.
+  - Updates report.json / report.md, goal and findings history in place.
+  - Reuses coverage ledger, graph and past artifacts in the same run folder.
+  - Auto-connects to the default task (runs/default_task) with the updated goal.
 """
-
 DOCTOR_HELP = """ZIPIA DOCTOR - check installation and dependencies
 
 Usage:
@@ -13946,13 +14135,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         usage="zipia retest --run-dir <task-run-dir> [options]",
     )
     retest_p.add_argument("--run-dir", required=True, help="task run directory containing findings/findings_workflow.json")
-    retest_p.add_argument("--goal", default=None, help="goal to attach/update for this retest run")
-    retest_p.add_argument("--insecure", action="store_true", help="disable TLS verification")
-    retest_p.add_argument(
-        "--bearer", "--user1-bearer", "--bearer1",
-        dest="bearer", action=_StoreAuthAlias, extra_dest="user1_bearer",
-        help="Bearer token for replaying saved findings (literal, @file, env:VAR or $VAR)",
-    )
+    retest_p.add_argument("--goal", default=None, help="goal to attach/update for this retest or continuation run")
+    add_auth_options(retest_p)
     retest_model_g = retest_p.add_mutually_exclusive_group()
     retest_model_g.add_argument(
         "--model", default=os.environ.get("ZIPIA_MODEL", DEFAULT_MODEL),

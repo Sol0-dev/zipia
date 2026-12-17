@@ -159,17 +159,29 @@ Every command auto-connects to the shared default task (`runs/default_task`) and
 zipia fuzz -u 'http://target/search?q=FUZZ' \
   --goal "focus on IDOR; avoid admin writes"
 
-# Retest findings and attach a goal
-zipia retest --run-dir runs/task_<timestamp> --goal "Verify findings"
+# Retest findings and continue the past run with an updated goal
+zipia retest --run-dir runs/task_<timestamp> --goal "Verify findings and test remaining gaps"
 
-# Retest with bearer auth and automatic free model option
-zipia retest --run-dir runs/task_<timestamp> \
+# Continue with bearer auth and automatic free model failover
+zipia retest --run-dir runs/task_<timestamp> --goal "Continue testing" \
   --bearer env:TOKEN --free
 
-# Retest with bearer auth and one specific model
-zipia retest --run-dir runs/task_<timestamp> \
-  --bearer env:TOKEN \
+# Continue with cookie auth and one specific model
+zipia retest --run-dir runs/task_<timestamp> --goal "Continue testing" \
+  --cookie @cookie.txt \
   --model opencode/deepseek-v4.1-flash-free
+
+# Continue with two bearer tokens for authz testing
+zipia retest --run-dir runs/task_<timestamp> --goal "Continue authz testing" \
+  --bearer env:TOKEN1 --user2-bearer env:TOKEN2 --authz --free
+
+# Continue with two cookies for authz testing
+zipia retest --run-dir runs/task_<timestamp> --goal "Continue authz testing" \
+  --cookie @cookie1.txt --user2-cookie @cookie2.txt --authz --free
+
+# Continue a past run even when it had zero findings
+zipia retest --run-dir runs/task_<timestamp> --goal "Map JavaScript and test endpoints" \
+  --bearer env:TOKEN --free
 ```
 
 ## Models
