@@ -75,7 +75,6 @@ from zipia_mapping import (
     analyze_html_page,
     build_mapped_targets,
     extract_paths_from_text,
-    load_surface_map,
     map_target_surface,
     parse_openapi_document,
 )
@@ -4151,9 +4150,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
             effective_prompt_extra
             + " For each payload, set category to the relevant vulnerability class or selected framework ID; ensure every selected framework category is represented."
         ).strip()
-    map_surface_arg = getattr(args, "map_surface", True)
-    map_reuse_path = map_surface_arg if isinstance(map_surface_arg, str) else None
-    map_enabled = bool(map_surface_arg)
+    map_enabled = not getattr(args, "no_map", False)
     tmpl, base_cookie = build_template(args, require_keyword=not map_enabled)
     preflight_error = preflight_authz_identities(args)
     if preflight_error:
@@ -4285,36 +4282,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
     map_started = time.monotonic()
     endpoint_map: Dict[str, Any]
     targets: List[FuzzTarget] = []
-    if map_enabled and map_reuse_path and not getattr(args, "authz_only", False):
-        try:
-            endpoint_map = load_surface_map(map_reuse_path)
-            endpoint_map["reused_from"] = map_reuse_path
-            endpoint_map["status"] = "reused"
-            endpoint_map.setdefault("mode", "reused")
-            targets = [
-                target_from_spec(s, fallback_headers=tmpl.headers)
-                for s in endpoint_map.get("targets") or []
-            ]
-            print(f":: Map    : reusing surface map {map_reuse_path}", file=sys.stderr)
-        except Exception as exc:
-            msg = f"failed to load surface map {map_reuse_path}: {sanitize_error_message(exc)}"
-            print(f"[!] {msg}", file=sys.stderr)
-            errors.append(msg)
-            endpoint_map = {
-                "schema_version": 1,
-                "kind": "zipia_surface_map",
-                "enabled": True,
-                "status": "failed",
-                "seed_url": tmpl.url,
-                "origin": "",
-                "endpoints": [],
-                "targets": [],
-                "summary": {"endpoints": 0, "parameters": 0, "targets": 0},
-                "warnings": [],
-                "errors": [sanitize_error_message(exc)],
-                "elapsed_seconds": round(time.monotonic() - map_started, 3),
-            }
-    elif map_enabled and not getattr(args, "authz_only", False):
+    if map_enabled and not getattr(args, "authz_only", False):
         try:
             map_request_headers = dict(effective_headers(tmpl, primary, base_cookie))
             endpoint_map = map_target_surface(
@@ -4389,7 +4357,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
     with open(surface_map_path, "w", encoding="utf-8") as fh:
         json.dump(endpoint_map, fh, ensure_ascii=False, indent=2)
     map_summary = endpoint_map.get("summary") or {}
-    if endpoint_map.get("status") in ("completed", "reused"):
+    if endpoint_map.get("status") == "completed":
         print(
             f":: Map    : {endpoint_map.get('status')} endpoints={map_summary.get('endpoints', 0)} "
             f"params={map_summary.get('parameters', 0)} targets={len(targets)} "
@@ -4466,7 +4434,29 @@ def run_fuzz(args: argparse.Namespace) -> int:
         base_extra["user_instruction"] = user_prompt[:600]
     if args.techniques:
         base_extra["techniques_hint"] = args.techniques
-    if targets:
+    if targets or endpoint_map.get("endpoints"):
+        base_extra["recon_intake"] = {
+            "purpose": "Intake the mapped surface first for recon and coverage, then plan deeper AI-guided fuzzing.",
+            "coverage_goal": {
+                "endpoints_mapped": map_summary.get("endpoints", len(endpoint_map.get("endpoints") or [])),
+                "parameters_mapped": map_summary.get("parameters", 0),
+                "targets_planned": len(targets),
+                "risk_tags": map_summary.get("risk_tags") or {},
+            },
+            "highest_risk_targets": [
+                {
+                    "label": t.label,
+                    "endpoint": t.endpoint,
+                    "param": t.param,
+                    "location": t.location,
+                    "risk_score": t.risk_score,
+                    "tags": t.risk_tags,
+                }
+                for t in sorted(targets, key=lambda x: x.risk_score, reverse=True)[:8]
+            ],
+            "top_risk_endpoints": (map_summary.get("high_risk") or [])[:6],
+            "instruction": "Know what to cover before fuzzing: use mapped endpoints/parameters/risk tags to prioritize coverage and deeper cross-endpoint testing.",
+        }
         base_extra["mapped_surface"] = {
             "summary": map_summary,
             "test_plan": {
@@ -4577,10 +4567,13 @@ def run_fuzz(args: argparse.Namespace) -> int:
         "broad web vulnerability discovery with weird payloads, parser differentials, "
         "encoding bypasses and reliable canaries"
     )
-    if targets:
+    if targets or endpoint_map.get("endpoints"):
         focus += (
-            f" Mapped surface: {len(targets)} endpoint/parameter target(s); payloads are applied across "
-            "every mapped endpoint and parameter, so prioritize high-signal cross-context probes."
+            f" First intake the mapped surface ({map_summary.get('endpoints', 0)} endpoint(s), "
+            f"{map_summary.get('parameters', 0)} parameter(s), {len(targets)} coverage target(s), "
+            "risk tags and relationship hints) before deeper fuzzing. Plan payloads that cover every "
+            "mapped endpoint/parameter context, start with highest-risk targets, and prioritize "
+            "high-signal cross-endpoint/cross-context probes."
         )
     if framework_mode:
         deep_focus = build_deep_focus(selection)
@@ -4878,6 +4871,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
             pub_ids,
             {
                 "techniques_hint": args.techniques or "",
+                "recon_intake": base_extra.get("recon_intake") or {},
                 "previous_round_summary": (payload_history[-1]["summary"] if payload_history else "")[:300],
                 "previous_findings_count": len(findings),
                 "response_feedback": feedback_for_brain(round_feedback, limit=5),
@@ -5487,12 +5481,11 @@ def run_fuzz(args: argparse.Namespace) -> int:
         "schema_version": endpoint_map.get("schema_version", 1),
         "kind": endpoint_map.get("kind", "zipia_surface_map"),
         "status": endpoint_map.get("status"),
-        "mode": endpoint_map.get("mode") or ("reused" if endpoint_map.get("reused_from") else "fresh"),
+        "mode": "fresh",
         "artifact": "hits/surface_map.json",
         "compatibility_artifact": "hits/endpoint_map.json",
         "summary": map_summary,
         "metrics": mapping_metrics,
-        "reused_from": endpoint_map.get("reused_from"),
     }
     report = {
         "tool": "zipia",
@@ -5631,7 +5624,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
                 "feedback_guided_mutation": bool(chained_rounds > 0 and mutation_loop_report.get("feedback_items_total", 0) > 0),
                 "stateful_session_graph": bool(sg_summary.get("sequences", 0) > 0 and sg_summary.get("edges", 0) > 0),
                 "verification_oracles": bool(oracle_results and oracle_results.get("status") == "completed"),
-                "surface_mapping": endpoint_map.get("status") in ("completed", "reused"),
+                "surface_mapping": endpoint_map.get("status") == "completed",
                 "risk_ranked_mapping": bool(map_summary.get("risk_tags")),
                 "pairwise_multi_parameter_testing": timings.get("pairwise", 0.0) > 0,
             },
@@ -7462,12 +7455,8 @@ def add_scan_options(ap: argparse.ArgumentParser) -> None:
 
     g = ap.add_argument_group("endpoint & parameter mapping (runs before fuzzing, ON by default)")
     g.add_argument(
-        "--map", "--map-surface", dest="map_surface", nargs="?", const=True, default=True, metavar="SURFACE_MAP",
-        help="map reachable endpoints and parameters first (default: ON); pass a surface_map.json path to reuse a prior map",
-    )
-    g.add_argument(
-        "--no-map", dest="map_surface", action="store_false",
-        help="disable endpoint/parameter mapping and only fuzz the seed FUZZ location",
+        "--no-map", dest="no_map", action="store_true",
+        help="skip automatic endpoint/parameter mapping and fuzz only the seed FUZZ location",
     )
     g.add_argument("--map-depth", type=int, default=2, help="same-origin crawl depth for endpoint mapping (default: 2)")
     g.add_argument("--map-max-pages", type=int, default=20, help="max pages fetched while mapping (default: 20)")
@@ -8137,9 +8126,9 @@ EXAMPLES_TEXT = """zipia examples - copy/paste friendly
   zipia fuzz -u 'http://target/api/notes/FUZZ' --user alice --password pass \\
       --user2 bob --password2 bobpass --authz --authz-url 'http://target/api/notes/1'
 
-5) Reuse a saved map (mapping runs automatically first in every normal run)
+5) Mapping is automatic first in every normal run (for recon and coverage)
   zipia -u 'http://target/search?q=FUZZ'                  # map first, then fuzz
-  zipia fuzz --map runs/<timestamp>/hits/surface_map.json  # reuse an earlier map
+  zipia -u 'http://target/search?q=FUZZ' --no-map         # focused seed-only run
 
 6) Advanced: token / cookie sessions
   zipia fuzz -u 'http://target/api/items/FUZZ' \\
@@ -8194,7 +8183,6 @@ FUZZ_HELP = """ZIPIA FUZZ - automatically map the target, test it, verify and re
 Usage:
   zipia <target-with-FUZZ> [options]
   zipia fuzz -u <target-with-FUZZ> [options]
-  zipia fuzz --map runs/<old-run>/hits/surface_map.json [options]
 
 Start here:
   zipia -u 'http://target.local/search?q=FUZZ'
@@ -8213,7 +8201,6 @@ Common options:
   --dry-run              Preview the payload plan without sending requests
   --rounds N             Number of AI rounds (default 2)
   --count N              AI payloads per round (default 12)
-  --map [FILE]           Map automatically first; pass a saved map to reuse
   --no-map               Skip automatic mapping and fuzz only the seed FUZZ point
   --register             Auto-create test account(s)
   --user/--password      Log in with an existing account
@@ -8225,9 +8212,10 @@ Common options:
   -v, --verbose          Show detailed progress
 
 Good to know:
-  - Mapping runs automatically first, then fuzzing. Deep discovery is ON by default.
+  - Mapping runs automatically first, feeds the AI coverage intake, then fuzzing begins.
+  - Deep discovery (novelty, feedback, oracles, state graph) is ON by default.
   - Reports: report.md, report.json, report.html and report.pdf in the output folder.
-  - The surface map is saved to hits/surface_map.json.
+  - The automatic recon map is saved to hits/surface_map.json and given to the AI first.
   - Need wordlists, OWASP modes, SSRF, cookies or tuning flags? See all flags:
       zipia fuzz --help-all
   - More copy/paste examples: zipia examples
@@ -8510,21 +8498,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     if args.command == "fuzz":
-        map_arg = getattr(args, "map_surface", True)
-        if isinstance(map_arg, str):
-            if not os.path.isfile(map_arg):
-                fuzz_p.error(f"surface map file not found: {map_arg}")
-            if not args.url and not args.request:
-                try:
-                    loaded_map = load_surface_map(map_arg)
-                    seed = str(loaded_map.get("seed_url") or "")
-                    if not seed:
-                        eps = loaded_map.get("endpoints") or []
-                        seed = str((eps[0] or {}).get("url") or "") if eps else ""
-                    if seed:
-                        args.url = seed
-                except Exception as exc:
-                    fuzz_p.error(f"could not read surface map {map_arg}: {exc}")
         if not args.url and not args.request:
             fuzz_p.error("either -u/--url or --request is required")
         if not args.output:

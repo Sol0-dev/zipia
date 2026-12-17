@@ -95,13 +95,13 @@ VERSION_META = {
     },
     "v6": {
         "label": "Map-First, Relationship-Driven Discovery",
-        "description": "Maps the authorized surface before fuzzing, risk-ranks endpoints/parameters, reuses a persistent surface_map.json, seeds the existing state graph, adds bounded pairwise multi-parameter probes, and reports coverage/chain-depth metrics.",
+        "description": "Automatically maps the authorized surface first for recon and coverage, feeds a compact intake to the AI brain before deeper fuzzing, risk-ranks endpoints/parameters, seeds the existing state graph, adds bounded pairwise multi-parameter probes, and reports coverage/chain-depth metrics.",
         "changes": [
-            "Mandatory map-first phase (OpenAPI/Swagger probe before crawl, HTML/forms, JS bundles, robots/sitemap, bounded GET confirmation) with reusable surface_map.json schema",
+            "Mandatory automatic recon/map phase (OpenAPI/Swagger probe before crawl, HTML/forms, JS bundles, robots/sitemap, bounded GET confirmation) with surface_map.json artifact and AI recon intake",
             "Risk tagging and ranking before fuzzing: BOLA/object-id, SSRF, LFI, injection/SQLi/XSS, state-changing, admin/auth and mapping error anomalies",
             "Existing v5 state graph seeded with mapped endpoints, parameters and unverified relationship hypotheses (verified chain depth still required)",
             "Bounded risk/dependency-guided pairwise multi-parameter probes (no Cartesian explosion) merged into analysis/evidence flow",
-            "CLI: zipia <target> maps automatically first then fuzzes; zipia fuzz --map <saved> reuses a map; --no-map escape hatch",
+            "CLI: zipia <target> maps automatically first for recon/coverage, then AI intake and deeper fuzzing; --no-map escape hatch",
             "New short metrics: endpoint/parameter coverage, map completeness, cross-endpoint chain depth, multi-parameter findings, time-to-map vs pairwise time",
         ],
     },

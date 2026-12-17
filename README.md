@@ -13,7 +13,7 @@ Zipia is a smart fuzzing tool that maps the target surface first, keeps **ffuf**
 
 ## What it does
 
-- Maps the authorized endpoint/parameter surface automatically before fuzzing and saves a reusable `surface_map.json`
+- Automatically maps authorized endpoints/parameters first for recon and coverage, then lets the AI brain intake that surface before deeper fuzzing
 - Risk-ranks targets before fuzzing (BOLA/object-id, SSRF, LFI, injection, state-changing, admin/auth)
 - Seeds the state graph with mapped endpoints, parameters and relationship hypotheses
 - Runs bounded pairwise multi-parameter probes without combinatorial explosion
@@ -96,14 +96,14 @@ zipia 'http://target.local/search?q=FUZZ'
 # Mapping uses your authenticated session automatically when credentials are given.
 zipia 'http://target.local/search?q=FUZZ' --user alice --password pass
 
-# Reuse a saved map from an earlier run instead of mapping again.
-zipia fuzz --map runs/<timestamp>/hits/surface_map.json
+# The AI brain receives the mapped surface first, then plans coverage and deep probes.
+# Mapping is saved for audit and coverage metrics on every run.
 
 # Disable automatic mapping or pairwise interaction probes for a focused run.
 zipia 'http://target.local/search?q=FUZZ' --no-map --no-pairwise
 ```
 
-The run directory keeps `hits/surface_map.json` (versioned endpoint/parameter inventory, risk tags, relationship hypotheses and bounded pairwise test plan), plus `hits/endpoint_map.json` for compatibility. Reports include endpoint/parameter coverage, map completeness, cross-endpoint chain depth and time-to-map metrics. Relationship edges are hypotheses until a verified test exercises them.
+The run directory keeps `hits/surface_map.json` (versioned endpoint/parameter inventory, risk tags, relationship hypotheses and bounded pairwise test plan), plus `hits/endpoint_map.json` for compatibility. The AI planner receives this intake first so it knows the mapped coverage targets before fuzzing deeper. Reports include endpoint/parameter coverage, map completeness, cross-endpoint chain depth and time-to-map metrics. Relationship edges are hypotheses until a verified test exercises them.
 
 ## Login and two account testing
 

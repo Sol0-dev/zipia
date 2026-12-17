@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 import re
 import time
 from collections import deque
@@ -1528,26 +1527,6 @@ def build_relationships(endpoints: Sequence[Dict[str, Any]], limit: int = 60) ->
                 if id_overlap:
                     add(src_id, dst_id, "shared_identifier_hypothesis", id_overlap, "matching resource identifier names")
     return relations
-
-
-def load_surface_map(path: str) -> Dict[str, Any]:
-    """Load a previously saved surface_map.json / endpoint_map.json artifact."""
-    with open(path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-    if not isinstance(data, dict):
-        raise ValueError("surface map must be a JSON object")
-    if not isinstance(data.get("endpoints"), list):
-        raise ValueError("surface map is missing an 'endpoints' list")
-    if not isinstance(data.get("targets"), list):
-        data["targets"] = []
-    if not isinstance(data.get("summary"), dict):
-        data["summary"] = {
-            "endpoints": len(data.get("endpoints") or []),
-            "parameters": sum(len(ep.get("params") or []) for ep in data.get("endpoints") or []),
-            "targets": len(data.get("targets") or []),
-        }
-    data.setdefault("reused_from", os.path.abspath(path))
-    return data
 
 
 # ---------------------------------------------------------------------------
