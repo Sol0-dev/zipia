@@ -120,9 +120,13 @@ zipia fuzz -u 'http://target.local/api/items/FUZZ' \
 zipia fuzz -u 'http://target.local/api/items/FUZZ' \
   --bearer @token1.txt --user2-bearer @token2.txt --authz
 
-# Bearer auth with a free model.
+# Bearer auth with automatic free model failover.
 zipia fuzz -u 'http://target.local/api/items/FUZZ' \
-  --bearer env:TOKEN --free \
+  --bearer env:TOKEN --free
+
+# Bearer auth with one specific model.
+zipia fuzz -u 'http://target.local/api/items/FUZZ' \
+  --bearer env:TOKEN \
   --model opencode/deepseek-v4.1-flash-free
 
 zipia fuzz -u 'http://target.local/api/items/FUZZ' \
@@ -158,9 +162,13 @@ zipia fuzz -u 'http://target/search?q=FUZZ' \
 # Retest findings and attach a goal
 zipia retest --run-dir runs/task_<timestamp> --goal "Verify findings"
 
-# Retest with bearer auth and consistent model options
+# Retest with bearer auth and automatic free model option
 zipia retest --run-dir runs/task_<timestamp> \
-  --bearer env:TOKEN --free \
+  --bearer env:TOKEN --free
+
+# Retest with bearer auth and one specific model
+zipia retest --run-dir runs/task_<timestamp> \
+  --bearer env:TOKEN \
   --model opencode/deepseek-v4.1-flash-free
 ```
 
@@ -220,8 +228,8 @@ Core options only; everything else is automatic with sensible defaults.
 --cookie/--bearer      Raw session credentials (@file, env:VAR, $VAR)
 --authz                Test IDOR/BOLA between accounts
 --authz-url URL        Fixed resource URL for cross-user check
---free                 Auto-pick a free model
---model NAME           Choose a model
+--free                 Auto-pick a free model (use this OR --model, not both)
+--model NAME           Choose one model (use this OR --free, not both)
 --insecure             Disable TLS verification
 --output DIR           Output folder (default runs/<timestamp>)
 -q, --quiet, --silent  Suppress all output (equivalent flags; 0 bytes/0 lines)

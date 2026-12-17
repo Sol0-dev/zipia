@@ -8916,12 +8916,13 @@ def add_scan_options(ap: argparse.ArgumentParser, *, require_goal: bool = False)
     g.add_argument("-H", "--header", action="append", help="request header (repeatable)")
 
     g = ap.add_argument_group("AI / run")
-    g.add_argument(
+    model_g = g.add_mutually_exclusive_group()
+    model_g.add_argument(
         "--model",
         default=os.environ.get("ZIPIA_MODEL", DEFAULT_MODEL),
-        help="model name or alias (free, opencode, opencode-go)",
+        help="choose one model name or alias (cannot be combined with --free)",
     )
-    g.add_argument("--free", "--free-model", dest="free", action="store_true", help="auto-pick a free model")
+    model_g.add_argument("--free", "--free-model", dest="free", action="store_true", help="auto-pick a free model with failover (cannot be combined with --model)")
     g.add_argument(
         "--goal", dest="goal", default=None, required=require_goal,
         help="goal / AI instruction (focus or avoid; saved to default task)",
@@ -13470,8 +13471,9 @@ EXAMPLES_TEXT = """zipia examples - copy/paste friendly
   zipia task -u 'http://target/' --goal "Test /api/items URL parameter id and header X-Debug"
   zipia fuzz -u 'http://target/search?q=FUZZ' --goal "focus on IDOR"
   zipia auth -u 'http://target' --user alice --password pass --goal "verify login"
-  zipia retest --run-dir runs/task_demo --goal "Verify findings" \
-      --bearer env:TOKEN --free --model opencode/deepseek-v4.1-flash-free
+  zipia retest --run-dir runs/task_demo --goal "Verify findings" --bearer env:TOKEN --free
+  zipia retest --run-dir runs/task_demo --bearer env:TOKEN \
+      --model opencode/deepseek-v4.1-flash-free
 
 Tips: ZIPIA v7 upgrades are ON automatically, and task mode runs 3 concurrent
 workers automatically (override with --workers N when needed).
@@ -13513,7 +13515,7 @@ Key options:
   --register             Auto-create test account(s)
   --user/--password      Existing account login
   --authz                Test IDOR/BOLA between two accounts
-  --free / --model NAME  Use a free model or pick one
+  --free / --model NAME  Pick one: --free for auto free failover OR --model NAME
   --output DIR           Output folder (default runs/<timestamp>)
   -q, --quiet, --silent  Suppress all output (0 bytes/0 lines; flags are equivalent)
 
@@ -13578,7 +13580,7 @@ Key options:
   --no-retest            Skip retester pass
   --noise-profile NAME   Request pacing: off, quiet, balanced, aggressive
   --user/--user2, --cookie/--user2-cookie, --bearer/--user2-bearer   Identities
-  --free / --model NAME  Use a free model or pick one
+  --free / --model NAME  Pick one: --free for auto free failover OR --model NAME
   --output DIR           Output folder (default runs/task_<timestamp>)
   -q, --quiet, --silent  Suppress all output (0 bytes/0 lines; flags are equivalent)
 
@@ -13601,8 +13603,9 @@ Usage:
 Examples:
   zipia retest --run-dir runs/task_20261216_120000
   zipia retest --run-dir runs/task_demo --goal "Verify the SQLi finding" --json
+  zipia retest --run-dir runs/task_demo --bearer env:TOKEN --free
   zipia retest --run-dir runs/task_demo --bearer env:TOKEN \\
-      --model opencode/deepseek-v4.1-flash-free --free
+      --model opencode/deepseek-v4.1-flash-free
 
 Classifies each finding as: Still reproducible / Fixed / Cannot confirm.
 
@@ -13649,7 +13652,8 @@ Examples:
   zipia models                          # show available OpenCode models and free shortcuts
   zipia -u 'http://target/FUZZ' --free  # auto-pick a free model with failover
   zipia -u 'http://target/FUZZ' --model opencode/deepseek-v4.1-flash-free
-  zipia retest --run-dir runs/task_demo --bearer env:TOKEN --free \\
+  zipia retest --run-dir runs/task_demo --bearer env:TOKEN --free
+  zipia retest --run-dir runs/task_demo --bearer env:TOKEN \\
       --model opencode/deepseek-v4.1-flash-free
 
 Good to know:
@@ -13859,8 +13863,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     auth_p.add_argument("-X", "--method", help="HTTP method (default GET)")
     auth_p.add_argument("-d", "--data", help="request body")
     auth_p.add_argument("-H", "--header", action="append", help="request header (repeatable)")
-    auth_p.add_argument("--model", default=os.environ.get("ZIPIA_MODEL", DEFAULT_MODEL), help="model name or alias (free, opencode, opencode-go)")
-    auth_p.add_argument("--free", "--free-model", dest="free", action="store_true", help="auto-pick a free model")
+    auth_model_g = auth_p.add_mutually_exclusive_group()
+    auth_model_g.add_argument("--model", default=os.environ.get("ZIPIA_MODEL", DEFAULT_MODEL), help="choose one model name or alias (cannot be combined with --free)")
+    auth_model_g.add_argument("--free", "--free-model", dest="free", action="store_true", help="auto-pick a free model with failover (cannot be combined with --model)")
     auth_p.add_argument("--goal", default=None, help="goal / instruction for this auth check")
     auth_p.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
     auth_p.add_argument(
@@ -13948,11 +13953,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         dest="bearer", action=_StoreAuthAlias, extra_dest="user1_bearer",
         help="Bearer token for replaying saved findings (literal, @file, env:VAR or $VAR)",
     )
-    retest_p.add_argument(
+    retest_model_g = retest_p.add_mutually_exclusive_group()
+    retest_model_g.add_argument(
         "--model", default=os.environ.get("ZIPIA_MODEL", DEFAULT_MODEL),
-        help="model name or alias (accepted for consistent commands; retest is deterministic)",
+        help="model name or alias for consistent commands; cannot be combined with --free",
     )
-    retest_p.add_argument("--free", "--free-model", dest="free", action="store_true", help="use a free model in other commands; accepted for consistent commands")
+    retest_model_g.add_argument("--free", "--free-model", dest="free", action="store_true", help="free model option for consistent commands; cannot be combined with --model")
     retest_p.add_argument(
         "--noise-profile",
         choices=("off", "quiet", "balanced", "aggressive"),
