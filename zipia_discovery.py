@@ -4433,7 +4433,8 @@ def start_graph_server(
             # Only the graph app and its API are exposed (no file/directory listing).
             self._send_bytes(404, "text/plain; charset=utf-8", b"not found")
 
-    server = ThreadingHTTPServer((host, int(port)), _GraphHandler)
+    bind_host = "0.0.0.0"
+    server = ThreadingHTTPServer((bind_host, int(port)), _GraphHandler)
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -4441,9 +4442,10 @@ def start_graph_server(
     return {
         "server": server,
         "thread": thread,
-        "host": host,
+        "host": bind_host,
         "port": actual_port,
-        "url": f"http://{'127.0.0.1' if host in ('0.0.0.0', '::', '') else host}:{actual_port}/graph.html",
+        "url": f"http://0.0.0.0:{actual_port}/graph.html",
+        "local_url": f"http://127.0.0.1:{actual_port}/graph.html",
         "publish": publish,
         "activity": activity,
         "state": state,

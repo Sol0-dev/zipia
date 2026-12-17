@@ -49,15 +49,15 @@ Short help is available with `zipia --help`, `zipia fuzz --help`, `zipia auth --
 
 ## Live exploration graph
 
-A full-stack live graph web app starts automatically at run start on a free localhost port. No setup needed. Zipia prints:
+A full-stack live graph web app starts automatically at run start on a free port and binds to `0.0.0.0` so it is reachable from all interfaces. No setup needed. Zipia prints:
 
 ```text
-:: Graph : live at http://127.0.0.1:<port>/graph.html
+:: Graph : live at http://0.0.0.0:<port>/graph.html
 ```
 
-Open that URL in a browser to watch real-time updates. The page is backed by live API endpoints and a Server-Sent Events stream (graph, findings, coverage, activity, node details) with tabs for **Graph**, **Findings**, **Coverage**, and **Activity**. No JSON file polling is needed while the server runs. A final snapshot is saved as `graph.html` and `graph.json` in the run folder for offline use.
+Open that URL in a browser to watch real-time updates. On the same machine you can also use `http://127.0.0.1:<port>/graph.html`. The page is backed by live API endpoints and a Server-Sent Events stream (graph, findings, coverage, activity, node details) with tabs for **Graph**, **Findings**, **Coverage**, and **Activity**. No JSON file polling is needed while the server runs. A final snapshot is saved as `graph.html` and `graph.json` in the run folder for offline use.
 
-The graph server binds to `0.0.0.0` (all interfaces). Nodes are arranged left-to-right by layer (goal → intents → facts → findings) with force-relaxed spacing, collision resolution, pan/zoom/fit and draggable nodes. Clicking a node makes it glow, highlights its connected edges and neighbour nodes (other nodes fade), and lists connections in the details panel.
+The graph server listens on `0.0.0.0` (all interfaces) by default. Nodes are arranged left-to-right by layer (goal → intents → facts → findings) with force-relaxed spacing, collision resolution, pan/zoom/fit and draggable nodes. Clicking a node makes it glow, highlights its connected edges and neighbour nodes (other nodes fade), and lists connections in the details panel.
 
 The **Findings** tab renders expandable report cards with severity/category/confidence metadata, description, impact, reproduction steps, proof-of-concept/request/response/evidence blocks, remediation, copy buttons and per-finding or full-list Markdown downloads. Severity filter chips narrow the list. When no live finding exists yet, a neutral empty state is shown.
 

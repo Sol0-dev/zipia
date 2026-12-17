@@ -13484,7 +13484,7 @@ BEGINNER_EPILOG = """Start here:
 Good to know:
   - One URL with FUZZ is enough; mapping, discovery, ZIPIA v7 upgrades and reports are automatic.
   - Task mode runs 3 concurrent workers automatically.
-  - Live graph auto-starts on a free localhost port (no setup): :: Graph : live at http://127.0.0.1:<port>/graph.html
+  - Live graph auto-starts on a free localhost port (no setup): :: Graph : live at http://0.0.0.0:<port>/graph.html
   - Reports: runs/<timestamp>/report.md · More help: zipia fuzz --help | zipia task --help | zipia doctor
 """
 
@@ -13517,7 +13517,7 @@ Good to know:
   - Mapping (URLs, endpoints, URL parameters, parameters, custom headers) runs first automatically.
   - Auto-connects to the default task (runs/default_task) with its goal.
   - All six ZIPIA v7 upgrades are ON automatically. Nothing else to enable.
-  - Live graph auto-starts on a free port (no setup): :: Graph : live at http://127.0.0.1:<port>/graph.html
+  - Live graph auto-starts on a free port (no setup): :: Graph : live at http://0.0.0.0:<port>/graph.html
   - Reports: report.md/json/html/pdf + graph.html/json
 """
 
@@ -13584,7 +13584,7 @@ Good to know:
   - All six ZIPIA v7 upgrades are ON automatically. Nothing else to enable.
   - Agents may use the interruptible sleep tool / direction:'sleep' for delayed effects or cooldown.
   - Findings bind request/response evidence and retest later; reports + graphs are saved.
-  - Live graph auto-starts on a free port: :: Graph : live at http://127.0.0.1:<port>/graph.html
+  - Live graph auto-starts on a free port: :: Graph : live at http://0.0.0.0:<port>/graph.html
   - Fuzz/auth/retest auto-connect to the default task with its goal.
   - Retest later: zipia retest --run-dir <run>
 """
