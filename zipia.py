@@ -94,6 +94,7 @@ from zipia_discovery import (
     extract_feedback,
     feedback_for_brain,
     generate_feedback_mutations,
+    graph_ui_payload,
     novelty_summary,
     race_oracle,
     save_state_graph,
@@ -9349,14 +9350,122 @@ def connect_default_task(
     return link
 
 
+def _task_ui_graph(runner: Any) -> Dict[str, Any]:
+    """Convert a task's exploration graph into the full-stack graph UI payload."""
+    snap = runner.exploration_graph.to_dict()
+    raw_nodes = snap.get("nodes") or {}
+    raw_edges = snap.get("edges") or []
+    nodes: List[Dict[str, Any]] = []
+    counts: Dict[str, int] = {}
+    if isinstance(raw_nodes, dict):
+        items = raw_nodes.items()
+    else:
+        items = [
+            (str(n.get("id") or i), n)
+            for i, n in enumerate(raw_nodes if isinstance(raw_nodes, list) else [])
+            if isinstance(n, dict)
+        ]
+    for nid, node in items:
+        if not isinstance(node, dict):
+            continue
+        kind = str(node.get("kind") or "node")
+        counts[kind] = counts.get(kind, 0) + 1
+        data = node.get("data") if isinstance(node.get("data"), dict) else {}
+        ui_node: Dict[str, Any] = {
+            "id": str(nid),
+            "type": kind,
+            "label": str(node.get("label") or data.get("summary") or nid),
+            "status": str(node.get("status") or ""),
+        }
+        for key in (
+            "severity",
+            "category",
+            "payload",
+            "evidence",
+            "confidence",
+            "summary",
+            "verified",
+            "poe",
+            "worker_id",
+            "direction",
+            "target",
+            "flag",
+            "retest_status",
+            "source",
+            "decision",
+        ):
+            if key in data and not isinstance(data[key], (dict, list)):
+                ui_node[key] = data[key]
+        tags: List[str] = []
+        if node.get("status"):
+            tags.append(str(node.get("status")))
+        if data.get("direction"):
+            tags.append(str(data.get("direction")))
+        if data.get("severity"):
+            tags.append(str(data.get("severity")))
+        if data.get("retest_status"):
+            tags.append(str(data.get("retest_status")))
+        ui_node["risk_tags"] = tags[:8]
+        nodes.append(ui_node)
+    edges: List[Dict[str, Any]] = []
+    for edge in raw_edges:
+        if not isinstance(edge, dict):
+            continue
+        src = str(edge.get("from") or "")
+        dst = str(edge.get("to") or "")
+        if not src or not dst:
+            continue
+        etype = str(edge.get("type") or "edge")
+        edges.append({"from": src, "to": dst, "type": etype, "label": str(edge.get("label") or etype)})
+    try:
+        cov = runner.asset_graph.coverage()
+    except Exception:
+        cov = {}
+    findings_total = counts.get("finding", 0)
+    findings_verified = sum(
+        1 for n in nodes if n.get("type") == "finding" and bool(n.get("verified"))
+    )
+    summary = {
+        "nodes": len(nodes),
+        "edges": len(edges),
+        "goals": counts.get("goal", 0),
+        "intents": counts.get("intent", 0),
+        "facts": counts.get("fact", 0),
+        "findings": findings_total,
+        "verified_findings": findings_verified,
+        "endpoints": cov.get("endpoints_mapped", 0),
+        "endpoints_tested": cov.get("endpoints_tested", 0),
+        "parameters": cov.get("parameters_tested", cov.get("parameters_mapped", 0)),
+        "identities": 2 if (runner.config.auth_public or {}).get("secondary") else 1,
+        "assets_total": cov.get("total_assets", 0),
+        "assets_tested": cov.get("tested_assets", 0),
+        "asset_coverage_pct": cov.get("coverage_pct", 0.0),
+        "status": snap.get("status") or runner.exploration_graph.status,
+    }
+    return {"nodes": nodes, "edges": edges, "summary": summary, "sequences": []}
+
+
 def run_task_command(args: argparse.Namespace) -> int:
     """CLI entrypoint for `zipia task`: event-driven planner/worker run."""
     started = time.monotonic()
     tmpl, base_cookie = build_template(args, require_keyword=False)
     if not getattr(tmpl, "keyword", None):
         tmpl.keyword = "FUZZ"
+    os.makedirs(args.output, mode=0o700, exist_ok=True)
+    graph_server: Optional[Dict[str, Any]] = None
+    try:
+        graph_server = start_graph_server(
+            args.output,
+            target_url=tmpl.url,
+            version=f"v{TOOL_VERSION}",
+            graph={"nodes": [], "edges": [], "summary": {"status": "starting"}, "sequences": []},
+        )
+    except Exception:
+        graph_server = None
     if not args.silent:
         print(f"zipia {TOOL_VERSION} :: planner/worker agent task (black-box, authorized testing only)", file=sys.stderr)
+        if graph_server is not None:
+            print(f":: Graph : live at {graph_server['url']}", file=sys.stderr)
         print(f":: Goal   : {args.goal}", file=sys.stderr)
         print(f":: Target : {tmpl.method} {tmpl.url}", file=sys.stderr)
         print(f":: Team   : planner + up to {args.workers} concurrent single-intent worker(s), debounce={args.planner_debounce}s", file=sys.stderr)
@@ -9423,7 +9532,88 @@ def run_task_command(args: argparse.Namespace) -> int:
     )
     runner = TaskRunner(config, engine, brain=brain)
     engine._findings_store_ref = runner.findings_store
-    summary = runner.run()
+    if graph_server is not None:
+        try:
+            graph_server["activity"](f"Task started: {task_goal}", "task")
+        except Exception:
+            pass
+
+    def _publish_task_graph(message: str = "") -> Optional[Dict[str, Any]]:
+        try:
+            ui_graph = _task_ui_graph(runner)
+        except Exception:
+            return None
+        if graph_server is not None:
+            try:
+                if message:
+                    graph_server["publish"](ui_graph, message=message)
+                else:
+                    graph_server["publish"](ui_graph)
+            except Exception:
+                pass
+        return ui_graph
+
+    stop_pub = threading.Event()
+
+    def _task_graph_loop() -> None:
+        last_rev = -1
+        while not stop_pub.wait(0.3):
+            try:
+                rev = runner.exploration_graph.revision
+            except Exception:
+                continue
+            if rev != last_rev:
+                last_rev = rev
+                _publish_task_graph()
+
+    pub_thread = threading.Thread(target=_task_graph_loop, name="zipia-task-graph", daemon=True)
+    pub_thread.start()
+    try:
+        summary = runner.run()
+    finally:
+        stop_pub.set()
+        pub_thread.join(timeout=0.5)
+    final_task_graph = _publish_task_graph(f"Task finished: status={summary.get('status')}")
+    try:
+        graph_html_path = os.path.join(args.output, "graph.html")
+        graph_json_path = os.path.join(args.output, "graph.json")
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+        if final_task_graph is not None:
+            rev = 0
+            if graph_server is not None:
+                try:
+                    rev = int(graph_server["state"].get("revision") or 0)
+                except Exception:
+                    rev = 0
+            ui_payload = graph_ui_payload(
+                final_task_graph,
+                target_url=tmpl.url,
+                version=f"v{TOOL_VERSION}",
+                generated_at=now_iso,
+                live=True,
+                revision=rev,
+            )
+            tmp_json = f"{graph_json_path}.tmp.{os.getpid()}"
+            with open(tmp_json, "w", encoding="utf-8") as fh:
+                json.dump(ui_payload, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp_json, graph_json_path)
+            html_text = build_graph_html(
+                final_task_graph,
+                target_url=tmpl.url,
+                version=f"v{TOOL_VERSION}",
+                generated_at=now_iso,
+                live=True,
+                revision=rev,
+            )
+            tmp_html = f"{graph_html_path}.tmp.{os.getpid()}"
+            with open(tmp_html, "w", encoding="utf-8") as fh:
+                fh.write(html_text)
+            os.replace(tmp_html, graph_html_path)
+            if isinstance(summary.get("artifacts"), dict):
+                summary["artifacts"]["graph_html"] = graph_html_path
+                summary["artifacts"]["graph_json"] = graph_json_path
+    except Exception:
+        pass
     if not args.silent:
         print(
             f":: Task    : status={summary.get('status')} ({summary.get('closed_reason') or 'n/a'}) "
@@ -9453,7 +9643,7 @@ def run_task_command(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
         print(f":: Report  : {summary.get('artifacts', {}).get('report_md')}", file=sys.stderr)
-        print(f":: Graph   : {summary.get('artifacts', {}).get('exploration_graph')}", file=sys.stderr)
+        print(f":: Graph   : {summary.get('artifacts', {}).get('graph_html') or summary.get('artifacts', {}).get('exploration_graph')}", file=sys.stderr)
         print(f":: Assets  : {summary.get('artifacts', {}).get('asset_graph')} (shared: {summary.get('artifacts', {}).get('shared_asset_graph')})", file=sys.stderr)
         print(f":: Tokens  : {_token_summary_line(brain.usage_summary())}", file=sys.stderr)
     status = summary.get("status")
@@ -10162,6 +10352,7 @@ Key options:
 Good to know:
   - Planner wakes on graph changes; workers claim one intent each and write results back.
   - Findings bind request/response evidence and retest later; reports + graphs are saved.
+  - Live graph auto-starts on a free port: :: Graph : live at http://127.0.0.1:<port>/graph.html
   - Fuzz/auth/retest auto-connect to the default task with its goal.
   - Retest later: zipia retest --run-dir <run>
 """

@@ -1793,11 +1793,13 @@ def build_graph_html(
 (function(){
   const initial = JSON.parse(document.getElementById('graph-data').textContent || '{}');
   const TYPE_COLORS = {
+    goal: '#7c3aed', intent: '#2563eb', fact: '#16a34a', finding: '#dc2626',
     endpoint: '#2563eb', parameter: '#16a34a', identity: '#7c3aed',
     response: '#0891b2', observation: '#d97706', resource: '#ea580c',
-    finding: '#dc2626', sequence: '#0d9488', node: '#64748b'
+    sequence: '#0d9488', node: '#64748b'
   };
   const EDGE_COLORS = {
+    spawns: '#7c3aed', derived_from: '#0891b2', yields: '#16a34a', proves: '#dc2626',
     injects_into: '#16a34a', can_request: '#7c3aed', baseline_response: '#94a3b8',
     fuzzed_with: '#0891b2', reveals_resource: '#ea580c', confirmed_finding: '#dc2626',
     observed_feedback: '#d97706', probe: '#0d9488'
@@ -1849,7 +1851,7 @@ def build_graph_html(
       }
       if (!changed) break;
     }
-    const order = {identity:0, endpoint:1, parameter:2, response:3, observation:4, resource:5, finding:6, sequence:7};
+    const order = {goal:0, intent:1, fact:2, finding:3, identity:4, endpoint:5, parameter:6, response:7, observation:8, resource:9, sequence:10};
     const byLayer = {};
     nodes.forEach(n => { (byLayer[layer[n.id]] ||= []).push(n); });
     const stageH = Math.max(420, stage.clientHeight || 700);
