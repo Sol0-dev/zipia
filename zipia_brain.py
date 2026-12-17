@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -216,10 +217,133 @@ def _parse_opencode_jsonl_full(stdout: str) -> Tuple[str, List[Dict[str, Any]], 
                         "cost": float(part.get("cost") or 0.0),
                     }
                 )
+            err = part.get("error") or part.get("failure")
+            if err:
+                errors.append(_event_error_text(err))
         elif etype == "error":
             err = ev.get("error") or ev
-            errors.append(str(err)[:500])
+            errors.append(_event_error_text(err))
     return "\n".join(texts).strip(), step_usage, errors
+
+
+def _event_error_text(err: Any) -> str:
+    """Extract a concise human-readable message from an OpenCode error payload."""
+    if isinstance(err, dict):
+        data = err.get("data")
+        if isinstance(data, dict):
+            for key in ("message", "description"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()[:500]
+        for key in ("message", "description", "name", "code", "type"):
+            val = err.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:500]
+    text = str(err or "").strip()
+    return text[:500] if text else "unknown model error"
+
+
+def _summarize_opencode_failure(stdout: str, stderr: str, ev_errors: List[str]) -> str:
+    """Build a concise error from OpenCode JSONL without dumping raw stream chunks."""
+    msgs: List[str] = []
+    for msg in ev_errors or []:
+        m = str(msg or "").strip()
+        if m and m not in msgs:
+            msgs.append(m[:400])
+    for line in (stdout or "").splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        if not raw.startswith("{"):
+            if len(raw) < 300 and raw not in msgs:
+                msgs.append(raw)
+            continue
+        try:
+            ev = json.loads(raw)
+        except Exception:
+            # Recover error text from truncated JSON lines.
+            for pat in (r'"message"\s*:\s*"([^"]{3,300})"', r'"error"\s*:\s*"([^"]{3,300})"'):
+                for m in re.finditer(pat, raw):
+                    txt = m.group(1).strip()
+                    if txt and txt not in msgs:
+                        msgs.append(txt)
+            continue
+        if isinstance(ev, dict) and ev.get("type") in ("error", "step_finish"):
+            err = ev.get("error") or (ev.get("part") or {}).get("error")
+            if err:
+                txt = _event_error_text(err)
+                if txt and txt not in msgs:
+                    msgs.append(txt)
+    for line in (stderr or "").splitlines():
+        raw = line.strip()
+        if raw and len(raw) < 300 and raw not in msgs and not raw.startswith("{"):
+            msgs.append(raw)
+    if msgs:
+        return "; ".join(msgs)[:500]
+    return "empty response from model"
+
+
+def _cancel_requested(cancel_event: Any) -> bool:
+    if cancel_event is None:
+        return False
+    try:
+        is_set = getattr(cancel_event, "is_set", None)
+        if callable(is_set):
+            return bool(is_set())
+        if callable(cancel_event):
+            return bool(cancel_event())
+    except Exception:
+        return False
+    return False
+
+
+def _wait_cancelable(delay: float, cancel_event: Any) -> bool:
+    """Sleep for delay; returns False when cancelled."""
+    if delay <= 0:
+        return not _cancel_requested(cancel_event)
+    if cancel_event is None:
+        time.sleep(delay)
+        return True
+    wait = getattr(cancel_event, "wait", None)
+    if callable(wait):
+        try:
+            return not bool(wait(delay))
+        except Exception:
+            pass
+    deadline = time.monotonic() + delay
+    while True:
+        if _cancel_requested(cancel_event):
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return True
+        time.sleep(min(0.05, remaining))
+
+
+def _terminate_process(proc: subprocess.Popen) -> None:
+    """Terminate an OpenCode child process group quickly and reap it."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        else:
+            proc.terminate()
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=1.5)
+    except Exception:
+        try:
+            if os.name == "posix":
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            else:
+                proc.kill()
+        except Exception:
+            pass
 
 
 def _parse_opencode_jsonl(stdout: str) -> Tuple[str, List[Dict[str, Any]]]:
@@ -436,6 +560,7 @@ class Brain:
         except (TypeError, ValueError):
             self.max_retries = 3
         self.backend = "openai-compatible" if self.api_base else "opencode"
+        self.cancel_event = None
         self.usage: Dict[str, Any] = {
             # `calls` counts total model attempts (including failed/retried attempts)
             # so token/call averages stay truthful when failures occur.
@@ -462,21 +587,34 @@ class Brain:
             self._ensure_minimal_agent()
 
     def _ensure_minimal_agent(self) -> None:
-        """Install the tiny inline JSON-only agent to avoid OpenCode's large default tool prompt."""
+        """Install/refresh the tiny inline JSON-only agent to avoid OpenCode's large default tool prompt.
+
+        ``steps`` must be at least 2: with 1, OpenCode forces toolChoice=none from the
+        first iteration and a model that emits a tool call gets "Tools are disabled
+        after the maximum agent steps" with no text. Two steps allow a denied tool
+        attempt to recover with a final JSON text response.
+        """
         agent_path = os.path.expanduser("~/.config/opencode/agents/zipia-brain.md")
-        if os.path.exists(agent_path):
-            return
         content = (
             "---\ndescription: Minimal JSON-only security fuzzing brain for zipia\n"
-            "mode: primary\nmodel: opencode-go/deepseek-v4.1-flash\nsteps: 1\n"
+            "mode: primary\nmodel: opencode-go/deepseek-v4.1-flash\nsteps: 2\n"
             "permissions:\n  - action: \"*\"\n    resource: \"*\"\n    effect: deny\n---\n"
-            "You are a JSON-only web security fuzzing brain. Never call tools. "
-            "Return exactly the requested JSON payload.\n"
+            "You are a JSON-only web security fuzzing brain. Tools are disabled: never call tools. "
+            "Return only the requested JSON payload in a single final message.\n"
         )
         try:
+            if os.path.exists(agent_path):
+                try:
+                    with open(agent_path, "r", encoding="utf-8") as fh:
+                        if fh.read() == content:
+                            return
+                except OSError:
+                    pass
             os.makedirs(os.path.dirname(agent_path), exist_ok=True)
-            with open(agent_path, "w", encoding="utf-8") as fh:
+            tmp = f"{agent_path}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
                 fh.write(content)
+            os.replace(tmp, agent_path)
         except OSError:
             self.agent = ""
 
@@ -596,6 +734,8 @@ class Brain:
                 self.usage["models_tried"].append(cand_model)
             model_used = cand_model if not self.api_base else (model_override or self.api_model)
             for attempt in range(1, max_attempts + 1):
+                if _cancel_requested(self.cancel_event):
+                    raise BrainError("interrupted")
                 if attempt > 1:
                     self.usage["retries"] = int(self.usage.get("retries") or 0) + 1
                     delay = min(4.0, 0.5 * (3 ** (attempt - 2)))
@@ -605,7 +745,8 @@ class Brain:
                             f"(previous error: {last_error[:160]})",
                             file=sys.stderr,
                         )
-                    time.sleep(delay)
+                    if not _wait_cancelable(delay, self.cancel_event):
+                        raise BrainError("interrupted")
                 if self.api_base:
                     text, call_usage, error, retryable = self._attempt_openai_compatible(
                         prompt, title=title, timeout=timeout, model_override=model_used
@@ -634,6 +775,8 @@ class Brain:
                 last_error = error
                 call_usage["error"] = str(error)[:500]
                 self._record_attempt(call_usage, False)
+                if _cancel_requested(self.cancel_event) or str(error).strip().lower() == "interrupted":
+                    raise BrainError("interrupted")
                 if self.verbose:
                     print(
                         f"[brain] attempt {attempt}/{max_attempts} failed ({model_used}): {str(error)[:200]}",
@@ -664,18 +807,21 @@ class Brain:
         if self.verbose:
             print(f"[brain] calling {model_used} ({len(prompt)} chars)", file=sys.stderr)
         started = time.monotonic()
+        timeout_s = float(timeout or self.timeout)
+        deadline = started + timeout_s
+        stdout_text = ""
+        stderr_text = ""
+        timed_out = False
+        interrupted = False
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout or self.timeout,
                 cwd=self.cwd,
+                start_new_session=(os.name == "posix"),
             )
-        except subprocess.TimeoutExpired:
-            elapsed = time.monotonic() - started
-            msg = f"model call timed out after {timeout or self.timeout}s"
-            return "", self._call_usage(title, len(prompt), 0, elapsed), msg, True
         except Exception as exc:
             elapsed = time.monotonic() - started
             msg = f"opencode invocation failed: {exc}"
@@ -685,8 +831,40 @@ class Brain:
                 msg,
                 not _is_non_retryable_message(msg),
             )
+        try:
+            while True:
+                if _cancel_requested(self.cancel_event):
+                    interrupted = True
+                    break
+                try:
+                    stdout_text, stderr_text = proc.communicate(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        break
+        except KeyboardInterrupt:
+            interrupted = True
+            _terminate_process(proc)
+            try:
+                proc.communicate(timeout=0.5)
+            except Exception:
+                pass
+            raise
+        if timed_out or interrupted:
+            _terminate_process(proc)
+            try:
+                stdout_text, stderr_text = proc.communicate(timeout=0.5)
+            except Exception:
+                stdout_text = stdout_text or ""
+                stderr_text = stderr_text or ""
         elapsed = time.monotonic() - started
-        text, step_usage, ev_errors = _parse_opencode_jsonl_full(proc.stdout or "")
+        if interrupted:
+            return "", self._call_usage(title, len(prompt), 0, elapsed), "interrupted", False
+        if timed_out:
+            msg = f"model call timed out after {timeout_s:g}s"
+            return "", self._call_usage(title, len(prompt), 0, elapsed), msg, True
+        text, step_usage, ev_errors = _parse_opencode_jsonl_full(stdout_text or "")
         call_usage = self._call_usage(
             title,
             len(prompt),
@@ -699,15 +877,19 @@ class Brain:
             cache_write_tokens=sum(s["cache_write"] for s in step_usage),
             cost=sum(s["cost"] for s in step_usage),
         )
-        if proc.returncode != 0:
-            detail = (proc.stderr or "").strip()[-800:] or (proc.stdout or "").strip()[-800:] or "; ".join(ev_errors)
-            msg = f"opencode run exited {proc.returncode}: {detail}"
+        rc = proc.returncode
+        if rc in (130, -2, 143, -15):
+            return text, call_usage, "interrupted", False
+        if rc != 0:
+            summary = _summarize_opencode_failure(stdout_text or "", stderr_text or "", ev_errors)
+            msg = f"opencode run exited {rc}: {summary}"
             return text, call_usage, msg, not _is_non_retryable_message(msg)
         if ev_errors and not text.strip():
-            msg = "; ".join(ev_errors)
+            msg = "; ".join(ev_errors)[:500]
             return text, call_usage, msg, not _is_non_retryable_message(msg)
         if not text.strip():
-            msg = f"no text returned by model: {(proc.stdout or '')[-500:]!r}"
+            summary = _summarize_opencode_failure(stdout_text or "", stderr_text or "", ev_errors)
+            msg = f"no text returned by model: {summary}"
             return text, call_usage, msg, not _is_non_retryable_message(msg)
         return text, call_usage, "", True
 

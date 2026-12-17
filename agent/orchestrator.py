@@ -226,6 +226,11 @@ class TaskRunner:
         )
         self._stop = threading.Event()
         self._operator_interrupt = False
+        if brain is not None:
+            try:
+                brain.cancel_event = self._stop
+            except Exception:
+                pass
         self._sleeping = False
         self._sleep_reason = ""
         self._last_sleep: Dict[str, Any] = {}
@@ -383,6 +388,8 @@ class TaskRunner:
             try:
                 result = self.planner.plan_once(trigger="graph_change")
             except Exception as exc:
+                if self._stop.is_set() or "interrupted" in str(exc).lower():
+                    break
                 self._planner_error = f"{type(exc).__name__}: {exc}"
                 self._errors.append(f"planner failed: {self._planner_error}")
                 graph.set_status("failed", reason=f"planner error: {self._planner_error}")

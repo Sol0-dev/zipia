@@ -57,6 +57,8 @@ A full-stack live graph web app starts automatically at run start on a free loca
 
 Open that URL in a browser to watch real-time updates. The page is backed by live API endpoints and a Server-Sent Events stream (graph, findings, coverage, activity, node details) with tabs for **Graph**, **Findings**, **Coverage**, and **Activity**. No JSON file polling is needed while the server runs. A final snapshot is saved as `graph.html` and `graph.json` in the run folder for offline use.
 
+The graph server binds to `0.0.0.0` (all interfaces). Nodes are arranged left-to-right by layer (goal → intents → facts → findings) with force-relaxed spacing, collision resolution, pan/zoom/fit and draggable nodes. Clicking a node makes it glow, highlights its connected edges and neighbour nodes (other nodes fade), and lists connections in the details panel.
+
 The **Findings** tab renders expandable report cards with severity/category/confidence metadata, description, impact, reproduction steps, proof-of-concept/request/response/evidence blocks, remediation, copy buttons and per-finding or full-list Markdown downloads. Severity filter chips narrow the list. When no live finding exists yet, two clearly labelled example cards show the report format.
 
 ## Request pacing / noise profile

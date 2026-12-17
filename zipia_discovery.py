@@ -1655,7 +1655,10 @@ def build_graph_html(
   .node-card:hover { border-color: var(--c); background: color-mix(in srgb, var(--c) 14%, var(--panel)); box-shadow: 0 9px 20px rgba(0, 0, 0, .12); transform: translateY(-2px); }
   .node-card:active { transform: translateY(0); }
   .node-card:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent), 0 9px 20px rgba(0, 0, 0, .12); }
-  .node-card.selected { border-color: var(--c); background: color-mix(in srgb, var(--c) 18%, var(--panel)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--c) 35%, transparent), 0 9px 20px rgba(0, 0, 0, .14); }
+  .node-card.selected { border-color: var(--c); background: color-mix(in srgb, var(--c) 18%, var(--panel)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--c) 45%, transparent), 0 0 26px color-mix(in srgb, var(--c) 60%, transparent), 0 9px 24px rgba(0, 0, 0, .18); }
+  .node-group.related .node-card { border-color: color-mix(in srgb, var(--c) 78%, var(--line)); background: color-mix(in srgb, var(--c) 12%, var(--panel)); box-shadow: 0 0 0 2px color-mix(in srgb, var(--c) 28%, transparent), 0 0 16px color-mix(in srgb, var(--c) 30%, transparent), 0 4px 12px rgba(0, 0, 0, .08); }
+  .node-group.faded { opacity: .16; }
+  .node-group.faded .node-card { box-shadow: none; }
   .node-accent { position: absolute; left: 0; top: 0; bottom: 0; width: 7px; border-radius: 13px 0 0 13px; }
   .node-head { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; flex: none; }
   .node-head .dot { width: 9px; height: 9px; }
@@ -1672,6 +1675,9 @@ def build_graph_html(
   .edge-group:hover .edge-path { opacity: 1; stroke-width: 2.6; }
   .edge-label { font-size: 8.5px; fill: var(--muted); paint-order: stroke; stroke: var(--bg); stroke-width: 3.5px; stroke-linejoin: round; opacity: 0; transition: opacity .12s; pointer-events: none; }
   .edge-group:hover .edge-label { opacity: 1; }
+  .edge-group.faded { opacity: .1; pointer-events: none; }
+  .edge-group.connected .edge-path { opacity: 1; stroke-width: 3; }
+  .edge-group.connected .edge-label { opacity: 1; font-weight: 700; fill: var(--ink); }
   .node-group, .edge-group { transition: opacity .15s; }
   .dimmed { opacity: .1 !important; pointer-events: none; }
   .hidden { display: none !important; }
@@ -1888,7 +1894,8 @@ def build_graph_html(
   const NODE_W = 260, NODE_H = 104, GAP_X = 116, GAP_Y = 30;
   const state = {
     data: initial, hidden: new Set(), search: '', selected: null,
-    transform: {x: 60, y: 80, k: 1}, dragging: false, dragStart: null, fitted: false
+    transform: {x: 60, y: 80, k: 1}, dragging: false, dragStart: null, fitted: false,
+    posCache: {}, layoutSig: '', userInteracted: false, nodeDrag: null, suppressClick: false
   };
   const $ = id => document.getElementById(id);
   const svg = $('canvas'), viewport = $('viewport'), edgesEl = $('edges'), nodesEl = $('nodes'), defsEl = $('defs');
@@ -1924,45 +1931,180 @@ def build_graph_html(
     }
     return ids;
   }
+  function structureSig(){
+    const nodes = (state.data.nodes || []).map(n => `${n.id}:${n.type}`).sort().join(',');
+    const edges = (state.data.edges || []).map(e => `${e.from}>${e.to}:${e.type}`).sort().join(',');
+    return nodes + '|' + edges;
+  }
   function computeLayout(){
     const nodes = state.data.nodes || [];
     const edges = (state.data.edges || []).filter(e => nodeById.has(e.from) && nodeById.has(e.to));
-    const layer = {};
-    nodes.forEach(n => layer[n.id] = 0);
-    for (let it = 0; it < Math.min(nodes.length, 50); it++) {
-      let changed = false;
-      for (const e of edges) {
-        const cand = layer[e.from] + 1;
-        if (cand <= 12 && layer[e.to] < cand) { layer[e.to] = cand; changed = true; }
-      }
-      if (!changed) break;
-    }
+    const BASE = {goal:0, intent:1, fact:2, finding:3, identity:4, endpoint:5, parameter:6, response:7, observation:8, resource:9, sequence:10};
     const order = {goal:0, intent:1, fact:2, finding:3, identity:4, endpoint:5, parameter:6, response:7, observation:8, resource:9, sequence:10};
-    const byLayer = {};
-    nodes.forEach(n => { (byLayer[layer[n.id]] ||= []).push(n); });
+    const rankOf = n => BASE[n.type] ?? 4;
+    if (!nodes.length) { state.posCache = {}; return {pos:{}, width:0, height:0}; }
+    const hash = s => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; };
+    const STEP_X = NODE_W + 84, STEP_Y = NODE_H + 34;
+    const needX = NODE_W + 64, needY = NODE_H + 28;
+    // Layer assignment from node type (goal left -> intent -> fact -> finding right),
+    // with forward-edge refinement only (back-edges like finding -> goal proves are ignored).
+    const layer = {};
+    nodes.forEach(n => { layer[n.id] = rankOf(n); });
+    const layerGroups = {};
+    nodes.forEach(n => { (layerGroups[layer[n.id]] ||= []).push(n); });
+    const layerKeys = Object.keys(layerGroups).map(Number).sort((a,b)=>a-b);
+    const layerArrays = layerKeys.map(L => layerGroups[L].sort((a,b) =>
+      (order[a.type] ?? 9) - (order[b.type] ?? 9) ||
+      String(a.label).localeCompare(String(b.label)) ||
+      String(a.id).localeCompare(String(b.id))
+    ));
+    const stageW = Math.max(640, stage.clientWidth || 1000);
     const stageH = Math.max(420, stage.clientHeight || 700);
-    const maxPerCol = Math.max(4, Math.min(9, Math.floor((stageH - 130) / (NODE_H + GAP_Y))));
-    const pos = {};
+    const maxCount = Math.max(1, ...layerArrays.map(a => a.length));
+    // Pick row packing that maximises the auto-fit scale for the current viewport.
+    let rowsPerCol = Math.min(maxCount, 8);
+    let bestScale = -1;
+    for (let R = 1; R <= Math.min(maxCount, 18); R++) {
+      const cols = layerArrays.reduce((sum, arr) => sum + Math.max(1, Math.ceil(arr.length / R)), 0);
+      const rows = Math.min(maxCount, R);
+      const width = cols * STEP_X;
+      const height = rows * STEP_Y;
+      const scale = Math.min((stageW - 60) / Math.max(1, width), (stageH - 60) / Math.max(1, height));
+      if (scale > bestScale + 1e-6) { bestScale = scale; rowsPerCol = R; }
+    }
+    // Initial grid anchors: each layer wraps into balanced columns, each column centred vertically.
+    const anchorX = {}, anchorY = {}, cx = {}, cy = {}, vx = {}, vy = {};
+    const prev = state.posCache || {};
     let col = 0;
-    for (const L of Object.keys(byLayer).map(Number).sort((a,b)=>a-b)) {
-      const arr = byLayer[L].sort((a,b) =>
-        (order[a.type] ?? 9) - (order[b.type] ?? 9) ||
-        String(a.label).localeCompare(String(b.label)) ||
-        String(a.id).localeCompare(String(b.id))
-      );
-      for (let i = 0; i < arr.length; i += maxPerCol) {
-        const chunk = arr.slice(i, i + maxPerCol);
-        const x = col * (NODE_W + GAP_X);
-        chunk.forEach((n, idx) => { pos[n.id] = {x, y: idx * (NODE_H + GAP_Y), col, layer: L}; });
+    for (const arr of layerArrays) {
+      const nChunks = Math.max(1, Math.ceil(arr.length / rowsPerCol));
+      const baseSize = Math.floor(arr.length / nChunks);
+      const extra = arr.length % nChunks;
+      let offset = 0;
+      for (let c = 0; c < nChunks; c++) {
+        const size = baseSize + (c < extra ? 1 : 0);
+        const chunk = arr.slice(offset, offset + size);
+        offset += size;
+        const totalH = chunk.length * NODE_H + Math.max(0, chunk.length - 1) * (STEP_Y - NODE_H);
+        const startY = -totalH / 2 + NODE_H / 2;
+        const x = col * STEP_X + NODE_W / 2;
+        chunk.forEach((n, idx) => {
+          anchorX[n.id] = x;
+          anchorY[n.id] = startY + idx * STEP_Y;
+          const p = prev[n.id];
+          if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+            cx[n.id] = p.x + NODE_W / 2; cy[n.id] = p.y + NODE_H / 2;
+          } else {
+            cx[n.id] = anchorX[n.id]; cy[n.id] = anchorY[n.id];
+          }
+          vx[n.id] = 0; vy[n.id] = 0;
+        });
         col++;
       }
     }
-    const maxY = Math.max(0, ...Object.values(pos).map(p => p.y + NODE_H));
-    Object.values(pos).forEach(p => { p.y -= maxY / 2; });
-    const minX = Math.min(0, ...Object.values(pos).map(p => p.x));
-    Object.values(pos).forEach(p => { p.x -= minX; });
-    const maxX = Math.max(0, ...Object.values(pos).map(p => p.x + NODE_W));
-    return {pos, width: maxX + 120, height: maxY + 100};
+    const deg = {};
+    nodes.forEach(n => { deg[n.id] = 0; });
+    edges.forEach(e => { deg[e.from] = (deg[e.from] || 0) + 1; deg[e.to] = (deg[e.to] || 0) + 1; });
+    const ITER = Math.max(140, Math.min(240, 120 + nodes.length * 2));
+    const pushApart = (passes, strength) => {
+      for (let pass = 0; pass < passes; pass++) {
+        for (let i = 0; i < nodes.length; i++) {
+          const a = nodes[i];
+          for (let j = i + 1; j < nodes.length; j++) {
+            const b = nodes[j];
+            let dx = cx[a.id] - cx[b.id], dy = cy[a.id] - cy[b.id];
+            if (Math.abs(dx) >= needX || Math.abs(dy) >= needY) continue;
+            const ox = needX - Math.abs(dx), oy = needY - Math.abs(dy);
+            if (ox / needX <= oy / needY) {
+              const dir = dx > 0 ? 1 : (dx < 0 ? -1 : ((hash(a.id) % 2) ? 1 : -1));
+              const push = (ox + 0.5) * 0.5 * strength * dir;
+              cx[a.id] += push; cx[b.id] -= push;
+            } else {
+              const dir = dy > 0 ? 1 : (dy < 0 ? -1 : ((hash(b.id) % 2) ? 1 : -1));
+              const push = (oy + 0.5) * 0.5 * strength * dir;
+              cy[a.id] += push; cy[b.id] -= push;
+            }
+          }
+        }
+      }
+    };
+    for (let tick = 0; tick < ITER; tick++) {
+      const alpha = Math.max(0.02, 1 - tick / ITER);
+      const fx = {}, fy = {};
+      nodes.forEach(n => { fx[n.id] = 0; fy[n.id] = 0; });
+      // Many-body repulsion (weaker for leaves, like ARTEX d3-force's -60 vs -200).
+      for (let i = 0; i < nodes.length; i++) {
+        const a = nodes[i];
+        const ra = rankOf(a);
+        for (let j = i + 1; j < nodes.length; j++) {
+          const b = nodes[j];
+          const rb = rankOf(b);
+          let dx = cx[a.id] - cx[b.id], dy = cy[a.id] - cy[b.id];
+          let dist = Math.sqrt(dx * dx + dy * dy);
+          if (dist < 1) {
+            dx = ((hash(a.id + b.id) % 2) ? 1 : -1);
+            dy = ((hash(b.id + a.id) % 2) ? 1 : -1);
+            dist = Math.hypot(dx, dy);
+          }
+          const ux = dx / dist, uy = dy / dist;
+          const strength = (ra >= 2 && rb >= 2) ? 0.75 : 1.0;
+          const mag = Math.min(2.2, (9000 * strength) / Math.max(dist * dist, 6400)) * alpha;
+          fx[a.id] += ux * mag; fy[a.id] += uy * mag;
+          fx[b.id] -= ux * mag; fy[b.id] -= uy * mag;
+        }
+      }
+      // Link springs: top-level goal edges longer, leaves shorter (like ARTEX's 120/60 split).
+      for (const e of edges) {
+        if (e.type === 'proves' || e.type === 'refutes') continue;
+        const a = nodeById.get(e.from), b = nodeById.get(e.to);
+        if (!a || !b || a.id === b.id) continue;
+        const dx = cx[b.id] - cx[a.id], dy = cy[b.id] - cy[a.id];
+        const dist = Math.sqrt(dx * dx + dy * dy) || 0.01;
+        const rest = a.type === 'goal' ? STEP_X : (a.type === 'intent' ? STEP_X : STEP_X);
+        const ux = dx / dist, uy = dy / dist;
+        const delta = Math.max(-120, Math.min(150, dist - rest));
+        const k = delta * 0.06 * alpha;
+        const da = Math.max(1, deg[a.id]), db = Math.max(1, deg[b.id]);
+        const wa = db / (da + db), wb = da / (da + db);
+        fx[a.id] += ux * k * wa; fy[a.id] += uy * k * wa;
+        fx[b.id] -= ux * k * wb; fy[b.id] -= uy * k * wb;
+      }
+      // Layered layout anchors keep the left-to-right flow and viewport packing while
+      // force relaxation spreads nodes organically within their layer.
+      for (const n of nodes) {
+        fx[n.id] += (anchorX[n.id] - cx[n.id]) * 0.014 * alpha;
+        fy[n.id] += (anchorY[n.id] - cy[n.id]) * 0.010 * alpha;
+        vx[n.id] = (vx[n.id] || 0) * 0.58 + fx[n.id];
+        vy[n.id] = (vy[n.id] || 0) * 0.58 + fy[n.id];
+        const cap = 14;
+        vx[n.id] = Math.max(-cap, Math.min(cap, vx[n.id]));
+        vy[n.id] = Math.max(-cap, Math.min(cap, vy[n.id]));
+        cx[n.id] += vx[n.id] * 0.55;
+        cy[n.id] += vy[n.id] * 0.55;
+      }
+      pushApart(1, 0.85);
+    }
+    pushApart(14, 0.9);
+    // Snap each row-packed column to a clean left-to-right column while keeping
+    // the force-relaxed vertical spacing, so layers line up properly.
+    nodes.forEach(n => { cx[n.id] = anchorX[n.id]; });
+    pushApart(8, 0.9);
+    let minX = Infinity, minY = Infinity;
+    nodes.forEach(n => {
+      minX = Math.min(minX, cx[n.id] - NODE_W / 2);
+      minY = Math.min(minY, cy[n.id] - NODE_H / 2);
+    });
+    const pad = 36, pos = {}, cache = {};
+    nodes.forEach(n => {
+      const x = Math.round((cx[n.id] - NODE_W / 2 - minX + pad) * 10) / 10;
+      const y = Math.round((cy[n.id] - NODE_H / 2 - minY + pad) * 10) / 10;
+      pos[n.id] = {x, y};
+      cache[n.id] = {x, y};
+    });
+    const width = Math.max(0, ...Object.values(pos).map(p => p.x + NODE_W)) + pad;
+    const height = Math.max(0, ...Object.values(pos).map(p => p.y + NODE_H)) + pad;
+    state.posCache = cache;
+    return {pos, width, height};
   }
   function edgePath(a, b){
     const ay = a.y + NODE_H / 2, by = b.y + NODE_H / 2;
@@ -1995,7 +2137,12 @@ def build_graph_html(
     const edges = state.data.edges || [];
     nodeById.clear();
     nodes.forEach(n => nodeById.set(n.id, n));
-    layout = computeLayout();
+    const sig = structureSig();
+    const layoutChanged = sig !== state.layoutSig || !layout || !layout.pos;
+    if (layoutChanged) {
+      layout = computeLayout();
+      state.layoutSig = sig;
+    }
     renderDefs();
     const visible = visibleSet();
     const q = state.search.trim().toLowerCase();
@@ -2005,7 +2152,20 @@ def build_graph_html(
       if (!n) return false;
       return String(n.label).toLowerCase().includes(q) || String(n.id).toLowerCase().includes(q) || (n.risk_tags || []).some(t => String(t).toLowerCase().includes(q));
     };
+    const hasSelection = !!(state.selected && nodeById.has(state.selected));
+    const connectedNodes = new Set();
+    const connectedEdgeKeys = new Set();
+    if (hasSelection) {
+      for (const e of edges) {
+        if (e.from === state.selected || e.to === state.selected) {
+          connectedEdgeKeys.add(e);
+          if (e.from !== state.selected) connectedNodes.add(e.from);
+          if (e.to !== state.selected) connectedNodes.add(e.to);
+        }
+      }
+    }
     const edgeParts = [];
+    const hotEdgeParts = [];
     for (const e of edges) {
       const a = layout.pos[e.from], b = layout.pos[e.to];
       if (!a || !b) continue;
@@ -2014,9 +2174,15 @@ def build_graph_html(
       const hidden = !visible.has(e.from) || !visible.has(e.to);
       const dim = !hidden && q && !(matched(e.from) && matched(e.to));
       const dash = isDashed(e.type) ? ' stroke-dasharray="6 5"' : '';
-      edgeParts.push(`<g class="edge-group${hidden ? ' hidden' : ''}${dim ? ' dimmed' : ''}"><path class="edge-path" d="${p.d}" stroke="${color}"${dash} marker-end="${arrowFor(color)}"><title>${esc(e.type)}: ${esc(e.label)}</title></path><text class="edge-label" x="${p.mx}" y="${p.my - 6}" text-anchor="middle">${esc(short(e.type, 26))}</text></g>`);
+      const conn = hasSelection && connectedEdgeKeys.has(e);
+      const selFaded = hasSelection && !conn && !(
+        (e.from === state.selected && e.to === state.selected)
+      );
+      const cls = `edge-group${hidden ? ' hidden' : ''}${dim ? ' dimmed' : ''}${conn ? ' connected' : (selFaded ? ' faded' : '')}`;
+      const html = `<g class="${cls}"><path class="edge-path" d="${p.d}" stroke="${color}"${dash} marker-end="${arrowFor(color)}"><title>${esc(e.type)}: ${esc(e.label)}</title></path><text class="edge-label" x="${p.mx}" y="${p.my - 6}" text-anchor="middle">${esc(short(e.type, 26))}</text></g>`;
+      (conn ? hotEdgeParts : edgeParts).push(html);
     }
-    edgesEl.innerHTML = edgeParts.join('');
+    edgesEl.innerHTML = edgeParts.join('') + hotEdgeParts.join('');
     const nodeParts = [];
     for (const n of nodes) {
       const p = layout.pos[n.id];
@@ -2025,6 +2191,8 @@ def build_graph_html(
       const dim = !hidden && q && !matched(n.id);
       const color = typeColor(n.type);
       const selected = state.selected === n.id ? ' selected' : '';
+      const related = hasSelection && state.selected !== n.id && connectedNodes.has(n.id) ? ' related' : '';
+      const selFaded = hasSelection && state.selected !== n.id && !connectedNodes.has(n.id) ? ' faded' : '';
       const risk = n.extra && n.extra.risk_score != null ? Number(n.extra.risk_score) : null;
       const allTags = n.risk_tags || [];
       const shownTags = allTags.slice(0, 3);
@@ -2033,14 +2201,15 @@ def build_graph_html(
         + (extraCount > 0 ? `<span class="node-tag-more">+${extraCount}</span>` : '');
       const riskHtml = risk != null && !Number.isNaN(risk) ? `<span class="node-risk ${riskClass(risk)}">Risk ${esc(risk)}</span>` : '';
       const ariaLabel = `${n.type || 'node'}: ${n.label || n.id}`;
-      nodeParts.push(`<g class="node-group${hidden ? ' hidden' : ''}${dim ? ' dimmed' : ''}" data-id="${esc(n.id)}" transform="translate(${p.x},${p.y})"><foreignObject x="0" y="0" width="${NODE_W}" height="${NODE_H}"><div xmlns="http://www.w3.org/1999/xhtml" class="node-card${selected}" style="--c:${color}" role="button" tabindex="0" aria-pressed="${state.selected === n.id}" aria-label="${esc(ariaLabel)}"><span class="node-accent" style="background:${color}"></span><div class="node-head"><span class="dot" style="background:${color}"></span><span class="node-cat">${esc(short(n.type, 16))}</span>${riskHtml}</div><div class="node-title" title="${esc(n.label)}">${esc(n.label)}</div><div class="node-tags">${tags}</div></div></foreignObject></g>`);
+      nodeParts.push(`<g class="node-group${hidden ? ' hidden' : ''}${dim ? ' dimmed' : ''}${related}${selFaded}" data-id="${esc(n.id)}" transform="translate(${p.x},${p.y})"><foreignObject x="0" y="0" width="${NODE_W}" height="${NODE_H}"><div xmlns="http://www.w3.org/1999/xhtml" class="node-card${selected}" style="--c:${color}" role="button" tabindex="0" aria-pressed="${state.selected === n.id}" aria-label="${esc(ariaLabel)}"><span class="node-accent" style="background:${color}"></span><div class="node-head"><span class="dot" style="background:${color}"></span><span class="node-cat">${esc(short(n.type, 16))}</span>${riskHtml}</div><div class="node-title" title="${esc(n.label)}">${esc(n.label)}</div><div class="node-tags">${tags}</div></div></foreignObject></g>`);
     }
     nodesEl.innerHTML = nodeParts.join('');
     emptyEl.classList.toggle('show', nodes.length === 0);
     statsPill.textContent = `${nodes.length} nodes / ${edges.length} edges`;
     renderLegend();
     renderMinimapNodes();
-    applyTransform();
+    if (layoutChanged && !state.userInteracted) fit();
+    else applyTransform();
   }
   function renderLegend(){
     const counts = {};
@@ -2104,7 +2273,8 @@ def build_graph_html(
   }
   function fit(){
     const w = stage.clientWidth || 900, h = stage.clientHeight || 680;
-    const k = Math.min((w - 110) / Math.max(1, layout.width), (h - 110) / Math.max(1, layout.height), 1.3);
+    if (!layout.width || !layout.height) { state.transform = {x: 60, y: 60, k: 1}; state.fitted = true; applyTransform(); return; }
+    const k = Math.min((w - 80) / Math.max(1, layout.width), (h - 80) / Math.max(1, layout.height), 1.2);
     state.transform.k = Math.max(0.12, k);
     state.transform.x = (w - layout.width * state.transform.k) / 2;
     state.transform.y = (h - layout.height * state.transform.k) / 2;
@@ -2129,13 +2299,21 @@ def build_graph_html(
     $('ins-dot').style.background = typeColor(n.type);
     $('ins-type').textContent = n.type || 'node';
     $('ins-title').textContent = n.label || n.id;
-    $('ins-tags').innerHTML = (n.risk_tags || []).map(t => `<span class="tag">${esc(t)}</span>`).join('');
+    const conn = [];
+    for (const e of state.data.edges || []) {
+      if (e.from === n.id) { const o = nodeById.get(e.to); conn.push(`&rarr; ${esc(e.type)}: ${esc(short((o && o.label) || e.to, 46))}`); }
+      else if (e.to === n.id) { const o = nodeById.get(e.from); conn.push(`&larr; ${esc(e.type)}: ${esc(short((o && o.label) || e.from, 46))}`); }
+    }
+    $('ins-tags').innerHTML = (n.risk_tags || []).map(t => `<span class="tag">${esc(t)}</span>`).join('')
+      + conn.slice(0, 8).map(c => `<span class="tag" style="border-color:var(--line-strong);color:var(--ink)">${c}</span>`).join('')
+      + (conn.length > 8 ? `<span class="tag">+${conn.length - 8} more</span>` : '');
     const kv = { id: n.id, type: n.type, ...(n.extra || {}) };
     $('ins-kv').innerHTML = Object.keys(kv).slice(0, 10).map(k => `<dt>${esc(k)}</dt><dd>${esc(short(kv[k], 180))}</dd>`).join('');
     $('ins-json').textContent = JSON.stringify({ id: n.id, type: n.type, label: n.label, risk_tags: n.risk_tags || [], ...(n.extra || {}) }, null, 2);
     renderGraph();
   }
   nodesEl.addEventListener('click', ev => {
+    if (state.suppressClick) { state.suppressClick = false; return; }
     const g = ev.target.closest('.node-group');
     if (g) selectNode(g.getAttribute('data-id'));
   });
@@ -2148,23 +2326,64 @@ def build_graph_html(
   });
   svg.addEventListener('wheel', ev => {
     ev.preventDefault();
+    state.userInteracted = true;
     const r = svg.getBoundingClientRect();
     zoomBy(ev.deltaY < 0 ? 1.12 : 0.89, ev.clientX - r.left, ev.clientY - r.top);
   }, {passive:false});
+  let dragRaf = 0;
+  function scheduleNodeDragRender(){
+    if (dragRaf) return;
+    dragRaf = requestAnimationFrame(() => { dragRaf = 0; if (state.nodeDrag) renderGraph(); });
+  }
   svg.addEventListener('mousedown', ev => {
-    if (ev.target.closest('.node-group')) return;
+    const ng = ev.target.closest('.node-group');
+    if (ng) {
+      const id = ng.getAttribute('data-id');
+      const p = layout.pos[id];
+      if (!p) return;
+      state.nodeDrag = {id, startX: ev.clientX, startY: ev.clientY, px: p.x, py: p.y, moved: false};
+      ev.preventDefault();
+      return;
+    }
+    state.userInteracted = true;
     state.dragging = true;
     state.dragStart = {x: ev.clientX, y: ev.clientY, tx: state.transform.x, ty: state.transform.y};
     svg.classList.add('dragging');
   });
   window.addEventListener('mousemove', ev => {
+    if (state.nodeDrag) {
+      const d = state.nodeDrag;
+      const dx = (ev.clientX - d.startX) / (state.transform.k || 1);
+      const dy = (ev.clientY - d.startY) / (state.transform.k || 1);
+      if (Math.abs(dx) + Math.abs(dy) > 2) d.moved = true;
+      if (d.moved) {
+        const p = layout.pos[d.id];
+        if (p) {
+          p.x = d.px + dx; p.y = d.py + dy;
+          state.posCache[d.id] = {x: p.x, y: p.y};
+          if (d.moved) state.userInteracted = true;
+          scheduleNodeDragRender();
+        }
+      }
+      return;
+    }
     if (!state.dragging) return;
     state.transform.x = state.dragStart.tx + (ev.clientX - state.dragStart.x);
     state.transform.y = state.dragStart.ty + (ev.clientY - state.dragStart.y);
-    state.fitted = true;
     applyTransform();
   });
-  window.addEventListener('mouseup', () => { state.dragging = false; svg.classList.remove('dragging'); });
+  window.addEventListener('mouseup', () => {
+    if (state.nodeDrag) {
+      const d = state.nodeDrag;
+      state.nodeDrag = null;
+      state.suppressClick = true;
+      setTimeout(() => { state.suppressClick = false; }, 50);
+      if (d.moved) renderGraph();
+      else selectNode(d.id);
+      return;
+    }
+    state.dragging = false; svg.classList.remove('dragging');
+  });
   $('zoom-in').onclick = () => zoomBy(1.2);
   $('zoom-out').onclick = () => zoomBy(0.83);
   $('fit').onclick = fit;
@@ -2365,6 +2584,8 @@ def build_graph_html(
   }
   renderGraph();
   fit();
+  requestAnimationFrame(() => { if (!state.userInteracted && layout.width) fit(); });
+  window.addEventListener('load', () => { if (!state.userInteracted && layout.width) fit(); });
   initBackend();
 })();
 </script>

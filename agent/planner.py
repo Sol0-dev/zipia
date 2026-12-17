@@ -1301,6 +1301,10 @@ class Planner:
                     raise ValueError("planner output must be a JSON object")
                 decision = parsed
             except Exception as exc:
+                ce = getattr(self.brain, "cancel_event", None)
+                cancelled = bool(getattr(ce, "is_set", lambda: False)())
+                if str(exc).strip().lower() == "interrupted" or cancelled:
+                    raise
                 decision_error = str(exc)[:300]
                 source = "fallback"
                 decision = self._fallback_decision(decision_error)
