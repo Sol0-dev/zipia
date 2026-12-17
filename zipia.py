@@ -4205,11 +4205,21 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "boundary values and authz hypotheses; confirm suspected findings with independent payloads and chain follow-ups."
         )
     exclusive_prompt_extra = ((args.prompt_extra or "") + hard_rule).strip()
-    user_prompt = str(getattr(args, "user_prompt", None) or "").strip()[:1200]
+    task_goal_from_ref = resolve_task_goal(getattr(args, "task", None))
+    user_prompt = str(
+        getattr(args, "goal", None) or task_goal_from_ref or getattr(args, "user_prompt", None) or ""
+    ).strip()[:1200]
+    args.user_prompt = user_prompt
+    task_link = connect_task_link(
+        getattr(args, "task", None),
+        user_prompt,
+        command="fuzz",
+        run_dir=getattr(args, "output", "") or "",
+    )
     if user_prompt:
         exclusive_prompt_extra = (
             exclusive_prompt_extra
-            + f" USER INSTRUCTION (follow it; if it says avoid/do not test something, comply): {user_prompt}"
+            + f" GOAL / USER INSTRUCTION (follow it; if it says avoid/do not test something, comply): {user_prompt}"
         ).strip()
     effective_prompt_extra = exclusive_prompt_extra
     selection = resolve_selection(args)
@@ -4823,7 +4833,9 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "target": tmpl.url,
             "method": tmpl.method,
             "model": args.model,
+            "goal": user_prompt,
             "user_prompt": user_prompt,
+            "task_link": task_link,
             "endpoint_map": {
                 "status": endpoint_map.get("status"),
                 "summary": endpoint_map.get("summary") or {},
@@ -5685,7 +5697,9 @@ def run_fuzz(args: argparse.Namespace) -> int:
         },
         "target": tmpl.url,
         "method": tmpl.method,
+        "goal": user_prompt,
         "user_prompt": user_prompt,
+        "task_link": task_link,
         "fuzz_locations": context["fuzz_locations"],
         "finished_utc": finished,
         "authorized_use_only": True,
@@ -6297,7 +6311,7 @@ def run_authz_phase(
     authz_context = dict(base_context)
     authz_context["identities"] = pub_ids
     authz_context["authorization_testing"] = True
-    user_prompt = str(getattr(args, "user_prompt", None) or "").strip()[:600]
+    user_prompt = str(getattr(args, "goal", None) or getattr(args, "user_prompt", None) or "").strip()[:600]
     if user_prompt:
         authz_context["user_instruction"] = user_prompt
         effective_prompt_extra = (
@@ -6753,7 +6767,7 @@ def write_markdown_report(path: str, report: Dict[str, Any]) -> None:
     lines.append("")
     lines.append(f"- **Target**: `{report['method']} {report['target']}`")
     if report.get("user_prompt"):
-        lines.append(f"- **Custom AI instruction (-prompt)**: {str(report.get('user_prompt'))[:500]}")
+        lines.append(f"- **Goal (--goal)**: {str(report.get('goal') or report.get('user_prompt'))[:500]}")
     lines.append(f"- **Brain**: {report['model_display']} (`{report['model']}` via OpenCode Go)")
     lines.append(f"- **Completed (UTC)**: {report.get('finished_utc', '')}")
     lines.append(f"- **Fuzz locations**: {', '.join(report.get('fuzz_locations') or [])}")
@@ -7274,7 +7288,7 @@ def build_txt_report(report: Dict[str, Any]) -> str:
     lines.append(f"Completed   : {report.get('finished_utc', '')}")
     lines.append(f"Brain       : {report.get('model_display', '')} ({report.get('model', '')})")
     if report.get("user_prompt"):
-        lines.append(f"AI prompt   : {str(report.get('user_prompt'))[:500]}")
+        lines.append(f"AI goal     : {str(report.get('goal') or report.get('user_prompt'))[:500]}")
     lines.append(
         f"Summary     : {len(rows)} confirmed finding(s), {len(report.get('leads') or [])} lead(s), "
         f"{len(report.get('observed_hits') or [])} observation(s)"
@@ -7364,7 +7378,7 @@ def build_html_report(report: Dict[str, Any]) -> str:
         for r in (report.get("references") or [])
     )
     prompt_line = (
-        f"<p class='meta'><strong>Custom AI instruction (-prompt):</strong> {e(str(report.get('user_prompt'))[:500])}</p>"
+        f"<p class='meta'><strong>Goal (--goal):</strong> {e(str(report.get('goal') or report.get('user_prompt'))[:500])}</p>"
         if report.get("user_prompt")
         else ""
     )
@@ -7435,8 +7449,8 @@ def build_pdf_report(report: Dict[str, Any]) -> bytes:
     add(f"Target: {report.get('method', 'GET')} {report.get('target', '')}", 10)
     add(f"Completed: {report.get('finished_utc', '')} | Version: {report.get('version', '')}", 10)
     add(f"Brain: {report.get('model_display', '')} ({report.get('model', '')})", 10)
-    if report.get("user_prompt"):
-        add(f"Custom AI instruction: {str(report.get('user_prompt'))[:400]}", 10)
+    if report.get("goal") or report.get("user_prompt"):
+        add(f"Goal (--goal): {str(report.get('goal') or report.get('user_prompt'))[:400]}", 10)
     add(
         f"Summary: {len(rows)} confirmed finding(s) (one section per vulnerability), "
         f"{len(report.get('leads') or [])} lead(s), {len(report.get('observed_hits') or [])} observation(s)",
@@ -7634,7 +7648,7 @@ def add_auth_options(ap: argparse.ArgumentParser) -> None:
     )
 
 
-def add_scan_options(ap: argparse.ArgumentParser) -> None:
+def add_scan_options(ap: argparse.ArgumentParser, *, require_goal: bool = False) -> None:
     g = ap.add_argument_group("target")
     g.add_argument("-u", "--url", help="target URL containing FUZZ")
     g.add_argument("-X", "--method", help="HTTP method (default GET)")
@@ -7649,8 +7663,12 @@ def add_scan_options(ap: argparse.ArgumentParser) -> None:
     )
     g.add_argument("--free", "--free-model", dest="free", action="store_true", help="auto-pick a free model")
     g.add_argument(
-        "-prompt", "--prompt", dest="user_prompt", default=None,
-        help="custom AI instruction (e.g. focus on IDOR; avoid admin writes)",
+        "--goal", dest="goal", default=None, required=require_goal,
+        help="goal / AI instruction (focus or avoid; connects with task goal)",
+    )
+    g.add_argument(
+        "--task", dest="task", default=None,
+        help="task id or task run folder to connect this run with",
     )
     g.add_argument("--try-harder", "--hard", dest="try_harder", action="store_true", help="deeper run")
     g.add_argument("--dry-run", action="store_true", help="preview plan without sending requests")
@@ -7679,6 +7697,7 @@ def add_scan_options(ap: argparse.ArgumentParser) -> None:
         techniques=None,
         context=None,
         prompt_extra=None,
+        user_prompt=None,
         max_analyze_hits=12,
         threads=20,
         rate=0,
@@ -9183,6 +9202,91 @@ def _company_dir_default(company: str) -> str:
     return os.path.join(os.getcwd(), "runs", "_companies", safe)
 
 
+def _task_dir_from_ref(task_ref: Any) -> str:
+    ref = str(task_ref or "").strip()
+    if not ref:
+        return ""
+    candidates: List[str] = [ref]
+    if not os.path.isabs(ref):
+        candidates.append(os.path.join(os.getcwd(), ref))
+        candidates.append(os.path.join(os.getcwd(), "runs", ref))
+    for candidate in candidates:
+        if not candidate or not os.path.isdir(candidate):
+            continue
+        candidate = os.path.abspath(candidate)
+        if any(
+            os.path.exists(os.path.join(candidate, marker))
+            for marker in ("report.json", "exploration_graph.json", "findings", "agent")
+        ):
+            return candidate
+    runs_dir = os.path.join(os.getcwd(), "runs")
+    if os.path.isdir(runs_dir):
+        for name in sorted(os.listdir(runs_dir), reverse=True):
+            if ref in name:
+                candidate = os.path.abspath(os.path.join(runs_dir, name))
+                if os.path.isdir(candidate):
+                    return candidate
+    return ""
+
+
+def resolve_task_goal(task_ref: Any) -> str:
+    """Read the goal from an existing task run folder/name, if connected."""
+    task_dir = _task_dir_from_ref(task_ref)
+    if not task_dir:
+        return ""
+    report_path = os.path.join(task_dir, "report.json")
+    if os.path.exists(report_path):
+        try:
+            report = json.load(open(report_path, "r", encoding="utf-8"))
+            if isinstance(report, dict):
+                goal = str(report.get("goal") or report.get("user_prompt") or "").strip()
+                if goal:
+                    return goal
+        except Exception:
+            pass
+    graph_path = os.path.join(task_dir, "exploration_graph.json")
+    if os.path.exists(graph_path):
+        try:
+            graph = json.load(open(graph_path, "r", encoding="utf-8"))
+            nodes = graph.get("nodes") if isinstance(graph, dict) else {}
+            values = nodes.values() if isinstance(nodes, dict) else nodes if isinstance(nodes, list) else []
+            for node in values:
+                if isinstance(node, dict) and node.get("kind") == "goal" and node.get("label"):
+                    return str(node.get("label"))
+        except Exception:
+            pass
+    return ""
+
+
+def connect_task_link(task_ref: Any, goal: str, command: str, run_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Connect this command run with a task id/folder and record a link artifact."""
+    ref = str(task_ref or "").strip()
+    if not ref:
+        return None
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    link: Dict[str, Any] = {
+        "task": ref,
+        "command": command,
+        "goal": str(goal or "").strip(),
+        "connected_at": now,
+    }
+    if run_dir:
+        link["run_dir"] = os.path.abspath(run_dir)
+    task_dir = _task_dir_from_ref(ref)
+    if task_dir:
+        link["task_dir"] = task_dir
+        if not link["goal"]:
+            link["goal"] = resolve_task_goal(ref)
+        try:
+            agent_dir = os.path.join(task_dir, "agent")
+            os.makedirs(agent_dir, mode=0o700, exist_ok=True)
+            with open(os.path.join(agent_dir, "links.jsonl"), "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(link, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+    return link
+
+
 def run_task_command(args: argparse.Namespace) -> int:
     """CLI entrypoint for `zipia task`: event-driven planner/worker run."""
     started = time.monotonic()
@@ -9218,12 +9322,15 @@ def run_task_command(args: argparse.Namespace) -> int:
         return 2
     company = str(getattr(args, "company", "") or _derive_company_name(tmpl.url))
     company_dir = str(getattr(args, "company_dir", "") or _company_dir_default(company))
+    task_ref = str(getattr(args, "task", None) or "").strip()
+    if task_ref:
+        connect_task_link(task_ref, str(args.goal), command="task", run_dir=args.output)
     engine = ZipiaTaskEngine(args, tmpl, primary, secondary, base_cookie, brain, args.output)
     config = TaskConfig(
         goal=str(args.goal),
         target_url=tmpl.url,
         work_dir=args.output,
-        task_id=str(getattr(args, "task_id", "") or ""),
+        task_id=str(task_ref or getattr(args, "task_id", "") or ""),
         company=company,
         company_dir=company_dir,
         max_workers=max(1, int(args.workers or 1)),
@@ -9292,7 +9399,13 @@ def run_task_command(args: argparse.Namespace) -> int:
 
 def run_retest_command(args: argparse.Namespace) -> int:
     """CLI entrypoint for `zipia retest`: re-run earlier findings later."""
-    run_dir = os.path.abspath(args.run_dir)
+    run_ref = getattr(args, "run_dir", None) or getattr(args, "task", None)
+    if not run_ref:
+        print("[!] provide --run-dir <task-run-dir> or --task <task-id|task-run-dir>", file=sys.stderr)
+        return 2
+    task_ref = getattr(args, "task", None)
+    resolved_task_dir = _task_dir_from_ref(task_ref) if task_ref else ""
+    run_dir = os.path.abspath(resolved_task_dir or str(run_ref))
     store = FindingsStore(run_dir)
     if not store.list_findings():
         print(f"[!] no findings found in {run_dir}", file=sys.stderr)
@@ -9311,11 +9424,30 @@ def run_retest_command(args: argparse.Namespace) -> int:
         delay=max(0.0, float(args.delay or 0.0)),
     )
     summary = retester.retest_all(verified_only=not bool(args.all_findings))
+    task_goal = resolve_task_goal(task_ref) if task_ref else ""
+    goal = str(
+        getattr(args, "goal", None)
+        or task_goal
+        or ((base_report or {}).get("goal") if isinstance(base_report, dict) else "")
+        or ""
+    ).strip()
+    task_link = connect_task_link(
+        task_ref,
+        goal,
+        command="retest",
+        run_dir=run_dir,
+    )
     if base_report is not None:
         base_report["retest"] = summary
+        if goal:
+            base_report["goal"] = goal
+        if task_link:
+            base_report["task_link"] = task_link
         store.write_exports(base_report=base_report)
     else:
-        store.write_exports(extra={"retest": summary, "target": "", "goal": ""})
+        store.write_exports(
+            extra={"retest": summary, "target": "", "goal": goal, "task_link": task_link}
+        )
     if not args.silent:
         print(
             f":: Retest  : retested={summary.get('retested')} by_status={json.dumps(summary.get('by_status') or {})}",
@@ -9844,7 +9976,7 @@ EXAMPLES_TEXT = """zipia examples - copy/paste friendly
   zipia -u 'http://target/search?q=FUZZ' --dry-run
 
 2) Tell the AI what to do or avoid
-  zipia -u 'http://target/FUZZ' -prompt "focus on IDOR; avoid logout and admin writes"
+  zipia -u 'http://target/FUZZ' --goal "focus on IDOR; avoid logout and admin writes"
 
 3) Login / accounts / IDOR check
   zipia fuzz -u 'http://target/profile?x=FUZZ' --register --authz
@@ -9863,8 +9995,11 @@ EXAMPLES_TEXT = """zipia examples - copy/paste friendly
   zipia -u 'http://target/FUZZ' --model opencode-go
   zipia -u 'http://target/FUZZ' --output runs/demo -v
 
-6) Planner/worker goal mode
+6) Planner/worker goal mode + connect commands to goal/task
   zipia task -u 'http://target/' --goal "Test /api/items URL parameter id and header X-Debug"
+  zipia fuzz -u 'http://target/search?q=FUZZ' --goal "focus on IDOR" --task runs/task_demo
+  zipia auth -u 'http://target' --user alice --password pass --goal "verify login" --task runs/task_demo
+  zipia retest --task runs/task_demo --goal "Verify findings"
 
 Tips: run `zipia fuzz --help` for the short option list, `zipia doctor` to check setup,
 and read runs/<timestamp>/report.md when done.
@@ -9890,13 +10025,14 @@ Start here:
   zipia -u 'http://target.local/search?q=FUZZ'
   zipia -u 'http://target.local/search?q=FUZZ' --try-harder
   zipia fuzz -u 'http://target.local/profile?x=FUZZ' --register --authz
-  zipia -u 'http://target.local/FUZZ' -prompt "focus on IDOR; avoid admin writes"
+  zipia -u 'http://target.local/FUZZ' --goal "focus on IDOR; avoid admin writes"
 
 Key options:
   -u, --url URL          Target URL containing FUZZ
   -X, --method METHOD    HTTP method (default GET)
   -d, --data DATA / -H, --header H   Body / extra header (repeatable)
-  -prompt "..."          Custom AI instruction (focus or avoid)
+  --goal "..."           Goal / AI instruction (focus or avoid; connects with task goal)
+  --task NAME|DIR        Connect this run to a task id or task run folder
   --try-harder           Deeper run (more rounds/payloads)
   --dry-run              Preview plan without sending requests
   --register             Auto-create test account(s)
@@ -9908,6 +10044,7 @@ Key options:
 
 Good to know:
   - Mapping (URLs, endpoints, URL parameters, parameters, custom headers) runs first automatically.
+  - --goal is shared with `zipia task`; --task connects to a task goal/run folder.
   - Live graph auto-starts on a free port (no setup): :: Graph : live at http://127.0.0.1:<port>/graph.html
   - Reports: report.md/json/html/pdf + graph.html/json
 """
@@ -9921,9 +10058,12 @@ Start here:
   zipia auth -u http://target.local --register --show-credentials
   zipia auth -u http://target.local --cookie 'session=abc'
   zipia auth -u http://target.local --bearer @token.txt
+  zipia auth -u http://target.local --goal "verify login" --task runs/task_demo
 
 Key options:
   -u, --url URL          Target URL or base URL
+  --goal "..."           Goal / instruction for this auth check
+  --task NAME|DIR        Connect auth check to a task id or task run folder
   --user/--password      Existing account
   --register             Auto-register an account
   --cookie/--bearer      Raw credential (@file, env:VAR, $VAR)
@@ -9935,6 +10075,7 @@ Key options:
 
 Good to know:
   - Secrets are redacted unless --show-credentials is set.
+  - --goal/--task connect auth results with the task goal and run folder.
 """
 
 TASK_HELP = """ZIPIA TASK - planner + workers prove a goal
@@ -9955,6 +10096,7 @@ Goal examples (endpoints, parameters, headers, users):
 Key options:
   -u, --url URL          Target URL (with or without FUZZ)
   --goal "..."           What to prove; may name endpoints/params/URL params/headers/users
+  --task NAME|DIR        Connect this task/link with another task run folder or id
   --workers N            Concurrent workers (default 3)
   --task-timeout SEC     Wall-clock timeout (default 300)
   --no-retest            Skip retester pass
@@ -9966,6 +10108,7 @@ Key options:
 Good to know:
   - Planner wakes on graph changes; workers claim one intent each and write results back.
   - Findings bind request/response evidence and retest later; reports + graphs are saved.
+  - Fuzz/auth/retest accept --goal and --task to connect with this task goal/run.
   - Retest later: zipia retest --run-dir <run>
 """
 
@@ -9973,21 +10116,25 @@ RETEST_HELP = """ZIPIA RETEST - re-run saved findings later
 
 Usage:
   zipia retest --run-dir <task-run-dir> [options]
+  zipia retest --task <task-id|task-run-dir> [--goal "..."] [options]
 
 Examples:
   zipia retest --run-dir runs/task_20261216_120000
-  zipia retest --run-dir runs/task_demo --json
+  zipia retest --task runs/task_demo --goal "Verify the SQLi finding" --json
 
 Classifies each finding as: Still reproducible / Fixed / Cannot confirm.
 
 Options:
   --run-dir DIR          Task run folder (contains findings/findings_workflow.json)
+  --task NAME|DIR        Connect retest to a task id or task run folder
+  --goal "..."           Goal to attach/update for this retest
   --insecure             Disable TLS verification
   --json                 Print results as JSON
   -q, --silent / -v      Quiet / verbose output
 
 Good to know:
   - Updates report.json / report.md and findings history in place.
+  - --goal/--task connect retest results with the task goal and run folder.
 """
 
 DOCTOR_HELP = """ZIPIA DOCTOR - check installation and dependencies
@@ -10228,6 +10375,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     auth_p.add_argument("-H", "--header", action="append", help="request header (repeatable)")
     auth_p.add_argument("--model", default=os.environ.get("ZIPIA_MODEL", DEFAULT_MODEL), help="model name or alias (free, opencode, opencode-go)")
     auth_p.add_argument("--free", "--free-model", dest="free", action="store_true", help="auto-pick a free model")
+    auth_p.add_argument("--goal", default=None, help="goal / instruction for this auth check")
+    auth_p.add_argument("--task", default=None, help="task id or task run folder to connect this auth check with")
     auth_p.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
     auth_p.add_argument("-q", "--silent", action="store_true")
     auth_p.add_argument("-v", "--verbose", action="store_true")
@@ -10255,9 +10404,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         usage="zipia task -u <target-url> --goal '<goal>' [options]",
         description="Planner dispatches intents; workers run Zipia and write back facts, findings and graphs.",
     )
-    add_scan_options(task_p)
+    add_scan_options(task_p, require_goal=True)
     add_auth_options(task_p)
-    task_p.add_argument("--goal", required=True, help="task goal the planner must prove with verified evidence")
     task_p.add_argument("--workers", type=int, default=3, help="max concurrent single-intent workers (default: 3)")
     task_p.add_argument("--task-timeout", type=float, default=300.0, help="wall-clock task timeout seconds (default: 300)")
     task_p.add_argument("--no-retest", action="store_true", help="skip retester agent pass on verified findings")
@@ -10283,7 +10431,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="re-test saved findings",
         usage="zipia retest --run-dir <task-run-dir> [options]",
     )
-    retest_p.add_argument("--run-dir", required=True, help="task run directory containing findings/findings_workflow.json")
+    retest_p.add_argument("--run-dir", required=False, default=None, help="task run directory containing findings/findings_workflow.json")
+    retest_p.add_argument("--task", default=None, help="task id or task run folder to connect retest with (used when --run-dir is omitted)")
+    retest_p.add_argument("--goal", default=None, help="goal to attach/update for this retest run")
     retest_p.add_argument("--insecure", action="store_true", help="disable TLS verification")
     retest_p.add_argument("--json", action="store_true", help="print results as JSON")
     retest_p.add_argument("-q", "--silent", action="store_true")
@@ -10416,6 +10566,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             sys.stderr = open(os.devnull, "w")
         try:
             tmpl, _ = build_template(args, require_keyword=False)
+            auth_goal = str(
+                getattr(args, "goal", None)
+                or resolve_task_goal(getattr(args, "task", None))
+                or ""
+            ).strip()[:1200]
+            auth_task_link = connect_task_link(
+                getattr(args, "task", None),
+                auth_goal,
+                command="auth",
+                run_dir=None,
+            )
             brain = Brain(
                 model=args.model,
                 cwd=None,
@@ -10443,6 +10604,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(
                 json.dumps(
                     {
+                        "goal": auth_goal,
+                        "task_link": auth_task_link,
                         "primary": primary.public(),
                         "primary_notes": primary.notes,
                         "secondary": secondary.public() if secondary else None,
