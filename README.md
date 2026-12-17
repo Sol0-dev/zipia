@@ -27,7 +27,7 @@ The installer checks Python 3.9+, installs missing Python packages (`requests`, 
 ## Start here
 
 ```bash
-# One URL with FUZZ is enough. Mapping, discovery, verification and reports are automatic.
+# One URL with FUZZ is enough. Mapping, discovery, verification, ZIPIA v7 and reports are automatic.
 zipia -u 'http://target.local/search?q=FUZZ'
 
 # Deeper run with more rounds and payloads.
@@ -181,7 +181,7 @@ zipia task -u 'http://target.local/' \
 ```
 
 - The planner wakes on graph changes and dispatches intents.
-- Concurrent workers claim one intent each, run Zipia, write back facts/findings/activity, then stop.
+- 3 concurrent workers run automatically by default, no flag needed. Each worker claims one intent, runs Zipia, writes back facts/findings/activity, then stops. Use `--workers N` only if you want a different count.
 - Shared asset graph + per-task exploration graph with anchors for coverage.
 - Findings bind request/response evidence, mark verification/POE, and are retested later as **Still reproducible / Fixed / Cannot confirm**:
 
@@ -213,45 +213,38 @@ Core options only; everything else is automatic with sensible defaults.
 --model NAME           Choose a model
 --insecure             Disable TLS verification
 --output DIR           Output folder (default runs/<timestamp>)
---v7 / --no-v7         Enable/disable all v7 upgrades (default: off; env ZIPIA_V7=1)
---v7-features LIST     Enable selected v7 upgrades (brain,testability,coverage,discovery,scheduler,evidence)
 -q, --quiet, --silent  Suppress all output (equivalent flags; 0 bytes/0 lines)
   --silent-verify        Bounded self-terminating silent verification (task mode, reserved verification budget)
 ```
 
-Task mode adds `--goal`, `--workers`, `--task-timeout`, `--once`, and `--no-retest`.
+Task mode adds `--goal`, `--task-timeout`, `--once`, and `--no-retest`, and runs with 3 concurrent workers automatically. Use `--workers N` only when you want a different count.
 
 By default `zipia task` runs **continuously**. It keeps digging after goals are proven (proofs are recorded as milestones and the goal renews) until you press **Ctrl+C**. On interrupt it stops gracefully, retests findings, and writes the report. Use `--once` to stop when goals are proven, or `--task-timeout SEC` if you want an explicit wall-clock limit.
 
-## ZIPIA v7 upgrades (one switch, six superpowers)
+## ZIPIA v7 upgrades (automatic, six superpowers)
 
-ZIPIA v7 is built into the same Zipia you already know. Turn on all six upgrades with one flag:
+ZIPIA v7 is built into Zipia and all six upgrades are **ON automatically**. No extra flag is required. Just run Zipia normally:
 
 ```bash
-zipia fuzz -u 'http://target.local/' --v7 --goal "Blindly map and test the target"
+zipia fuzz -u 'http://target.local/' --goal "Blindly map and test the target"
 ```
 
-Prefer to try one upgrade at a time? Use `--v7-features` or the matching env var. The default is legacy mode, so you can compare old and new runs side by side.
-
-| Superpower | Env flag | What it does in plain English |
+| Superpower | Automatic | What it does in plain English |
 | --- | --- | --- |
-| Smart AI brain | `ZIPIA_V7_BRAIN=1` | Saves tokens by skipping obvious rounds, sending only changes, caching decisions, and ranking the most useful context first. |
-| Test, skip, or defer | `ZIPIA_V7_TESTABILITY=1` | Gives every candidate a clear TEST, SKIP, or DEFER decision with a reason, a confidence score, and context you can audit. |
-| Live coverage ledger | `ZIPIA_V7_COVERAGE=1` | Writes `coverage_ledger.json` so you can see what was found, tested, and verified, and turns gaps into new tasks. |
-| Deep discovery | `ZIPIA_V7_DISCOVERY=1` | Finds hidden routes in JavaScript, source maps, OpenAPI diffs, sibling paths, response links, and state changes, then checks scope and budget before testing. |
-| Smart scheduler and chaining | `ZIPIA_V7_SCHEDULER=1` | Explores broadly early, investigates evidence in the middle, and verifies gaps late. Chains only run from verified evidence and stay within depth and budget limits. |
-| Evidence and outcomes | `ZIPIA_V7_EVIDENCE=1` | Confirms findings only with solid evidence, checks for baseline drift, deduplicates by root cause, tracks reproduction history, and feeds outcomes back into prioritization. |
+| Smart AI brain | Yes | Saves tokens by skipping obvious rounds, sending only changes, caching decisions, and ranking the most useful context first. |
+| Test, skip, or defer | Yes | Gives every candidate a clear TEST, SKIP, or DEFER decision with a reason, a confidence score, and context you can audit. |
+| Live coverage ledger | Yes | Writes `coverage_ledger.json` so you can see what was found, tested, and verified, and turns gaps into new tasks. |
+| Deep discovery | Yes | Finds hidden routes in JavaScript, source maps, OpenAPI diffs, sibling paths, response links, and state changes, then checks scope and budget before testing. |
+| Smart scheduler and chaining | Yes | Explores broadly early, investigates evidence in the middle, and verifies gaps late. Chains only run from verified evidence and stay within depth and budget limits. |
+| Evidence and outcomes | Yes | Confirms findings only with solid evidence, checks for baseline drift, deduplicates by root cause, tracks reproduction history, and feeds outcomes back into prioritization. |
 
-Quick controls:
+Advanced tuning for benchmark or legacy comparisons is available with environment variables only:
 
 ```bash
-zipia fuzz -u 'http://target.local/' --v7                    # turn on all six
-zipia fuzz -u 'http://target.local/' --v7-features brain,coverage
-zipia fuzz -u 'http://target.local/' --no-v7                 # legacy mode
-ZIPIA_V7=1 zipia fuzz -u 'http://target.local/'
+ZIPIA_V7_BRAIN=0 zipia fuzz -u 'http://target.local/'        # turn off one upgrade
+ZIPIA_V7=0 zipia fuzz -u 'http://target.local/'              # turn off all six upgrades
 ```
 
-Feature names for `--v7-features`: `brain`, `testability`, `coverage`, `discovery`, `scheduler`, `evidence`.
 Scheduler limits: `ZIPIA_V7_MAX_CHAIN_DEPTH` (default 2), `ZIPIA_V7_MAX_CHAIN_TASKS` (default 20), and `ZIPIA_V7_MAX_CHAIN_REQUESTS` (default 100).
 
 New files your run can produce:

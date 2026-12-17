@@ -8937,7 +8937,6 @@ def add_scan_options(ap: argparse.ArgumentParser, *, require_goal: bool = False)
     g.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
     g.add_argument("--output", default=None, help="output folder (default ./runs/<timestamp>)")
     g.add_argument("-q", "--quiet", "--silent", dest="silent", action="store_true", help="suppress all output (equivalent to -q/--quiet/--silent)")
-    zipia_v7.add_v7_options(ap)
     # Advanced tuning options were removed from the CLI; keep internal defaults.
     ap.set_defaults(
         request=None,
@@ -12401,6 +12400,8 @@ def _task_ui_graph(runner: Any) -> Dict[str, Any]:
 def run_task_command(args: argparse.Namespace) -> int:
     """CLI entrypoint for `zipia task`: event-driven planner/worker run."""
     started = time.monotonic()
+    worker_count = getattr(args, "workers", None)
+    effective_workers = max(1, int(3 if worker_count is None else worker_count))
     tmpl, base_cookie = build_template(args, require_keyword=False)
     if not getattr(tmpl, "keyword", None):
         tmpl.keyword = "FUZZ"
@@ -12421,7 +12422,7 @@ def run_task_command(args: argparse.Namespace) -> int:
             print(f":: Graph : live at {graph_server['url']}", file=sys.stderr)
         print(f":: Goal   : {args.goal}", file=sys.stderr)
         print(f":: Target : {tmpl.method} {tmpl.url}", file=sys.stderr)
-        print(f":: Team   : planner + up to {args.workers} concurrent single-intent worker(s), debounce={args.planner_debounce}s", file=sys.stderr)
+        print(f":: Team   : planner + up to {effective_workers} concurrent single-intent worker(s), debounce={args.planner_debounce}s", file=sys.stderr)
         if not getattr(args, "once", False):
             print(":: Mode   : continuous — keeps digging until Ctrl+C (stops and writes report on interrupt)", file=sys.stderr)
     brain = Brain(
@@ -12496,7 +12497,7 @@ def run_task_command(args: argparse.Namespace) -> int:
         task_id=str(getattr(args, "task_id", "") or ""),
         company=company,
         company_dir=company_dir,
-        max_workers=max(1, int(args.workers or 1)),
+        max_workers=effective_workers,
         max_planner_rounds=0 if continuous else max(1, min(int(args.max_planner_rounds or 8), 3 if silent_verify else 8)),
         max_intents_per_round=max(1, int(args.max_intents or 4)),
         max_idle_wakes=max(1, int(args.max_idle_wakes or 2)),
@@ -13468,7 +13469,9 @@ EXAMPLES_TEXT = """zipia examples - copy/paste friendly
   zipia auth -u 'http://target' --user alice --password pass --goal "verify login"
   zipia retest --run-dir runs/task_demo --goal "Verify findings"
 
-Tips: run `zipia fuzz --help` for the short option list, `zipia doctor` to check setup,
+Tips: ZIPIA v7 upgrades are ON automatically, and task mode runs 3 concurrent
+workers automatically (override with --workers N when needed).
+Run `zipia fuzz --help` for the short option list, `zipia doctor` to check setup,
 and read runs/<timestamp>/report.md when done.
 """
 
@@ -13479,7 +13482,8 @@ BEGINNER_EPILOG = """Start here:
   zipia task -u 'http://target/' --goal "Find and prove the vulnerability with verified evidence"
 
 Good to know:
-  - One URL with FUZZ is enough; mapping, discovery and reports are automatic.
+  - One URL with FUZZ is enough; mapping, discovery, ZIPIA v7 upgrades and reports are automatic.
+  - Task mode runs 3 concurrent workers automatically.
   - Live graph auto-starts on a free localhost port (no setup): :: Graph : live at http://127.0.0.1:<port>/graph.html
   - Reports: runs/<timestamp>/report.md · More help: zipia fuzz --help | zipia task --help | zipia doctor
 """
@@ -13507,13 +13511,12 @@ Key options:
   --authz                Test IDOR/BOLA between two accounts
   --free / --model NAME  Use a free model or pick one
   --output DIR           Output folder (default runs/<timestamp>)
-  --v7 / --no-v7         Enable/disable all ZIPIA v7 upgrades (default: off; env ZIPIA_V7=1)
-  --v7-features LIST     Enable selected upgrades: brain,testability,coverage,discovery,scheduler,evidence
   -q, --quiet, --silent  Suppress all output (0 bytes/0 lines; flags are equivalent)
 
 Good to know:
   - Mapping (URLs, endpoints, URL parameters, parameters, custom headers) runs first automatically.
   - Auto-connects to the default task (runs/default_task) with its goal.
+  - All six ZIPIA v7 upgrades are ON automatically. Nothing else to enable.
   - Live graph auto-starts on a free port (no setup): :: Graph : live at http://127.0.0.1:<port>/graph.html
   - Reports: report.md/json/html/pdf + graph.html/json
 """
@@ -13565,7 +13568,7 @@ Goal examples (endpoints, parameters, headers, users):
 Key options:
   -u, --url URL          Target URL (with or without FUZZ)
   --goal "..."           What to prove; may name endpoints/params/URL params/headers/users (saved to default task)
-  --workers N            Concurrent workers (default 3)
+  --workers N            Concurrent workers (default 3, automatic)
   --task-timeout SEC     Optional wall-clock timeout (default: unlimited until Ctrl+C)
   --once                 Stop after goals are proven instead of running continuously
   --no-retest            Skip retester pass
@@ -13573,13 +13576,12 @@ Key options:
   --user/--user2, --cookie/--user2-cookie, --bearer/--user2-bearer   Identities
   --free / --model NAME  Use a free model or pick one
   --output DIR           Output folder (default runs/task_<timestamp>)
-  --v7 / --no-v7         Enable/disable all ZIPIA v7 upgrades (default: off; env ZIPIA_V7=1)
-  --v7-features LIST     Enable selected upgrades: brain,testability,coverage,discovery,scheduler,evidence
   -q, --quiet, --silent  Suppress all output (0 bytes/0 lines; flags are equivalent)
 
 Good to know:
   - Continuous mode keeps digging (goal proofs renew as milestones) until Ctrl+C; on interrupt it stops and writes the report.
-  - Planner wakes on graph changes; workers claim one intent each and write results back.
+  - Planner wakes on graph changes; 3 concurrent workers run automatically by default (--workers N overrides).
+  - All six ZIPIA v7 upgrades are ON automatically. Nothing else to enable.
   - Agents may use the interruptible sleep tool / direction:'sleep' for delayed effects or cooldown.
   - Findings bind request/response evidence and retest later; reports + graphs are saved.
   - Live graph auto-starts on a free port: :: Graph : live at http://127.0.0.1:<port>/graph.html
@@ -13884,7 +13886,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     add_scan_options(task_p, require_goal=True)
     add_auth_options(task_p)
-    task_p.add_argument("--workers", type=int, default=3, help="max concurrent single-intent workers (default: 3)")
+    task_p.add_argument("--workers", type=int, default=3, help="max concurrent single-intent workers (default: 3, automatic)")
     task_p.add_argument(
         "--task-timeout",
         type=float,
@@ -13917,7 +13919,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     task_p.epilog = """Examples:
   zipia task -u 'http://target/' --goal 'Find and prove the vulnerability with verified evidence'
-  zipia task -u 'http://target/search?q=FUZZ' --goal 'Identify and verify the vulnerability' --workers 3
+  zipia task -u 'http://target/search?q=FUZZ' --goal 'Identify and verify the vulnerability'
+  zipia task -u 'http://target/' --goal 'Find and prove the vulnerability' --workers 5
 """
     task_p.formatter_class = argparse.RawDescriptionHelpFormatter
 
@@ -13961,10 +13964,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.command:
         ap.print_help()
         return 1
-    try:
-        zipia_v7.apply_cli_flags(args)
-    except Exception:
-        pass
     try:
         zipia_egress.configure(getattr(args, "noise_profile", None))
     except Exception:
