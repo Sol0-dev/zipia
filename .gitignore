@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Build output
+dist/
+build/
+
+# Local run output and benchmark data (may contain session tokens)
+runs/
+benchmark/runs/
+benchmark/*.log
+*.log
+
+# Secrets and local config
+.env
+.env.*
+.opencode/
+auth_state.json
+**/auth_state.json
+*.token
+*.cookie
+*.pem
+*.key
+config.json
+!benchmark/config.json
+opencode.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

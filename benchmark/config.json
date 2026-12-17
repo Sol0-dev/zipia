@@ -1,0 +1,5 @@
+{
+  "benchmark_link": "benchmark/dashboard.html",
+  "repo_url": "https://github.com/Sol0-dev/zipia",
+  "note": "Change benchmark_link to any relative path or hosted URL. Can also override with --benchmark-link or ZIPIA_BENCHMARK_LINK."
+}

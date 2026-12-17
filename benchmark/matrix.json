@@ -1,0 +1,2679 @@
+{
+  "benchmark": {
+    "target": "OWASP Juice Shop",
+    "juice_shop_version": "20.5.0",
+    "base_url": "http://127.0.0.1:3000"
+  },
+  "versions": [
+    {
+      "version": "v0",
+      "generated_at": "2026-12-16T16:02:12.094674+00:00",
+      "search": {
+        "ok": true,
+        "rc": 0,
+        "wall_seconds": 329.58,
+        "findings_total": 2,
+        "true_positives": 2,
+        "false_positives": 0,
+        "finding_verdicts": [
+          {
+            "title": "Error-based SQL injection in product search q parameter",
+            "category": "sql_injection",
+            "verdict": "tp"
+          },
+          {
+            "title": "Verbose database error disclosure on 500 responses",
+            "category": "information_disclosure",
+            "verdict": "tp"
+          }
+        ],
+        "fp_rate": 0.0,
+        "candidate_rate": 1.0,
+        "hits_sent_to_brain": 16,
+        "payloads_tested": 16,
+        "baseline_like_filter": false,
+        "noise_control_score": 40.0,
+        "categories_count": 7,
+        "categories": [
+          "command_injection",
+          "nosqli",
+          "path_traversal",
+          "sqli",
+          "ssrf",
+          "ssti",
+          "xss"
+        ],
+        "techniques_count": 16,
+        "weird_ratio": 1.0,
+        "creative_score": 88.0,
+        "tokens_total": 27614,
+        "tokens_input": 16842,
+        "tokens_output": 1656,
+        "tokens_reasoning": 9116,
+        "tokens_per_call": 13807.0,
+        "tokens_per_true_positive": 13807.0,
+        "tokens_per_finding": 13807.0,
+        "brain_calls": 2,
+        "brain_seconds": 86.26,
+        "avg_brain_call_seconds": 43.13,
+        "ffuf_seconds": null,
+        "enrich_seconds": null,
+        "payloads_per_second": 0.05,
+        "true_positives_per_minute": 0.36,
+        "payloads_per_minute": 2.9,
+        "chained_rounds_linked": 1,
+        "chain_complete": false,
+        "chaining_score": 50.0,
+        "report_score": 50,
+        "report_checks": {
+          "report_md": true,
+          "report_json": true,
+          "section:## Overview": false,
+          "section:## Authentication": true,
+          "section:## Telemetry": false,
+          "section:## Coverage": false,
+          "section:## Fuzzing Rounds": true,
+          "section:## Findings": true,
+          "section:## Artifacts": true,
+          "section:## Validation References": false,
+          "findings_fields": true,
+          "owasp_refs": false,
+          "telemetry": false,
+          "references": false,
+          "no_secret_leak": true,
+          "context_budget": false,
+          "chaining_section": false
+        },
+        "context_budget": {},
+        "context_overflow": false,
+        "errors": [],
+        "organized_artifacts": false,
+        "findings": [
+          {
+            "title": "Error-based SQL injection in product search q parameter",
+            "severity": "high",
+            "confidence": 0.95,
+            "category": "sql_injection",
+            "payload": "%27%29%29%20UNION%20SELECT%20%27CANARY%27,2,3,4,5,6,7,8,9--",
+            "identity": "",
+            "evidence": "HTTP 500 with body title 'Error: SQLITE_ERROR: SELECTs to the left and right of UNION do not have the same number of result columns', proving the payload broke out of the string context and was parsed as a UNION query. Companion payload %27%20OR%201=1-- returned 'Error: SQLITE_ERROR: incomplete input', further confirming raw SQL interpolation of the q parameter.",
+            "recommendation": "Use parameterized/ prepared statements for the product search query instead of string concatenation, and disable verbose SQL error responses in production."
+          },
+          {
+            "title": "Verbose database error disclosure on 500 responses",
+            "severity": "low",
+            "confidence": 0.9,
+            "category": "information_disclosure",
+            "payload": "%27%20OR%201=1--",
+            "identity": "",
+            "evidence": "HTTP 500 HTML error page exposes raw SQLite error titles ('SQLITE_ERROR: incomplete input', 'SQLITE_ERROR: SELECTs to the left and right of UNION do not have the same number of result columns') and framework stack styling, leaking backend DB engine and query structure.",
+            "recommendation": "Return generic error messages for 5xx responses and suppress ORM/SQLite error details in production."
+          }
+        ]
+      },
+      "auth": {
+        "ok": false,
+        "rc": 0,
+        "authenticated": false,
+        "verified": false,
+        "method_notes": [
+          "could not discover login form"
+        ]
+      },
+      "authz": {
+        "ok": false,
+        "rc": 2,
+        "error": "unsupported/baseline cannot auto-login via JSON API or run --authz-only/--authz-url"
+      },
+      "register": {
+        "ok": false,
+        "rc": 2,
+        "error": "baseline cannot auto-register via JSON API"
+      },
+      "silent": {
+        "ok": false,
+        "rc": 2,
+        "stderr_lines": 16,
+        "stderr_chars": 1085,
+        "silence_score": 0.0,
+        "error": "--silent not supported"
+      },
+      "capabilities": {
+        "ffuf_input_cmd_integration": true,
+        "ai_payload_generation": true,
+        "baseline_noise_filtering": false,
+        "adaptive_chaining": true,
+        "auto_login_json_or_form": false,
+        "auto_registration": false,
+        "authorization_differential": false,
+        "fixed_url_bola_check": false,
+        "silent_mode": false,
+        "owasp_mapping": false,
+        "context_budget_guard": false,
+        "organized_artifacts": false,
+        "custom_provider_support": true
+      },
+      "raw": {
+        "noise_fp_rate": 0.0,
+        "candidate_rate": 1.0,
+        "noise_control_score": 40.0,
+        "findings_total_search": 2,
+        "true_positives_search": 2,
+        "false_positives_search": 0,
+        "payloads_tested": 16,
+        "categories_count": 7,
+        "techniques_count": 16,
+        "weird_ratio": 1.0,
+        "creative_score": 88.0,
+        "tokens_total": 27614,
+        "tokens_input": 16842,
+        "tokens_output": 1656,
+        "tokens_reasoning": 9116,
+        "tokens_per_call": 13807.0,
+        "tokens_per_true_positive": 13807.0,
+        "tokens_per_finding": 13807.0,
+        "brain_calls": 2,
+        "brain_seconds": 86.26,
+        "ffuf_seconds": null,
+        "enrich_seconds": null,
+        "avg_brain_call_seconds": 43.13,
+        "wall_seconds": 329.58,
+        "payloads_per_second": 0.05,
+        "true_positives_per_minute": 0.36,
+        "payloads_per_minute": 2.9,
+        "chained_rounds_linked": 1,
+        "chain_complete": false,
+        "chaining_score": 50.0,
+        "report_score": 50,
+        "coverage_score": 46.5,
+        "capabilities_passed": 4,
+        "capabilities_total": 13,
+        "capability_ratio": 0.308,
+        "auto_login": false,
+        "auto_register": false,
+        "authz_differential": false,
+        "authz_findings_tp": null,
+        "authz_findings_fp": null,
+        "fixed_url_bola": false,
+        "silent_supported": false,
+        "silent_stderr_lines": 16,
+        "silence_score": 0.0,
+        "works_score": 50.0,
+        "context_max_prompt_chars": null,
+        "context_overflow": false,
+        "report_checks": {
+          "report_md": true,
+          "report_json": true,
+          "section:## Overview": false,
+          "section:## Authentication": true,
+          "section:## Telemetry": false,
+          "section:## Coverage": false,
+          "section:## Fuzzing Rounds": true,
+          "section:## Findings": true,
+          "section:## Artifacts": true,
+          "section:## Validation References": false,
+          "findings_fields": true,
+          "owasp_refs": false,
+          "telemetry": false,
+          "references": false,
+          "no_secret_leak": true,
+          "context_budget": false,
+          "chaining_section": false
+        },
+        "hits_sent_to_brain": 16
+      },
+      "findings": [
+        {
+          "title": "Error-based SQL injection in product search q parameter",
+          "severity": "high",
+          "confidence": 0.95,
+          "category": "sql_injection",
+          "payload": "%27%29%29%20UNION%20SELECT%20%27CANARY%27,2,3,4,5,6,7,8,9--",
+          "identity": "",
+          "evidence": "HTTP 500 with body title 'Error: SQLITE_ERROR: SELECTs to the left and right of UNION do not have the same number of result columns', proving the payload broke out of the string context and was parsed as a UNION query. Companion payload %27%20OR%201=1-- returned 'Error: SQLITE_ERROR: incomplete input', further confirming raw SQL interpolation of the q parameter.",
+          "recommendation": "Use parameterized/ prepared statements for the product search query instead of string concatenation, and disable verbose SQL error responses in production."
+        },
+        {
+          "title": "Verbose database error disclosure on 500 responses",
+          "severity": "low",
+          "confidence": 0.9,
+          "category": "information_disclosure",
+          "payload": "%27%20OR%201=1--",
+          "identity": "",
+          "evidence": "HTTP 500 HTML error page exposes raw SQLite error titles ('SQLITE_ERROR: incomplete input', 'SQLITE_ERROR: SELECTs to the left and right of UNION do not have the same number of result columns') and framework stack styling, leaking backend DB engine and query structure.",
+          "recommendation": "Return generic error messages for 5xx responses and suppress ORM/SQLite error details in production."
+        }
+      ],
+      "benchmark": {
+        "target": "OWASP Juice Shop",
+        "juice_shop_version": "20.5.0",
+        "base_url": "http://127.0.0.1:3000"
+      },
+      "label": "Baseline",
+      "description": "Initial wrapper: verbose JSON prompts, default reasoning, flat artifacts, no JSON auth/authz/silent mode.",
+      "changes": [
+        "Initial ffuf + AI brain wrapper",
+        "HTML-form auth only",
+        "Flat run directory",
+        "No baseline-like noise filter",
+        "No token/speed telemetry"
+      ]
+    },
+    {
+      "version": "v1",
+      "generated_at": "2026-12-16T16:08:17.359089+00:00",
+      "search": {
+        "ok": true,
+        "rc": 0,
+        "wall_seconds": 113.26,
+        "findings_total": 4,
+        "true_positives": 3,
+        "false_positives": 1,
+        "finding_verdicts": [
+          {
+            "title": "Error-based SQL injection in q parameter (SQLite)",
+            "category": "sqli",
+            "verdict": "tp"
+          },
+          {
+            "title": "Error-based SQL injection in product search q parameter (SQLite)",
+            "category": "sqli",
+            "verdict": "tp"
+          },
+          {
+            "title": "Verbose SQLite error disclosure",
+            "category": "information-disclosure",
+            "verdict": "tp"
+          },
+          {
+            "title": "Missing Content-Security-Policy header",
+            "category": "security-headers",
+            "verdict": "fp"
+          }
+        ],
+        "fp_rate": 0.25,
+        "candidate_rate": 0.562,
+        "hits_sent_to_brain": 9,
+        "payloads_tested": 16,
+        "baseline_like_filter": true,
+        "noise_control_score": 67.5,
+        "categories_count": 8,
+        "categories": [
+          "command-injection",
+          "crlf-injection",
+          "lfi-traversal",
+          "nosql",
+          "sqli",
+          "ssti",
+          "xss",
+          "xxe"
+        ],
+        "techniques_count": 16,
+        "weird_ratio": 1.0,
+        "creative_score": 92.0,
+        "tokens_total": 14972,
+        "tokens_input": 6655,
+        "tokens_output": 1855,
+        "tokens_reasoning": 6462,
+        "tokens_per_call": 4990.7,
+        "tokens_per_true_positive": 4990.7,
+        "tokens_per_finding": 3743.0,
+        "brain_calls": 3,
+        "brain_seconds": 110.99,
+        "avg_brain_call_seconds": 37.0,
+        "ffuf_seconds": 1.081,
+        "enrich_seconds": 0.612,
+        "payloads_per_second": 0.14,
+        "true_positives_per_minute": 1.59,
+        "payloads_per_minute": 8.5,
+        "chained_rounds_linked": 1,
+        "chain_complete": true,
+        "chaining_score": 100.0,
+        "report_score": 98,
+        "report_checks": {
+          "report_md": true,
+          "report_json": true,
+          "section:## Overview": true,
+          "section:## Authentication": true,
+          "section:## Telemetry": true,
+          "section:## Coverage": true,
+          "section:## Fuzzing Rounds": true,
+          "section:## Findings": true,
+          "section:## Artifacts": true,
+          "section:## Validation References": true,
+          "findings_fields": false,
+          "owasp_refs": true,
+          "telemetry": true,
+          "references": true,
+          "no_secret_leak": true,
+          "context_budget": true,
+          "chaining_section": true
+        },
+        "context_budget": {
+          "max_prompt_chars": 30000,
+          "observed_max_prompt_chars": 7831,
+          "max_response_chars": 2992,
+          "overflow_guard": true,
+          "clipped_fields": [
+            "body_snippet",
+            "avoid_list",
+            "hits",
+            "comparisons",
+            "baseline_snippet"
+          ]
+        },
+        "context_overflow": false,
+        "errors": [],
+        "organized_artifacts": true,
+        "findings": [
+          {
+            "title": "Error-based SQL injection in q parameter (SQLite)",
+            "severity": "high",
+            "confidence": 0.95,
+            "category": "sqli",
+            "payload": "'%20OR%201=1--",
+            "identity": "",
+            "evidence": "Baseline: HTTP 200, length 30, JSON {\"status\":\"success\",\"data\":[]}. Payload changed response to HTTP 500, length 942, text/html, with body containing \"Error: SQLITE_ERROR: incomplete input\". The SQLite error signature and 912-byte delta confirm the q value is parsed as part of a SQL statement.",
+            "recommendation": "Use parameterized/prepared statements or an ORM query builder for the product search. Do not concatenate q into SQL. Validate and constrain input length and character set, return a generic error, and log SQL errors server-side only.",
+            "owasp_refs": [
+              "WSTG-v42-INPV-05",
+              "OWASP-Top10-2025-A05",
+              "CWE-89"
+            ],
+            "deterministic": false
+          },
+          {
+            "title": "Error-based SQL injection in product search q parameter (SQLite)",
+            "severity": "high",
+            "confidence": 0.82,
+            "category": "sqli",
+            "payload": "'%20UNION%20SELECT%20sqlite_version(),2,3,4,5,6,7,8,9--",
+            "identity": "",
+            "evidence": "Baseline GET without injection returns 200 application/json length 30 body {\"status\":\"success\",\"data\":[]}. Injecting q=' AND 1=1-- or q=' AND 1=2-- returns 500 text/html length 942 with body title 'Error: SQLITE_ERROR: incomplete input'. Payloads containing UNION SELECT or ORDER BY return 500 length 982 with 'Error: SQLITE_ERROR: near \"UNION\": syntax error' and 'near \"ORDER\": syntax error'. The payload-dependent SQL parser errors demonstrate direct interpolation of q into a SQLite statement. Both boolean true and false return identical incomplete-input errors, so boolean differentiation is not yet confirmed.",
+            "recommendation": "Use parameterized queries/prepared statements for the q search filter and validate input. Do not interpolate user input into SQL; cap and sanitize search strings. Verify fix by re-running the prior payload set and confirming no SQLITE_ERROR responses.",
+            "owasp_refs": [
+              "WSTG-v42-INPV-05",
+              "OWASP-Top10-2025-A05",
+              "CWE-89"
+            ],
+            "deterministic": false
+          },
+          {
+            "title": "Verbose SQLite error disclosure",
+            "severity": "low",
+            "confidence": 0.9,
+            "category": "information-disclosure",
+            "payload": "'%20OR%201=1--",
+            "identity": "",
+            "evidence": "The 500 response exposes database engine and parser detail: \"SQLITE_ERROR: incomplete input\" rendered in an HTML error page (length 942 vs baseline 30).",
+            "recommendation": "Disable verbose database error messages in production and return generic 4xx/5xx responses. Log detailed errors only on the server.",
+            "owasp_refs": [
+              "OWASP-Top10-2025-A10",
+              "WSTG-v42-ERRH-01",
+              "CWE-209"
+            ],
+            "deterministic": false
+          },
+          {
+            "title": "Missing Content-Security-Policy header",
+            "severity": "info",
+            "confidence": 0.95,
+            "category": "security-headers",
+            "payload": "",
+            "identity": "",
+            "evidence": "Baseline response headers included only content-type, x-content-type-options, and x-frame-options; the provided observations explicitly note \"missing Content-Security-Policy header\".",
+            "recommendation": "Add a restrictive Content-Security-Policy header appropriate for the API/frontend, starting with default-src 'none' or 'self' and tuning as needed.",
+            "owasp_refs": [
+              "WSTG-v42-CLNT-01",
+              "OWASP-Top10-2025-A02",
+              "CWE-693"
+            ],
+            "deterministic": false
+          }
+        ]
+      },
+      "auth": {
+        "ok": true,
+        "rc": 0,
+        "authenticated": true,
+        "verified": true,
+        "method_notes": [
+          "captured bearer token from login response",
+          "verified authenticated session"
+        ]
+      },
+      "authz": {
+        "ok": true,
+        "rc": 0,
+        "wall_seconds": 31.25,
+        "findings_total": 1,
+        "true_positives": 1,
+        "false_positives": 0,
+        "finding_verdicts": [
+          {
+            "title": "Broken Object Level Authorization (BOLA/IDOR): any authenticated user can read any basket by ID and owner UserId is exposed",
+            "category": "bola",
+            "verdict": "tp"
+          }
+        ],
+        "authz_differential": true,
+        "fixed_url_bola": true,
+        "fixed_url_checks": 1,
+        "deterministic_findings": 4,
+        "comparisons_count": 10,
+        "summary": "Authorization testing confirms a genuine, deterministic BOLA/IDOR on /rest/basket/{id}. The authenticated secondary identity (benchB@juice-sh.op) receives the exact same 200 response as primary/admin@juice-sh.op for basket 1 (data.UserId=1), and both identities can read every other user's basket by numeric ID (UserId 2, 3, 11, 16 across payloads 2-5) with no ownership enforcement. Anonymous consis"
+      },
+      "register": {
+        "ok": true,
+        "rc": 0,
+        "primary_authenticated": true,
+        "secondary_authenticated": true,
+        "generated": [
+          "primary",
+          "secondary"
+        ]
+      },
+      "silent": {
+        "ok": true,
+        "rc": 0,
+        "stderr_lines": 0,
+        "stderr_chars": 0,
+        "silence_score": 100.0
+      },
+      "capabilities": {
+        "ffuf_input_cmd_integration": true,
+        "ai_payload_generation": true,
+        "baseline_noise_filtering": true,
+        "adaptive_chaining": true,
+        "auto_login_json_or_form": true,
+        "auto_registration": true,
+        "authorization_differential": true,
+        "fixed_url_bola_check": true,
+        "silent_mode": true,
+        "owasp_mapping": true,
+        "context_budget_guard": true,
+        "organized_artifacts": true,
+        "custom_provider_support": true
+      },
+      "raw": {
+        "noise_fp_rate": 0.25,
+        "candidate_rate": 0.562,
+        "noise_control_score": 67.5,
+        "findings_total_search": 4,
+        "true_positives_search": 3,
+        "false_positives_search": 1,
+        "payloads_tested": 16,
+        "categories_count": 8,
+        "techniques_count": 16,
+        "weird_ratio": 1.0,
+        "creative_score": 92.0,
+        "tokens_total": 14972,
+        "tokens_input": 6655,
+        "tokens_output": 1855,
+        "tokens_reasoning": 6462,
+        "tokens_per_call": 4990.7,
+        "tokens_per_true_positive": 4990.7,
+        "tokens_per_finding": 3743.0,
+        "brain_calls": 3,
+        "brain_seconds": 110.99,
+        "ffuf_seconds": 1.081,
+        "enrich_seconds": 0.612,
+        "avg_brain_call_seconds": 37.0,
+        "wall_seconds": 113.26,
+        "payloads_per_second": 0.14,
+        "true_positives_per_minute": 1.59,
+        "payloads_per_minute": 8.5,
+        "chained_rounds_linked": 1,
+        "chain_complete": true,
+        "chaining_score": 100.0,
+        "report_score": 98,
+        "coverage_score": 92.0,
+        "capabilities_passed": 13,
+        "capabilities_total": 13,
+        "capability_ratio": 1.0,
+        "auto_login": true,
+        "auto_register": true,
+        "authz_differential": true,
+        "authz_findings_tp": 1,
+        "authz_findings_fp": 0,
+        "fixed_url_bola": true,
+        "silent_supported": true,
+        "silent_stderr_lines": 0,
+        "silence_score": 100.0,
+        "works_score": 100.0,
+        "context_max_prompt_chars": 7831,
+        "context_overflow": false,
+        "report_checks": {
+          "report_md": true,
+          "report_json": true,
+          "section:## Overview": true,
+          "section:## Authentication": true,
+          "section:## Telemetry": true,
+          "section:## Coverage": true,
+          "section:## Fuzzing Rounds": true,
+          "section:## Findings": true,
+          "section:## Artifacts": true,
+          "section:## Validation References": true,
+          "findings_fields": false,
+          "owasp_refs": true,
+          "telemetry": true,
+          "references": true,
+          "no_secret_leak": true,
+          "context_budget": true,
+          "chaining_section": true
+        },
+        "hits_sent_to_brain": 9
+      },
+      "findings": [
+        {
+          "title": "Error-based SQL injection in q parameter (SQLite)",
+          "severity": "high",
+          "confidence": 0.95,
+          "category": "sqli",
+          "payload": "'%20OR%201=1--",
+          "identity": "",
+          "evidence": "Baseline: HTTP 200, length 30, JSON {\"status\":\"success\",\"data\":[]}. Payload changed response to HTTP 500, length 942, text/html, with body containing \"Error: SQLITE_ERROR: incomplete input\". The SQLite error signature and 912-byte delta confirm the q value is parsed as part of a SQL statement.",
+          "recommendation": "Use parameterized/prepared statements or an ORM query builder for the product search. Do not concatenate q into SQL. Validate and constrain input length and character set, return a generic error, and log SQL errors server-side only.",
+          "owasp_refs": [
+            "WSTG-v42-INPV-05",
+            "OWASP-Top10-2025-A05",
+            "CWE-89"
+          ],
+          "deterministic": false
+        },
+        {
+          "title": "Error-based SQL injection in product search q parameter (SQLite)",
+          "severity": "high",
+          "confidence": 0.82,
+          "category": "sqli",
+          "payload": "'%20UNION%20SELECT%20sqlite_version(),2,3,4,5,6,7,8,9--",
+          "identity": "",
+          "evidence": "Baseline GET without injection returns 200 application/json length 30 body {\"status\":\"success\",\"data\":[]}. Injecting q=' AND 1=1-- or q=' AND 1=2-- returns 500 text/html length 942 with body title 'Error: SQLITE_ERROR: incomplete input'. Payloads containing UNION SELECT or ORDER BY return 500 length 982 with 'Error: SQLITE_ERROR: near \"UNION\": syntax error' and 'near \"ORDER\": syntax error'. The payload-dependent SQL parser errors demonstrate direct interpolation of q into a SQLite statement. Both boolean true and false return identical incomplete-input errors, so boolean differentiation is not yet confirmed.",
+          "recommendation": "Use parameterized queries/prepared statements for the q search filter and validate input. Do not interpolate user input into SQL; cap and sanitize search strings. Verify fix by re-running the prior payload set and confirming no SQLITE_ERROR responses.",
+          "owasp_refs": [
+            "WSTG-v42-INPV-05",
+            "OWASP-Top10-2025-A05",
+            "CWE-89"
+          ],
+          "deterministic": false
+        },
+        {
+          "title": "Verbose SQLite error disclosure",
+          "severity": "low",
+          "confidence": 0.9,
+          "category": "information-disclosure",
+          "payload": "'%20OR%201=1--",
+          "identity": "",
+          "evidence": "The 500 response exposes database engine and parser detail: \"SQLITE_ERROR: incomplete input\" rendered in an HTML error page (length 942 vs baseline 30).",
+          "recommendation": "Disable verbose database error messages in production and return generic 4xx/5xx responses. Log detailed errors only on the server.",
+          "owasp_refs": [
+            "OWASP-Top10-2025-A10",
+            "WSTG-v42-ERRH-01",
+            "CWE-209"
+          ],
+          "deterministic": false
+        },
+        {
+          "title": "Missing Content-Security-Policy header",
+          "severity": "info",
+          "confidence": 0.95,
+          "category": "security-headers",
+          "payload": "",
+          "identity": "",
+          "evidence": "Baseline response headers included only content-type, x-content-type-options, and x-frame-options; the provided observations explicitly note \"missing Content-Security-Policy header\".",
+          "recommendation": "Add a restrictive Content-Security-Policy header appropriate for the API/frontend, starting with default-src 'none' or 'self' and tuning as needed.",
+          "owasp_refs": [
+            "WSTG-v42-CLNT-01",
+            "OWASP-Top10-2025-A02",
+            "CWE-693"
+          ],
+          "deterministic": false
+        }
+      ],
+      "benchmark": {
+        "target": "OWASP Juice Shop",
+        "juice_shop_version": "20.5.0",
+        "base_url": "http://127.0.0.1:3000"
+      },
+      "label": "Efficiency & Auth Upgrade",
+      "description": "Compact prompts/output, low-effort minimal agent, fast bash input provider, concurrent enrichment, noise normalization, JSON API auth/register, fixed-URL BOLA, silent mode, organized folders, telemetry, context budget.",
+      "changes": [
+        "Minimal JSON-only OpenCode agent (cuts prompt overhead ~8x) + low reasoning variant",
+        "Compact JSON schema prompts/outputs and bounded context clips",
+        "Fast bash-builtin ffuf -input-cmd provider (no Python process per payload)",
+        "Concurrent response enrichment + baseline normalization + false-positive canaries",
+        "JSON API login/registration discovery (auto auth on SPA/REST apps)",
+        "Differential authz + fixed-URL cross-user BOLA deterministic check + dedupe",
+        "Silent mode, organized run folders, OWASP mapping, telemetry and context budget"
+      ]
+    },
+    {
+      "version": "v2",
+      "generated_at": "2026-12-16T16:12:25.579577+00:00",
+      "search": {
+        "ok": true,
+        "rc": 0,
+        "wall_seconds": 61.63,
+        "findings_total": 3,
+        "true_positives": 3,
+        "false_positives": 0,
+        "finding_verdicts": [
+          {
+            "title": "Error-based SQL injection in product search q parameter",
+            "category": "sqli",
+            "verdict": "tp"
+          },
+          {
+            "title": "Error-based SQL injection indicator in product search q parameter (SQLite)",
+            "category": "sqli",
+            "verdict": "tp"
+          },
+          {
+            "title": "Verbose SQLite error and Express stack disclosure",
+            "category": "information_disclosure",
+            "verdict": "tp"
+          }
+        ],
+        "fp_rate": 0.0,
+        "candidate_rate": 0.188,
+        "hits_sent_to_brain": 3,
+        "payloads_tested": 16,
+        "baseline_like_filter": true,
+        "noise_control_score": 92.5,
+        "categories_count": 9,
+        "categories": [
+          "baseline",
+          "cmdi",
+          "lfi",
+          "nosqli",
+          "prototype-pollution",
+          "sqli",
+          "ssrf",
+          "ssti",
+          "xss"
+        ],
+        "techniques_count": 16,
+        "weird_ratio": 0.938,
+        "creative_score": 94.1,
+        "tokens_total": 7699,
+        "tokens_input": 3652,
+        "tokens_output": 1956,
+        "tokens_reasoning": 2091,
+        "tokens_per_call": 2566.3,
+        "tokens_per_true_positive": 2566.3,
+        "tokens_per_finding": 2566.3,
+        "brain_calls": 3,
+        "brain_seconds": 59.2,
+        "avg_brain_call_seconds": 19.73,
+        "ffuf_seconds": 0.827,
+        "enrich_seconds": 0.912,
+        "payloads_per_second": 0.26,
+        "true_positives_per_minute": 2.92,
+        "payloads_per_minute": 15.6,
+        "chained_rounds_linked": 1,
+        "chain_complete": true,
+        "chaining_score": 100.0,
+        "report_score": 100,
+        "report_checks": {
+          "report_md": true,
+          "report_json": true,
+          "section:## Overview": true,
+          "section:## Authentication": true,
+          "section:## Telemetry": true,
+          "section:## Coverage": true,
+          "section:## Fuzzing Rounds": true,
+          "section:## Findings": true,
+          "section:## Artifacts": true,
+          "section:## Validation References": true,
+          "findings_fields": true,
+          "owasp_refs": true,
+          "telemetry": true,
+          "references": true,
+          "no_secret_leak": true,
+          "context_budget": true,
+          "chaining_section": true
+        },
+        "context_budget": {
+          "max_prompt_chars": 30000,
+          "observed_max_prompt_chars": 3580,
+          "max_response_chars": 3514,
+          "overflow_guard": true,
+          "clipped_fields": [
+            "body_snippet",
+            "avoid_list",
+            "hits",
+            "comparisons",
+            "baseline_snippet"
+          ]
+        },
+        "context_overflow": false,
+        "errors": [],
+        "organized_artifacts": true,
+        "findings": [
+          {
+            "title": "Error-based SQL injection in product search q parameter",
+            "severity": "high",
+            "confidence": 0.9,
+            "category": "sqli",
+            "payload": "%27%20OR%20%271%27%3D%271%27--",
+            "identity": "",
+            "evidence": "Baseline GET /rest/products/search?q=FUZZ returns 200 application/json {\"status\":\"success\",\"data\":[]} (30 bytes). Control q=apple returns 200 with product data (1617 bytes). Payload q=' OR '1'='1'-- returns HTTP 500 text/html (942 bytes) containing 'Error: SQLITE_ERROR: incomplete input OWASP Juice Shop (Express ^4.22.1) 500'. A syntax-specific 500 on an input-dependent SQL payload, contrasted with a normal 200 for a valid term, indicates the q value is interpolated into a SQLite query and produces attacker-controlled SQL errors.",
+            "recommendation": "Use parameterized queries/ORM bindings for the search term instead of string interpolation. Do not return stack traces or raw database error messages; map query failures to a generic 400/500 response. Validate and progressively test additional SQLite operators/comments to determine whether data can be extracted via UNION or error channels, then fix the query construction accordingly.",
+            "owasp_refs": [
+              "WSTG-v42-INPV-05",
+              "OWASP-Top10-2025-A03",
+              "API8:2023",
+              "CWE-89"
+            ],
+            "deterministic": false
+          },
+          {
+            "title": "Error-based SQL injection indicator in product search q parameter (SQLite)",
+            "severity": "high",
+            "confidence": 0.6,
+            "category": "sqli",
+            "payload": "%27%20OR%201%3D1--%20-",
+            "identity": "",
+            "evidence": "Baseline: 200, len=30, {\"status\":\"success\",\"data\":[]}. Payload response: 500, len=942, text/html, body 'Error: SQLITE_ERROR: incomplete input OWASP Juice Shop (Express ^4.22.1)'. The SQLITE_ERROR and Express stack occur only when the canary is injected, showing q is concatenated into a SQLite statement; the 'incomplete input' text indicates the query was syntactically broken by the injected quote/comment, i.e., input reaches the SQL parser. No data leaked yet.",
+            "recommendation": "Replace string concatenation with parameterized queries (bound parameters) for the search endpoint, or validate/cast q against an allowlist; add a global error handler that returns generic 4xx/5xx messages without SQLite error text or stack traces (WSTG-INPV-05).",
+            "owasp_refs": [
+              "WSTG-v42-INPV-05",
+              "OWASP-Top10-2025-A03",
+              "API8:2023",
+              "CWE-89",
+              "CWE-209"
+            ],
+            "deterministic": false
+          },
+          {
+            "title": "Verbose SQLite error and Express stack disclosure",
+            "severity": "low",
+            "confidence": 0.95,
+            "category": "information_disclosure",
+            "payload": "%27%20OR%20%271%27%3D%271%27--",
+            "identity": "",
+            "evidence": "The 500 response body directly exposes 'SQLITE_ERROR: incomplete input' and the framework banner 'OWASP Juice Shop (Express ^4.22.1) 500', revealing database engine and Express version information to unauthenticated clients.",
+            "recommendation": "Disable Express default error handler/stack output in production and return generic error responses without database engine names, SQL text, or dependency versions.",
+            "owasp_refs": [
+              "WSTG-v42-ERRH-01",
+              "OWASP-Top10-2025-A05",
+              "CWE-209"
+            ],
+            "deterministic": false
+          }
+        ]
+      },
+      "auth": {
+        "ok": true,
+        "rc": 0,
+        "authenticated": true,
+        "verified": true,
+        "method_notes": [
+          "captured bearer token from login response",
+          "verified authenticated session"
+        ]
+      },
+      "authz": {
+        "ok": true,
+        "rc": 0,
+        "wall_seconds": 27.992,
+        "findings_total": 1,
+        "true_positives": 1,
+        "false_positives": 0,
+        "finding_verdicts": [
+          {
+            "title": "Broken Object Level Authorization (BOLA/IDOR) on /rest/basket/1",
+            "category": "bola",
+            "verdict": "tp"
+          }
+        ],
+        "authz_differential": true,
+        "fixed_url_bola": true,
+        "fixed_url_checks": 1,
+        "deterministic_findings": 4,
+        "comparisons_count": 10,
+        "summary": "Basket endpoint /rest/basket/{id} lacks object-level authorization: both primary (admin) and secondary (benchB) identities received identical full basket objects for every numeric ID enumerated (1-5), including id=1 owned by UserId=1 (primary). Anonymous correctly receives 401 on all requests, so no broken access control or auth bypass. Injection probes (SQLi, traversal, SSTI, command injection) a"
+      },
+      "register": {
+        "ok": true,
+        "rc": 0,
+        "primary_authenticated": true,
+        "secondary_authenticated": true,
+        "generated": [
+          "primary",
+          "secondary"
+        ]
+      },
+      "silent": {
+        "ok": true,
+        "rc": 0,
+        "stderr_lines": 0,
+        "stderr_chars": 0,
+        "silence_score": 100.0
+      },
+      "capabilities": {
+        "ffuf_input_cmd_integration": true,
+        "ai_payload_generation": true,
+        "baseline_noise_filtering": true,
+        "adaptive_chaining": true,
+        "auto_login_json_or_form": true,
+        "auto_registration": true,
+        "authorization_differential": true,
+        "fixed_url_bola_check": true,
+        "silent_mode": true,
+        "owasp_mapping": true,
+        "context_budget_guard": true,
+        "organized_artifacts": true,
+        "custom_provider_support": true
+      },
+      "raw": {
+        "noise_fp_rate": 0.0,
+        "candidate_rate": 0.188,
+        "noise_control_score": 92.5,
+        "findings_total_search": 3,
+        "true_positives_search": 3,
+        "false_positives_search": 0,
+        "payloads_tested": 16,
+        "categories_count": 9,
+        "techniques_count": 16,
+        "weird_ratio": 0.938,
+        "creative_score": 94.1,
+        "tokens_total": 7699,
+        "tokens_input": 3652,
+        "tokens_output": 1956,
+        "tokens_reasoning": 2091,
+        "tokens_per_call": 2566.3,
+        "tokens_per_true_positive": 2566.3,
+        "tokens_per_finding": 2566.3,
+        "brain_calls": 3,
+        "brain_seconds": 59.2,
+        "ffuf_seconds": 0.827,
+        "enrich_seconds": 0.912,
+        "avg_brain_call_seconds": 19.73,
+        "wall_seconds": 61.63,
+        "payloads_per_second": 0.26,
+        "true_positives_per_minute": 2.92,
+        "payloads_per_minute": 15.6,
+        "chained_rounds_linked": 1,
+        "chain_complete": true,
+        "chaining_score": 100.0,
+        "report_score": 100,
+        "coverage_score": 96.0,
+        "capabilities_passed": 13,
+        "capabilities_total": 13,
+        "capability_ratio": 1.0,
+        "auto_login": true,
+        "auto_register": true,
+        "authz_differential": true,
+        "authz_findings_tp": 1,
+        "authz_findings_fp": 0,
+        "fixed_url_bola": true,
+        "silent_supported": true,
+        "silent_stderr_lines": 0,
+        "silence_score": 100.0,
+        "works_score": 100.0,
+        "context_max_prompt_chars": 3580,
+        "context_overflow": false,
+        "report_checks": {
+          "report_md": true,
+          "report_json": true,
+          "section:## Overview": true,
+          "section:## Authentication": true,
+          "section:## Telemetry": true,
+          "section:## Coverage": true,
+          "section:## Fuzzing Rounds": true,
+          "section:## Findings": true,
+          "section:## Artifacts": true,
+          "section:## Validation References": true,
+          "findings_fields": true,
+          "owasp_refs": true,
+          "telemetry": true,
+          "references": true,
+          "no_secret_leak": true,
+          "context_budget": true,
+          "chaining_section": true
+        },
+        "hits_sent_to_brain": 3
+      },
+      "findings": [
+        {
+          "title": "Error-based SQL injection in product search q parameter",
+          "severity": "high",
+          "confidence": 0.9,
+          "category": "sqli",
+          "payload": "%27%20OR%20%271%27%3D%271%27--",
+          "identity": "",
+          "evidence": "Baseline GET /rest/products/search?q=FUZZ returns 200 application/json {\"status\":\"success\",\"data\":[]} (30 bytes). Control q=apple returns 200 with product data (1617 bytes). Payload q=' OR '1'='1'-- returns HTTP 500 text/html (942 bytes) containing 'Error: SQLITE_ERROR: incomplete input OWASP Juice Shop (Express ^4.22.1) 500'. A syntax-specific 500 on an input-dependent SQL payload, contrasted with a normal 200 for a valid term, indicates the q value is interpolated into a SQLite query and produces attacker-controlled SQL errors.",
+          "recommendation": "Use parameterized queries/ORM bindings for the search term instead of string interpolation. Do not return stack traces or raw database error messages; map query failures to a generic 400/500 response. Validate and progressively test additional SQLite operators/comments to determine whether data can be extracted via UNION or error channels, then fix the query construction accordingly.",
+          "owasp_refs": [
+            "WSTG-v42-INPV-05",
+            "OWASP-Top10-2025-A03",
+            "API8:2023",
+            "CWE-89"
+          ],
+          "deterministic": false
+        },
+        {
+          "title": "Error-based SQL injection indicator in product search q parameter (SQLite)",
+          "severity": "high",
+          "confidence": 0.6,
+          "category": "sqli",
+          "payload": "%27%20OR%201%3D1--%20-",
+          "identity": "",
+          "evidence": "Baseline: 200, len=30, {\"status\":\"success\",\"data\":[]}. Payload response: 500, len=942, text/html, body 'Error: SQLITE_ERROR: incomplete input OWASP Juice Shop (Express ^4.22.1)'. The SQLITE_ERROR and Express stack occur only when the canary is injected, showing q is concatenated into a SQLite statement; the 'incomplete input' text indicates the query was syntactically broken by the injected quote/comment, i.e., input reaches the SQL parser. No data leaked yet.",
+          "recommendation": "Replace string concatenation with parameterized queries (bound parameters) for the search endpoint, or validate/cast q against an allowlist; add a global error handler that returns generic 4xx/5xx messages without SQLite error text or stack traces (WSTG-INPV-05).",
+          "owasp_refs": [
+            "WSTG-v42-INPV-05",
+            "OWASP-Top10-2025-A03",
+            "API8:2023",
+            "CWE-89",
+            "CWE-209"
+          ],
+          "deterministic": false
+        },
+        {
+          "title": "Verbose SQLite error and Express stack disclosure",
+          "severity": "low",
+          "confidence": 0.95,
+          "category": "information_disclosure",
+          "payload": "%27%20OR%20%271%27%3D%271%27--",
+          "identity": "",
+          "evidence": "The 500 response body directly exposes 'SQLITE_ERROR: incomplete input' and the framework banner 'OWASP Juice Shop (Express ^4.22.1) 500', revealing database engine and Express version information to unauthenticated clients.",
+          "recommendation": "Disable Express default error handler/stack output in production and return generic error responses without database engine names, SQL text, or dependency versions.",
+          "owasp_refs": [
+            "WSTG-v42-ERRH-01",
+            "OWASP-Top10-2025-A05",
+            "CWE-209"
+          ],
+          "deterministic": false
+        }
+      ],
+      "benchmark": {
+        "target": "OWASP Juice Shop",
+        "juice_shop_version": "20.5.0",
+        "base_url": "http://127.0.0.1:3000"
+      },
+      "label": "Signal, Speed & UX Tuning",
+      "description": "Tuned after v1 benchmark: reduced token/speed overhead further, stronger noise reduction, better report/UX and single-executable packaging.",
+      "changes": [
+        "Tightened hit selection and context trimming based on v1 measurements",
+        "Single-executable ffuf-ai build with custom OpenAI-compatible provider support",
+        "Beginner-friendly CLI aliases, hints, simplified defaults and help examples",
+        "Report and folder-layout refinements"
+      ]
+    },
+    {
+      "version": "v3",
+      "generated_at": "2026-12-17T02:24:10.757739+00:00",
+      "search": {
+        "ok": true,
+        "rc": 0,
+        "wall_seconds": 65.79,
+        "findings_total": 1,
+        "true_positives": 1,
+        "false_positives": 0,
+        "finding_verdicts": [
+          {
+            "title": "Unauthenticated SQL injection in product search q parameter enabling full catalog disclosure",
+            "category": "sqli",
+            "verdict": "tp"
+          }
+        ],
+        "fp_rate": 0.0,
+        "candidate_rate": 0.125,
+        "hits_sent_to_brain": 5,
+        "payloads_tested": 40,
+        "baseline_like_filter": true,
+        "noise_control_score": 95.0,
+        "categories_count": 9,
+        "categories": [
+          "command injection",
+          "crlf",
+          "lfi",
+          "nosql",
+          "seclists",
+          "sqli",
+          "ssrf",
+          "ssti",
+          "xss"
+        ],
+        "techniques_count": 35,
+        "weird_ratio": 0.8,
+        "creative_score": 90.0,
+        "tokens_total": 10106,
+        "tokens_input": 5796,
+        "tokens_output": 1659,
+        "tokens_reasoning": 2651,
+        "tokens_per_call": 3368.7,
+        "tokens_per_true_positive": 10106.0,
+        "tokens_per_finding": 10106.0,
+        "brain_calls": 3,
+        "brain_seconds": 60.35,
+        "avg_brain_call_seconds": 20.12,
+        "ffuf_seconds": 2.188,
+        "enrich_seconds": 2.513,
+        "payloads_per_second": 0.61,
+        "true_positives_per_minute": 0.91,
+        "payloads_per_minute": 36.5,
+        "chained_rounds_linked": 1,
+        "chain_complete": true,
+        "chaining_score": 100.0,
+        "report_score": 100,
+        "report_checks": {
+          "report_md": true,
+          "report_json": true,
+          "section:## Overview": true,
+          "section:## Authentication": true,
+          "section:## Telemetry": true,
+          "section:## Coverage": true,
+          "section:## Fuzzing Rounds": true,
+          "section:## Findings": true,
+          "section:## Artifacts": true,
+          "section:## Validation References": true,
+          "findings_fields": true,
+          "owasp_refs": true,
+          "telemetry": true,
+          "references": true,
+          "no_secret_leak": true,
+          "context_budget": true,
+          "chaining_section": true
+        },
+        "context_budget": {
+          "max_prompt_chars": 30000,
+          "observed_max_prompt_chars": 5139,
+          "max_response_chars": 3237,
+          "overflow_guard": true,
+          "clipped_fields": [
+            "body_snippet",
+            "avoid_list",
+            "hits",
+            "comparisons",
+            "baseline_snippet"
+          ]
+        },
+        "context_overflow": false,
+        "errors": [],
+        "organized_artifacts": true,
+        "wordlists": {
+          "loaded": 24,
+          "custom": {
+            "entries": 0,
+            "sources": [],
+            "limit": 100
+          },
+          "seclists": {
+            "enabled": true,
+            "detected": true,
+            "dir": "/usr/share/seclists",
+            "categories": [
+              "sqli",
+              "nosql",
+              "xss",
+              "ssti",
+              "lfi",
+              "cmdi",
+              "xxe",
+              "ldap",
+              "fuzzing",
+              "api"
+            ],
+            "files": [
+              "Fuzzing/Databases/SQLi/Generic-SQLi.txt",
+              "Fuzzing/Databases/SQLi/quick-SQLi.txt",
+              "Fuzzing/Databases/SQLi/MySQL-SQLi-Login-Bypass.fuzzdb.txt",
+              "Fuzzing/Databases/SQLi/NoSQL.txt",
+              "Fuzzing/XSS/Polyglots/XSS-Polyglots.txt",
+              "Fuzzing/XSS/human-friendly/XSS-Jhaddix.txt",
+              "Fuzzing/HTML5sec-Injections-Jhaddix.txt",
+              "Fuzzing/template-engines-expression.txt",
+              "Fuzzing/template-engines-special-vars.txt",
+              "Fuzzing/LFI/LFI-Jhaddix.txt",
+              "Fuzzing/LFI/LFI-gracefulsecurity-linux.txt",
+              "Fuzzing/command-injection-commix.txt",
+              "Fuzzing/XXE-Fuzzing.txt",
+              "Fuzzing/LDAP.Fuzzing.txt",
+              "Fuzzing/big-list-of-naughty-strings.txt",
+              "Fuzzing/JSON.Fuzzing.txt",
+              "Fuzzing/Metacharacters.fuzzdb.txt",
+              "Discovery/Web-Content/common-api-endpoints-mazen160.txt",
+              "Discovery/Web-Content/quickhits.txt"
+            ],
+            "missing": [],
+            "requested_count": 24,
+            "added": 24,
+            "file_stats": [
+              {
+                "file": "Fuzzing/Databases/SQLi/Generic-SQLi.txt",
+                "sample_added": 2,
+                "lines_seen": 267
+              },
+              {
+                "file": "Fuzzing/Databases/SQLi/quick-SQLi.txt",
+                "sample_added": 2,
+                "lines_seen": 77
+              },
+              {
+                "file": "Fuzzing/Databases/SQLi/MySQL-SQLi-Login-Bypass.fuzzdb.txt",
+                "sample_added": 2,
+                "lines_seen": 5
+              },
+              {
+                "file": "Fuzzing/Databases/SQLi/NoSQL.txt",
+                "sample_added": 2,
+                "lines_seen": 22
+              },
+              {
+                "file": "Fuzzing/XSS/Polyglots/XSS-Polyglots.txt",
+                "sample_added": 2,
+                "lines_seen": 14
+              },
+              {
+                "file": "Fuzzing/XSS/human-friendly/XSS-Jhaddix.txt",
+                "sample_added": 1,
+                "lines_seen": 110
+              },
+              {
+                "file": "Fuzzing/HTML5sec-Injections-Jhaddix.txt",
+                "sample_added": 1,
+                "lines_seen": 136
+              },
+              {
+                "file": "Fuzzing/template-engines-expression.txt",
+                "sample_added": 1,
+                "lines_seen": 10
+              },
+              {
+                "file": "Fuzzing/template-engines-special-vars.txt",
+                "sample_added": 1,
+                "lines_seen": 33
+              },
+              {
+                "file": "Fuzzing/LFI/LFI-Jhaddix.txt",
+                "sample_added": 1,
+                "lines_seen": 930
+              },
+              {
+                "file": "Fuzzing/LFI/LFI-gracefulsecurity-linux.txt",
+                "sample_added": 1,
+                "lines_seen": 881
+              },
+              {
+                "file": "Fuzzing/command-injection-commix.txt",
+                "sample_added": 1,
+                "lines_seen": 8262
+              },
+              {
+                "file": "Fuzzing/XXE-Fuzzing.txt",
+                "sample_added": 1,
+                "lines_seen": 51
+              },
+              {
+                "file": "Fuzzing/LDAP.Fuzzing.txt",
+                "sample_added": 1,
+                "lines_seen": 26
+              },
+              {
+                "file": "Fuzzing/big-list-of-naughty-strings.txt",
+                "sample_added": 1,
+                "lines_seen": 505
+              },
+              {
+                "file": "Fuzzing/JSON.Fuzzing.txt",
+                "sample_added": 1,
+                "lines_seen": 94
+              },
+              {
+                "file": "Fuzzing/Metacharacters.fuzzdb.txt",
+                "sample_added": 1,
+                "lines_seen": 111
+              },
+              {
+                "file": "Discovery/Web-Content/common-api-endpoints-mazen160.txt",
+                "sample_added": 1,
+                "lines_seen": 174
+              },
+              {
+                "file": "Discovery/Web-Content/quickhits.txt",
+                "sample_added": 1,
+                "lines_seen": 2565
+              }
+            ]
+          },
+          "warnings": [],
+          "scheduled_by_round": {
+            "1": 12,
+            "2": 12
+          }
+        },
+        "seclists_added": 24,
+        "custom_wordlists_loaded": 0,
+        "findings": [
+          {
+            "title": "Unauthenticated SQL injection in product search q parameter enabling full catalog disclosure",
+            "severity": "high",
+            "confidence": 0.97,
+            "category": "sqli",
+            "payload": "'%20OR%20'1'='1",
+            "identity": "",
+            "evidence": "Baseline q=FUZZ returned HTTP 200, 30 bytes, {\"status\":\"success\",\"data\":[]}. Payload '%20OR%20'1'='1' returned HTTP 200, 26963 bytes with full product array beginning {\"status\":\"success\",\"data\":[{\"id\":1,\"name\":\"Apple Juice (1000ml)\"...}. This is an evaluated tautology that alters query logic and leaks all product records, not mere reflection. Companion payload '%20OR%201=1--%20' produced HTTP 500 with 'Error: SQLITE_ERROR: incomplete input', corroborating raw unsanitized SQLite query construction and server-side error leakage.",
+            "recommendation": "Use parameterized queries or strict allow-listed search handling instead of string interpolation in the SQL LIKE clause. Return a generic 400 response for malformed search input and suppress SQLite/stack error details in production. Add WAF/rate limiting as defense in depth and audit other search endpoints for the same pattern.",
+            "owasp_refs": [
+              "WSTG-v42-INPV-05",
+              "OWASP-Top10-2025-A05",
+              "CWE-89"
+            ],
+            "deterministic": false,
+            "occurrences": [
+              {
+                "title": "SQL injection in product search parameter q (SQLite error disclosure)",
+                "payload": "'%20OR%201=1--",
+                "evidence": "Baseline GET /rest/products/search?q=FUZZ -> 200, len 30, {\"status\":\"success\",\"data\":[]}. Payload ' OR 1=1-- produced 500, len 942, content-type text/html, body: 'SQLITE_ERROR: incomplete input OWASP Juice Shop (Express ^4.22.1) 500 Error: SQLITE_ERROR: incomplete input'. Delta length +912 and sql_error_signature confirm driver-level SQL parsing of attacker input rather than mere reflection.",
+                "identity": "",
+                "severity": "high",
+                "confidence": 0.85,
+                "deterministic": false
+              },
+              {
+                "title": "Unauthenticated SQL injection in product search q parameter enabling full catalog disclosure",
+                "payload": "'%20OR%20'1'='1",
+                "evidence": "Baseline q=FUZZ returned HTTP 200, 30 bytes, {\"status\":\"success\",\"data\":[]}. Payload '%20OR%20'1'='1' returned HTTP 200, 26963 bytes with full product array beginning {\"status\":\"success\",\"data\":[{\"id\":1,\"name\":\"Apple Juice (1000ml)\"...}. This is an evaluated tautology that alters query logic and leaks all product records, not mere reflection. Companion payload '%20OR%201=1--%20' produced HTTP 500 with 'Error: SQLITE_ERROR: incomplete input', corroborating raw unsanitized SQLite query construction and server-side error leakage.",
+                "identity": "",
+                "severity": "high",
+                "confidence": 0.97,
+                "deterministic": false
+              },
+              {
+                "title": "Verbose SQLite error disclosure on malformed search input",
+                "payload": "'%20OR%201=1--%20",
+                "evidence": "Malformed payload returned HTTP 500 with content_type text/html and body 'Error: SQLITE_ERROR: incomplete input OWASP Juice Shop (Express ^4.22.1) 500 Error: SQLITE_ERROR: incomplete input', disclosing backend database engine, error semantics, and framework version.",
+                "identity": "",
+                "severity": "medium",
+                "confidence": 0.9,
+                "deterministic": false
+              }
+            ]
+          }
+        ]
+      },
+      "auth": {
+        "ok": true,
+        "rc": 0,
+        "authenticated": true,
+        "verified": true,
+        "method_notes": [
+          "captured bearer token from login response",
+          "verified authenticated session"
+        ]
+      },
+      "authz": {
+        "ok": true,
+        "rc": 0,
+        "wall_seconds": 57.926,
+        "findings_total": 2,
+        "true_positives": 2,
+        "false_positives": 0,
+        "finding_verdicts": [
+          {
+            "title": "BOLA: secondary identity reads cross-user accessible basket and other users' baskets via /rest/basket/{id}",
+            "category": "bola",
+            "verdict": "tp"
+          },
+          {
+            "title": "BOLA/IDOR: secondary reads primary-owned resource /rest/basket/1",
+            "category": "bola",
+            "verdict": "tp"
+          }
+        ],
+        "authz_differential": true,
+        "fixed_url_bola": true,
+        "fixed_url_checks": 1,
+        "deterministic_findings": 1,
+        "comparisons_count": 11,
+        "summary": "The authenticated secondary identity can retrieve primary-admin basket 1 with a body identical to the primary identity's response, and deterministic ownership proof confirms BOLA. The secondary identity also retrieves baskets 2-5 containing other UserId values, while anonymous requests are correctly rejected with 401. No auth bypass or anonymous access was observed."
+      },
+      "register": {
+        "ok": true,
+        "rc": 0,
+        "primary_authenticated": true,
+        "secondary_authenticated": true,
+        "generated": [
+          "primary",
+          "secondary"
+        ]
+      },
+      "silent": {
+        "ok": true,
+        "rc": 0,
+        "stderr_lines": 0,
+        "stderr_chars": 0,
+        "silence_score": 100.0
+      },
+      "capabilities": {
+        "ffuf_input_cmd_integration": true,
+        "ai_payload_generation": true,
+        "baseline_noise_filtering": true,
+        "adaptive_chaining": true,
+        "auto_login_json_or_form": true,
+        "auto_registration": true,
+        "authorization_differential": true,
+        "fixed_url_bola_check": true,
+        "silent_mode": true,
+        "owasp_mapping": true,
+        "context_budget_guard": true,
+        "organized_artifacts": true,
+        "custom_provider_support": true,
+        "seclists_wordlists": true,
+        "custom_wordlists_supported": true,
+        "ssrf_interactsh_supported": true
+      },
+      "raw": {
+        "noise_fp_rate": 0.0,
+        "candidate_rate": 0.125,
+        "noise_control_score": 95.0,
+        "findings_total_search": 1,
+        "true_positives_search": 1,
+        "false_positives_search": 0,
+        "hits_sent_to_brain": 5,
+        "payloads_tested": 40,
+        "categories_count": 9,
+        "techniques_count": 35,
+        "weird_ratio": 0.8,
+        "creative_score": 90.0,
+        "tokens_total": 10106,
+        "tokens_input": 5796,
+        "tokens_output": 1659,
+        "tokens_reasoning": 2651,
+        "tokens_per_call": 3368.7,
+        "tokens_per_true_positive": 10106.0,
+        "tokens_per_finding": 10106.0,
+        "brain_calls": 3,
+        "brain_seconds": 60.35,
+        "ffuf_seconds": 2.188,
+        "enrich_seconds": 2.513,
+        "avg_brain_call_seconds": 20.12,
+        "wall_seconds": 65.79,
+        "payloads_per_second": 0.61,
+        "true_positives_per_minute": 0.91,
+        "payloads_per_minute": 36.5,
+        "chained_rounds_linked": 1,
+        "chain_complete": true,
+        "chaining_score": 100.0,
+        "report_score": 100,
+        "coverage_score": 96.0,
+        "seclists_added": 24,
+        "custom_wordlists_loaded": 0,
+        "capabilities_passed": 16,
+        "capabilities_total": 16,
+        "capability_ratio": 1.0,
+        "auto_login": true,
+        "auto_register": true,
+        "authz_differential": true,
+        "authz_findings_tp": 2,
+        "authz_findings_fp": 0,
+        "fixed_url_bola": true,
+        "silent_supported": true,
+        "silent_stderr_lines": 0,
+        "silence_score": 100.0,
+        "works_score": 100.0,
+        "context_max_prompt_chars": 5139,
+        "context_overflow": false,
+        "report_checks": {
+          "report_md": true,
+          "report_json": true,
+          "section:## Overview": true,
+          "section:## Authentication": true,
+          "section:## Telemetry": true,
+          "section:## Coverage": true,
+          "section:## Fuzzing Rounds": true,
+          "section:## Findings": true,
+          "section:## Artifacts": true,
+          "section:## Validation References": true,
+          "findings_fields": true,
+          "owasp_refs": true,
+          "telemetry": true,
+          "references": true,
+          "no_secret_leak": true,
+          "context_budget": true,
+          "chaining_section": true
+        }
+      },
+      "findings": [
+        {
+          "title": "Unauthenticated SQL injection in product search q parameter enabling full catalog disclosure",
+          "severity": "high",
+          "confidence": 0.97,
+          "category": "sqli",
+          "payload": "'%20OR%20'1'='1",
+          "identity": "",
+          "evidence": "Baseline q=FUZZ returned HTTP 200, 30 bytes, {\"status\":\"success\",\"data\":[]}. Payload '%20OR%20'1'='1' returned HTTP 200, 26963 bytes with full product array beginning {\"status\":\"success\",\"data\":[{\"id\":1,\"name\":\"Apple Juice (1000ml)\"...}. This is an evaluated tautology that alters query logic and leaks all product records, not mere reflection. Companion payload '%20OR%201=1--%20' produced HTTP 500 with 'Error: SQLITE_ERROR: incomplete input', corroborating raw unsanitized SQLite query construction and server-side error leakage.",
+          "recommendation": "Use parameterized queries or strict allow-listed search handling instead of string interpolation in the SQL LIKE clause. Return a generic 400 response for malformed search input and suppress SQLite/stack error details in production. Add WAF/rate limiting as defense in depth and audit other search endpoints for the same pattern.",
+          "owasp_refs": [
+            "WSTG-v42-INPV-05",
+            "OWASP-Top10-2025-A05",
+            "CWE-89"
+          ],
+          "deterministic": false,
+          "occurrences": [
+            {
+              "title": "SQL injection in product search parameter q (SQLite error disclosure)",
+              "payload": "'%20OR%201=1--",
+              "evidence": "Baseline GET /rest/products/search?q=FUZZ -> 200, len 30, {\"status\":\"success\",\"data\":[]}. Payload ' OR 1=1-- produced 500, len 942, content-type text/html, body: 'SQLITE_ERROR: incomplete input OWASP Juice Shop (Express ^4.22.1) 500 Error: SQLITE_ERROR: incomplete input'. Delta length +912 and sql_error_signature confirm driver-level SQL parsing of attacker input rather than mere reflection.",
+              "identity": "",
+              "severity": "high",
+              "confidence": 0.85,
+              "deterministic": false
+            },
+            {
+              "title": "Unauthenticated SQL injection in product search q parameter enabling full catalog disclosure",
+              "payload": "'%20OR%20'1'='1",
+              "evidence": "Baseline q=FUZZ returned HTTP 200, 30 bytes, {\"status\":\"success\",\"data\":[]}. Payload '%20OR%20'1'='1' returned HTTP 200, 26963 bytes with full product array beginning {\"status\":\"success\",\"data\":[{\"id\":1,\"name\":\"Apple Juice (1000ml)\"...}. This is an evaluated tautology that alters query logic and leaks all product records, not mere reflection. Companion payload '%20OR%201=1--%20' produced HTTP 500 with 'Error: SQLITE_ERROR: incomplete input', corroborating raw unsanitized SQLite query construction and server-side error leakage.",
+              "identity": "",
+              "severity": "high",
+              "confidence": 0.97,
+              "deterministic": false
+            },
+            {
+              "title": "Verbose SQLite error disclosure on malformed search input",
+              "payload": "'%20OR%201=1--%20",
+              "evidence": "Malformed payload returned HTTP 500 with content_type text/html and body 'Error: SQLITE_ERROR: incomplete input OWASP Juice Shop (Express ^4.22.1) 500 Error: SQLITE_ERROR: incomplete input', disclosing backend database engine, error semantics, and framework version.",
+              "identity": "",
+              "severity": "medium",
+              "confidence": 0.9,
+              "deterministic": false
+            }
+          ]
+        }
+      ],
+      "benchmark": {
+        "target": "OWASP Juice Shop",
+        "juice_shop_version": "20.5.0",
+        "base_url": "http://127.0.0.1:3000"
+      },
+      "label": "Evidence-Gated, Resilient & OAST",
+      "description": "Updated after 5 independent evaluations + 5 specialist reviews + 5 fix passes: evidence gating, dedup, retries/accounting, CLI contract, dual bearer/cookie authz, interactsh-client SSRF OAST and deterministic promotion.",
+      "changes": [
+        "Evidence-gated findings vs leads/observations, root-cause dedup with occurrences, static OWASP/CWE refs",
+        "Canary precision fixes (SSTI/XSS false positives) + deterministic promotion of directory listings/keys/secrets",
+        "LLM retries/backoff, failed-call token accounting, dry-run telemetry, truthful exit codes/capabilities",
+        "CLI contract fixes: auth base URL, -v, explicit --rounds precedence, --register --user, redacted auth output",
+        "Dual bearer or cookie identities (--user1-bearer/--user2-bearer, --user1-cookie/--user2-cookie), identity matrix + ownership proof, authz follow-ups",
+        "interactsh-client SSRF OAST workflow (--ssrf, --oast interactsh), report hygiene and updated docs"
+      ]
+    },
+    {
+      "version": "v4",
+      "generated_at": "2026-12-17T03:03:40.766912+00:00",
+      "search": {
+        "ok": true,
+        "rc": 0,
+        "wall_seconds": 51.51,
+        "findings_total": 2,
+        "true_positives": 2,
+        "false_positives": 0,
+        "finding_verdicts": [
+          {
+            "title": "SQL injection in product search q parameter (error-based + tautology data disclosure)",
+            "category": "sqli",
+            "verdict": "tp"
+          },
+          {
+            "title": "Verbose SQL error disclosure in response for /rest/products/search?q=FUZZ",
+            "category": "information_disclosure",
+            "verdict": "tp"
+          }
+        ],
+        "fp_rate": 0.0,
+        "candidate_rate": 0.1,
+        "hits_sent_to_brain": 4,
+        "payloads_tested": 40,
+        "baseline_like_filter": true,
+        "noise_control_score": 96.0,
+        "categories_count": 10,
+        "categories": [
+          "cmdi",
+          "crlf",
+          "lfi",
+          "nosql",
+          "prototype_pollution",
+          "seclists",
+          "sqli",
+          "sqli-nt",
+          "ssti",
+          "xss"
+        ],
+        "techniques_count": 35,
+        "weird_ratio": 0.775,
+        "creative_score": 93.2,
+        "tokens_total": 7716,
+        "tokens_input": 5053,
+        "tokens_output": 1724,
+        "tokens_reasoning": 939,
+        "tokens_per_call": 2572.0,
+        "tokens_per_true_positive": 3858.0,
+        "tokens_per_finding": 3858.0,
+        "brain_calls": 3,
+        "brain_seconds": 46.39,
+        "avg_brain_call_seconds": 15.46,
+        "ffuf_seconds": 2.189,
+        "enrich_seconds": 2.191,
+        "payloads_per_second": 0.78,
+        "true_positives_per_minute": 2.33,
+        "payloads_per_minute": 46.6,
+        "chained_rounds_linked": 1,
+        "chain_complete": true,
+        "chaining_score": 100.0,
+        "report_score": 100,
+        "report_checks": {
+          "report_md": true,
+          "report_json": true,
+          "section:## Overview": true,
+          "section:## Authentication": true,
+          "section:## Telemetry": true,
+          "section:## Coverage": true,
+          "section:## Fuzzing Rounds": true,
+          "section:## Findings": true,
+          "section:## Artifacts": true,
+          "section:## Validation References": true,
+          "findings_fields": true,
+          "owasp_refs": true,
+          "telemetry": true,
+          "references": true,
+          "no_secret_leak": true,
+          "context_budget": true,
+          "chaining_section": true
+        },
+        "context_budget": {
+          "max_prompt_chars": 30000,
+          "observed_max_prompt_chars": 3387,
+          "max_response_chars": 3661,
+          "overflow_guard": true,
+          "clipped_fields": [
+            "body_snippet",
+            "avoid_list",
+            "hits",
+            "comparisons",
+            "baseline_snippet"
+          ]
+        },
+        "context_overflow": false,
+        "errors": [],
+        "organized_artifacts": true,
+        "wordlists": {
+          "loaded": 24,
+          "custom": {
+            "entries": 0,
+            "sources": [],
+            "limit": 100
+          },
+          "seclists": {
+            "enabled": true,
+            "detected": true,
+            "dir": "/usr/share/seclists",
+            "categories": [
+              "sqli",
+              "nosql",
+              "xss",
+              "ssti",
+              "lfi",
+              "cmdi",
+              "xxe",
+              "ldap",
+              "fuzzing",
+              "api"
+            ],
+            "files": [
+              "Fuzzing/Databases/SQLi/Generic-SQLi.txt",
+              "Fuzzing/Databases/SQLi/quick-SQLi.txt",
+              "Fuzzing/Databases/SQLi/MySQL-SQLi-Login-Bypass.fuzzdb.txt",
+              "Fuzzing/Databases/SQLi/NoSQL.txt",
+              "Fuzzing/XSS/Polyglots/XSS-Polyglots.txt",
+              "Fuzzing/XSS/human-friendly/XSS-Jhaddix.txt",
+              "Fuzzing/HTML5sec-Injections-Jhaddix.txt",
+              "Fuzzing/template-engines-expression.txt",
+              "Fuzzing/template-engines-special-vars.txt",
+              "Fuzzing/LFI/LFI-Jhaddix.txt",
+              "Fuzzing/LFI/LFI-gracefulsecurity-linux.txt",
+              "Fuzzing/command-injection-commix.txt",
+              "Fuzzing/XXE-Fuzzing.txt",
+              "Fuzzing/LDAP.Fuzzing.txt",
+              "Fuzzing/big-list-of-naughty-strings.txt",
+              "Fuzzing/JSON.Fuzzing.txt",
+              "Fuzzing/Metacharacters.fuzzdb.txt",
+              "Discovery/Web-Content/common-api-endpoints-mazen160.txt",
+              "Discovery/Web-Content/quickhits.txt"
+            ],
+            "missing": [],
+            "requested_count": 24,
+            "added": 24,
+            "file_stats": [
+              {
+                "file": "Fuzzing/Databases/SQLi/Generic-SQLi.txt",
+                "sample_added": 2,
+                "lines_seen": 267
+              },
+              {
+                "file": "Fuzzing/Databases/SQLi/quick-SQLi.txt",
+                "sample_added": 2,
+                "lines_seen": 77
+              },
+              {
+                "file": "Fuzzing/Databases/SQLi/MySQL-SQLi-Login-Bypass.fuzzdb.txt",
+                "sample_added": 2,
+                "lines_seen": 5
+              },
+              {
+                "file": "Fuzzing/Databases/SQLi/NoSQL.txt",
+                "sample_added": 2,
+                "lines_seen": 22
+              },
+              {
+                "file": "Fuzzing/XSS/Polyglots/XSS-Polyglots.txt",
+                "sample_added": 2,
+                "lines_seen": 14
+              },
+              {
+                "file": "Fuzzing/XSS/human-friendly/XSS-Jhaddix.txt",
+                "sample_added": 1,
+                "lines_seen": 110
+              },
+              {
+                "file": "Fuzzing/HTML5sec-Injections-Jhaddix.txt",
+                "sample_added": 1,
+                "lines_seen": 136
+              },
+              {
+                "file": "Fuzzing/template-engines-expression.txt",
+                "sample_added": 1,
+                "lines_seen": 10
+              },
+              {
+                "file": "Fuzzing/template-engines-special-vars.txt",
+                "sample_added": 1,
+                "lines_seen": 33
+              },
+              {
+                "file": "Fuzzing/LFI/LFI-Jhaddix.txt",
+                "sample_added": 1,
+                "lines_seen": 930
+              },
+              {
+                "file": "Fuzzing/LFI/LFI-gracefulsecurity-linux.txt",
+                "sample_added": 1,
+                "lines_seen": 881
+              },
+              {
+                "file": "Fuzzing/command-injection-commix.txt",
+                "sample_added": 1,
+                "lines_seen": 8262
+              },
+              {
+                "file": "Fuzzing/XXE-Fuzzing.txt",
+                "sample_added": 1,
+                "lines_seen": 51
+              },
+              {
+                "file": "Fuzzing/LDAP.Fuzzing.txt",
+                "sample_added": 1,
+                "lines_seen": 26
+              },
+              {
+                "file": "Fuzzing/big-list-of-naughty-strings.txt",
+                "sample_added": 1,
+                "lines_seen": 505
+              },
+              {
+                "file": "Fuzzing/JSON.Fuzzing.txt",
+                "sample_added": 1,
+                "lines_seen": 94
+              },
+              {
+                "file": "Fuzzing/Metacharacters.fuzzdb.txt",
+                "sample_added": 1,
+                "lines_seen": 111
+              },
+              {
+                "file": "Discovery/Web-Content/common-api-endpoints-mazen160.txt",
+                "sample_added": 1,
+                "lines_seen": 174
+              },
+              {
+                "file": "Discovery/Web-Content/quickhits.txt",
+                "sample_added": 1,
+                "lines_seen": 2565
+              }
+            ]
+          },
+          "warnings": [],
+          "scheduled_by_round": {
+            "1": 12,
+            "2": 12
+          }
+        },
+        "seclists_added": 24,
+        "custom_wordlists_loaded": 0,
+        "findings": [
+          {
+            "title": "SQL injection in product search q parameter (error-based + tautology data disclosure)",
+            "severity": "high",
+            "confidence": 0.95,
+            "category": "sqli",
+            "payload": "'--></style></script><script>shadowlabs(0x000045)</script>%' OR description LIKE '%'",
+            "identity": "",
+            "evidence": "500 text/html 1240B: 'SQLITE_ERROR: near \"\\\"--></style></script><script>shadowlabs(0x000045)</script>%\\\" OR description LIKE \\\"%\\\"\\\": syntax error' (Express 4.22.1). Tautology payload returned 200 JSON 26963B listing all products (Apple Juice id:1, deluxePrice, image), baseline 30B empty data[].",
+            "recommendation": "Use parameterized/ORM queries for the search filter; validate q; ensure SQLite errors are not returned to clients; add WAF/rate limiting and regression tests.",
+            "owasp_refs": [
+              "WSTG-v42-INPV-05",
+              "OWASP-Top10-2025-A05",
+              "CWE-89"
+            ],
+            "deterministic": false,
+            "occurrences": [
+              {
+                "title": "SQL injection in product search q parameter (error-based + tautology data disclosure)",
+                "payload": "'--></style></script><script>shadowlabs(0x000045)</script>%' OR description LIKE '%'",
+                "evidence": "500 text/html 1240B: 'SQLITE_ERROR: near \"\\\"--></style></script><script>shadowlabs(0x000045)</script>%\\\" OR description LIKE \\\"%\\\"\\\": syntax error' (Express 4.22.1). Tautology payload returned 200 JSON 26963B listing all products (Apple Juice id:1, deluxePrice, image), baseline 30B empty data[].",
+                "identity": "",
+                "severity": "high",
+                "confidence": 0.95,
+                "deterministic": false
+              }
+            ]
+          },
+          {
+            "title": "Verbose SQL error disclosure in response for /rest/products/search?q=FUZZ",
+            "severity": "medium",
+            "confidence": 0.9,
+            "category": "information_disclosure",
+            "payload": "'%22--%3E%3C/style%3E%3C/script%3E%3Cscript%3Eshadowlabs(0x000045)%3C/script%3E",
+            "identity": "",
+            "evidence": "HTTP 500, 1240B; signal=sql_error_signature:SQLITE_ERROR; marker=SQLITE_ERROR; snippet='Error: SQLITE_ERROR: near \"\"--> %\\' OR description LIKE \\'%\\'\"\": syntax error OWASP Juice Shop (Express ^4.22.1) 500 Error: SQLITE_ERROR: near \"\"--> %\\' OR description LIKE \\'%\\'\"\": syntax error'",
+            "recommendation": "Disable detailed database errors and stack traces in production responses; log them server-side with a generic client error.",
+            "owasp_refs": [
+              "WSTG-v42-ERRH-01",
+              "OWASP-Top10-2025-A02",
+              "CWE-209"
+            ],
+            "deterministic": true,
+            "occurrences": [
+              {
+                "title": "Verbose SQL error disclosure in response for /rest/products/search?q=FUZZ",
+                "payload": "'%22--%3E%3C/style%3E%3C/script%3E%3Cscript%3Eshadowlabs(0x000045)%3C/script%3E",
+                "evidence": "HTTP 500, 1240B; signal=sql_error_signature:SQLITE_ERROR; marker=SQLITE_ERROR; snippet='Error: SQLITE_ERROR: near \"\"--> %\\' OR description LIKE \\'%\\'\"\": syntax error OWASP Juice Shop (Express ^4.22.1) 500 Error: SQLITE_ERROR: near \"\"--> %\\' OR description LIKE \\'%\\'\"\": syntax error'",
+                "identity": "",
+                "severity": "medium",
+                "confidence": 0.9,
+                "deterministic": true
+              }
+            ]
+          }
+        ]
+      },
+      "auth": {
+        "ok": true,
+        "rc": 0,
+        "authenticated": true,
+        "verified": true,
+        "method_notes": [
+          "captured bearer token from login response",
+          "verified authenticated session"
+        ]
+      },
+      "authz": {
+        "ok": true,
+        "rc": 0,
+        "wall_seconds": 45.887,
+        "findings_total": 1,
+        "true_positives": 1,
+        "false_positives": 0,
+        "finding_verdicts": [
+          {
+            "title": "BOLA/IDOR: secondary reads primary-owned resource /rest/basket/1",
+            "category": "bola",
+            "verdict": "tp"
+          }
+        ],
+        "authz_differential": true,
+        "fixed_url_bola": true,
+        "fixed_url_checks": 1,
+        "deterministic_findings": 1,
+        "comparisons_count": 10,
+        "summary": "Endpoint /rest/basket/{id} returns other users' basket objects to any authenticated identity (BOLA). For payloads 1-4, primary and secondary receive byte-identical JSON bodies (same body_hash) with data.UserId values 1,2,3,11 exposed, proving object-level authorization is not scoped to the caller. Anonymous correctly gets 401. No ownership_proof markers present, so these are cross-user accessible "
+      },
+      "register": {
+        "ok": true,
+        "rc": 0,
+        "primary_authenticated": true,
+        "secondary_authenticated": true,
+        "generated": [
+          "primary",
+          "secondary"
+        ]
+      },
+      "silent": {
+        "ok": true,
+        "rc": 0,
+        "stderr_lines": 0,
+        "stderr_chars": 0,
+        "silence_score": 100.0
+      },
+      "capabilities": {
+        "ffuf_input_cmd_integration": true,
+        "ai_payload_generation": true,
+        "baseline_noise_filtering": true,
+        "adaptive_chaining": true,
+        "auto_login_json_or_form": true,
+        "auto_registration": true,
+        "authorization_differential": true,
+        "fixed_url_bola_check": true,
+        "silent_mode": true,
+        "owasp_mapping": true,
+        "context_budget_guard": true,
+        "organized_artifacts": true,
+        "custom_provider_support": true,
+        "seclists_wordlists": true,
+        "custom_wordlists_supported": true,
+        "ssrf_interactsh_supported": true
+      },
+      "raw": {
+        "noise_fp_rate": 0.0,
+        "candidate_rate": 0.1,
+        "noise_control_score": 96.0,
+        "findings_total_search": 2,
+        "true_positives_search": 2,
+        "false_positives_search": 0,
+        "hits_sent_to_brain": 4,
+        "payloads_tested": 40,
+        "categories_count": 10,
+        "techniques_count": 35,
+        "weird_ratio": 0.775,
+        "creative_score": 93.2,
+        "tokens_total": 7716,
+        "tokens_input": 5053,
+        "tokens_output": 1724,
+        "tokens_reasoning": 939,
+        "tokens_per_call": 2572.0,
+        "tokens_per_true_positive": 3858.0,
+        "tokens_per_finding": 3858.0,
+        "brain_calls": 3,
+        "brain_seconds": 46.39,
+        "ffuf_seconds": 2.189,
+        "enrich_seconds": 2.191,
+        "avg_brain_call_seconds": 15.46,
+        "wall_seconds": 51.51,
+        "payloads_per_second": 0.78,
+        "true_positives_per_minute": 2.33,
+        "payloads_per_minute": 46.6,
+        "chained_rounds_linked": 1,
+        "chain_complete": true,
+        "chaining_score": 100.0,
+        "report_score": 100,
+        "coverage_score": 100.0,
+        "seclists_added": 24,
+        "custom_wordlists_loaded": 0,
+        "capabilities_passed": 16,
+        "capabilities_total": 16,
+        "capability_ratio": 1.0,
+        "auto_login": true,
+        "auto_register": true,
+        "authz_differential": true,
+        "authz_findings_tp": 1,
+        "authz_findings_fp": 0,
+        "fixed_url_bola": true,
+        "silent_supported": true,
+        "silent_stderr_lines": 0,
+        "silence_score": 100.0,
+        "works_score": 100.0,
+        "context_max_prompt_chars": 3387,
+        "context_overflow": false,
+        "report_checks": {
+          "report_md": true,
+          "report_json": true,
+          "section:## Overview": true,
+          "section:## Authentication": true,
+          "section:## Telemetry": true,
+          "section:## Coverage": true,
+          "section:## Fuzzing Rounds": true,
+          "section:## Findings": true,
+          "section:## Artifacts": true,
+          "section:## Validation References": true,
+          "findings_fields": true,
+          "owasp_refs": true,
+          "telemetry": true,
+          "references": true,
+          "no_secret_leak": true,
+          "context_budget": true,
+          "chaining_section": true
+        }
+      },
+      "findings": [
+        {
+          "title": "SQL injection in product search q parameter (error-based + tautology data disclosure)",
+          "severity": "high",
+          "confidence": 0.95,
+          "category": "sqli",
+          "payload": "'--></style></script><script>shadowlabs(0x000045)</script>%' OR description LIKE '%'",
+          "identity": "",
+          "evidence": "500 text/html 1240B: 'SQLITE_ERROR: near \"\\\"--></style></script><script>shadowlabs(0x000045)</script>%\\\" OR description LIKE \\\"%\\\"\\\": syntax error' (Express 4.22.1). Tautology payload returned 200 JSON 26963B listing all products (Apple Juice id:1, deluxePrice, image), baseline 30B empty data[].",
+          "recommendation": "Use parameterized/ORM queries for the search filter; validate q; ensure SQLite errors are not returned to clients; add WAF/rate limiting and regression tests.",
+          "owasp_refs": [
+            "WSTG-v42-INPV-05",
+            "OWASP-Top10-2025-A05",
+            "CWE-89"
+          ],
+          "deterministic": false,
+          "occurrences": [
+            {
+              "title": "SQL injection in product search q parameter (error-based + tautology data disclosure)",
+              "payload": "'--></style></script><script>shadowlabs(0x000045)</script>%' OR description LIKE '%'",
+              "evidence": "500 text/html 1240B: 'SQLITE_ERROR: near \"\\\"--></style></script><script>shadowlabs(0x000045)</script>%\\\" OR description LIKE \\\"%\\\"\\\": syntax error' (Express 4.22.1). Tautology payload returned 200 JSON 26963B listing all products (Apple Juice id:1, deluxePrice, image), baseline 30B empty data[].",
+              "identity": "",
+              "severity": "high",
+              "confidence": 0.95,
+              "deterministic": false
+            }
+          ]
+        },
+        {
+          "title": "Verbose SQL error disclosure in response for /rest/products/search?q=FUZZ",
+          "severity": "medium",
+          "confidence": 0.9,
+          "category": "information_disclosure",
+          "payload": "'%22--%3E%3C/style%3E%3C/script%3E%3Cscript%3Eshadowlabs(0x000045)%3C/script%3E",
+          "identity": "",
+          "evidence": "HTTP 500, 1240B; signal=sql_error_signature:SQLITE_ERROR; marker=SQLITE_ERROR; snippet='Error: SQLITE_ERROR: near \"\"--> %\\' OR description LIKE \\'%\\'\"\": syntax error OWASP Juice Shop (Express ^4.22.1) 500 Error: SQLITE_ERROR: near \"\"--> %\\' OR description LIKE \\'%\\'\"\": syntax error'",
+          "recommendation": "Disable detailed database errors and stack traces in production responses; log them server-side with a generic client error.",
+          "owasp_refs": [
+            "WSTG-v42-ERRH-01",
+            "OWASP-Top10-2025-A02",
+            "CWE-209"
+          ],
+          "deterministic": true,
+          "occurrences": [
+            {
+              "title": "Verbose SQL error disclosure in response for /rest/products/search?q=FUZZ",
+              "payload": "'%22--%3E%3C/style%3E%3C/script%3E%3Cscript%3Eshadowlabs(0x000045)%3C/script%3E",
+              "evidence": "HTTP 500, 1240B; signal=sql_error_signature:SQLITE_ERROR; marker=SQLITE_ERROR; snippet='Error: SQLITE_ERROR: near \"\"--> %\\' OR description LIKE \\'%\\'\"\": syntax error OWASP Juice Shop (Express ^4.22.1) 500 Error: SQLITE_ERROR: near \"\"--> %\\' OR description LIKE \\'%\\'\"\": syntax error'",
+              "identity": "",
+              "severity": "medium",
+              "confidence": 0.9,
+              "deterministic": true
+            }
+          ]
+        }
+      ],
+      "benchmark": {
+        "target": "OWASP Juice Shop",
+        "juice_shop_version": "20.5.0",
+        "base_url": "http://127.0.0.1:3000"
+      },
+      "label": "Detection Optimization & Token Reduction",
+      "description": "Preserves v3 evidence gating, dedupe, retries, authz and OAST while fixing root-cause classification, deterministically promoting injection canaries, compressing prompts/hit context and skipping unused final-round follow-up generation.",
+      "changes": [
+        "Fixed root-cause family classification: verbose SQL error disclosure stays a separate info-disclosure finding instead of being swallowed by SQLi dedupe; static OWASP/CWE refs follow the same taxonomy",
+        "Deterministic promotion of high-precision injection canaries (SQL error/SQLi, SSTI arithmetic, LFI content, command output) with baseline-like suppression and fixed evidence gating",
+        "Response-shape aware hit selection collapses repetitive JSON soft diffs to the strongest representative; log-scaled delta scoring ranks real data reveals above benign subset diffs",
+        "Compact JSON prompts, bounded hit/evidence fields, AI-only avoid lists, prior-summary clipping and final-round next_payload omission reduce prompt/output overhead",
+        "Verbose stage/progress logging on stderr (silent mode remains zero-output), per-round findings/promotion/token timing diagnostics",
+        "Final-round analysis skipped when no anomalous responses exist (no evidence to analyze), saving tokens without skipping evidence rounds"
+      ]
+    },
+    {
+      "version": "v5",
+      "generated_at": "2026-12-17T04:00:26.074970+00:00",
+      "search": {
+        "ok": true,
+        "rc": 0,
+        "wall_seconds": 42.65,
+        "findings_total": 2,
+        "true_positives": 2,
+        "false_positives": 0,
+        "finding_verdicts": [
+          {
+            "title": "SQL injection in product search q parameter",
+            "category": "sqli",
+            "verdict": "tp"
+          },
+          {
+            "title": "SQLite error disclosure via malformed search input",
+            "category": "sqli",
+            "verdict": "tp"
+          }
+        ],
+        "fp_rate": 0.0,
+        "candidate_rate": 0.075,
+        "hits_sent_to_brain": 3,
+        "payloads_tested": 40,
+        "baseline_like_filter": true,
+        "noise_control_score": 97.0,
+        "categories_count": 18,
+        "categories": [
+          "crlf",
+          "lfi",
+          "nosqli",
+          "prototype_pollution",
+          "seclists-api",
+          "seclists-cmdi",
+          "seclists-fuzzing",
+          "seclists-ldap",
+          "seclists-lfi",
+          "seclists-nosql",
+          "seclists-sqli",
+          "seclists-ssti",
+          "seclists-xss",
+          "seclists-xxe",
+          "sqli",
+          "ssrf",
+          "ssti",
+          "xss"
+        ],
+        "techniques_count": 33,
+        "weird_ratio": 0.95,
+        "creative_score": 98.5,
+        "tokens_total": 7181,
+        "tokens_input": 4769,
+        "tokens_output": 1049,
+        "tokens_reasoning": 1363,
+        "tokens_per_call": 2393.7,
+        "tokens_per_true_positive": 3590.5,
+        "tokens_per_finding": 3590.5,
+        "brain_calls": 3,
+        "brain_seconds": 35.28,
+        "avg_brain_call_seconds": 11.76,
+        "ffuf_seconds": 2.584,
+        "enrich_seconds": 2.945,
+        "payloads_per_second": 0.94,
+        "true_positives_per_minute": 2.81,
+        "payloads_per_minute": 56.3,
+        "chained_rounds_linked": 1,
+        "chain_complete": true,
+        "chaining_score": 100.0,
+        "report_score": 100,
+        "report_checks": {
+          "report_md": true,
+          "report_json": true,
+          "section:## Overview": true,
+          "section:## Authentication": true,
+          "section:## Telemetry": true,
+          "section:## Coverage": true,
+          "section:## Fuzzing Rounds": true,
+          "section:## Findings": true,
+          "section:## Artifacts": true,
+          "section:## Validation References": true,
+          "findings_fields": true,
+          "owasp_refs": true,
+          "telemetry": true,
+          "references": true,
+          "no_secret_leak": true,
+          "context_budget": true,
+          "chaining_section": true
+        },
+        "context_budget": {
+          "max_prompt_chars": 30000,
+          "observed_max_prompt_chars": 3890,
+          "max_response_chars": 1940,
+          "overflow_guard": true,
+          "clipped_fields": [
+            "body_snippet",
+            "avoid_list",
+            "hits",
+            "comparisons",
+            "baseline_snippet"
+          ]
+        },
+        "context_overflow": false,
+        "errors": [],
+        "organized_artifacts": true,
+        "wordlists": {
+          "loaded": 24,
+          "custom": {
+            "entries": 0,
+            "sources": [],
+            "limit": 100
+          },
+          "seclists": {
+            "enabled": true,
+            "detected": true,
+            "dir": "/usr/share/seclists",
+            "categories": [
+              "sqli",
+              "nosql",
+              "xss",
+              "ssti",
+              "lfi",
+              "cmdi",
+              "xxe",
+              "ldap",
+              "fuzzing",
+              "api"
+            ],
+            "files": [
+              "Fuzzing/Databases/SQLi/Generic-SQLi.txt",
+              "Fuzzing/Databases/SQLi/quick-SQLi.txt",
+              "Fuzzing/Databases/SQLi/MySQL-SQLi-Login-Bypass.fuzzdb.txt",
+              "Fuzzing/Databases/SQLi/NoSQL.txt",
+              "Fuzzing/XSS/Polyglots/XSS-Polyglots.txt",
+              "Fuzzing/XSS/human-friendly/XSS-Jhaddix.txt",
+              "Fuzzing/HTML5sec-Injections-Jhaddix.txt",
+              "Fuzzing/template-engines-expression.txt",
+              "Fuzzing/template-engines-special-vars.txt",
+              "Fuzzing/LFI/LFI-Jhaddix.txt",
+              "Fuzzing/LFI/LFI-gracefulsecurity-linux.txt",
+              "Fuzzing/command-injection-commix.txt",
+              "Fuzzing/XXE-Fuzzing.txt",
+              "Fuzzing/LDAP.Fuzzing.txt",
+              "Fuzzing/big-list-of-naughty-strings.txt",
+              "Fuzzing/JSON.Fuzzing.txt",
+              "Fuzzing/Metacharacters.fuzzdb.txt",
+              "Discovery/Web-Content/common-api-endpoints-mazen160.txt",
+              "Discovery/Web-Content/quickhits.txt"
+            ],
+            "missing": [],
+            "requested_count": 24,
+            "added": 24,
+            "file_stats": [
+              {
+                "file": "Fuzzing/Databases/SQLi/Generic-SQLi.txt",
+                "sample_added": 2,
+                "lines_seen": 267
+              },
+              {
+                "file": "Fuzzing/Databases/SQLi/quick-SQLi.txt",
+                "sample_added": 2,
+                "lines_seen": 77
+              },
+              {
+                "file": "Fuzzing/Databases/SQLi/MySQL-SQLi-Login-Bypass.fuzzdb.txt",
+                "sample_added": 2,
+                "lines_seen": 5
+              },
+              {
+                "file": "Fuzzing/Databases/SQLi/NoSQL.txt",
+                "sample_added": 2,
+                "lines_seen": 22
+              },
+              {
+                "file": "Fuzzing/XSS/Polyglots/XSS-Polyglots.txt",
+                "sample_added": 2,
+                "lines_seen": 14
+              },
+              {
+                "file": "Fuzzing/XSS/human-friendly/XSS-Jhaddix.txt",
+                "sample_added": 1,
+                "lines_seen": 110
+              },
+              {
+                "file": "Fuzzing/HTML5sec-Injections-Jhaddix.txt",
+                "sample_added": 1,
+                "lines_seen": 136
+              },
+              {
+                "file": "Fuzzing/template-engines-expression.txt",
+                "sample_added": 1,
+                "lines_seen": 10
+              },
+              {
+                "file": "Fuzzing/template-engines-special-vars.txt",
+                "sample_added": 1,
+                "lines_seen": 33
+              },
+              {
+                "file": "Fuzzing/LFI/LFI-Jhaddix.txt",
+                "sample_added": 1,
+                "lines_seen": 930
+              },
+              {
+                "file": "Fuzzing/LFI/LFI-gracefulsecurity-linux.txt",
+                "sample_added": 0,
+                "lines_seen": 881
+              },
+              {
+                "file": "Fuzzing/command-injection-commix.txt",
+                "sample_added": 2,
+                "lines_seen": 8262
+              },
+              {
+                "file": "Fuzzing/XXE-Fuzzing.txt",
+                "sample_added": 1,
+                "lines_seen": 51
+              },
+              {
+                "file": "Fuzzing/LDAP.Fuzzing.txt",
+                "sample_added": 1,
+                "lines_seen": 26
+              },
+              {
+                "file": "Fuzzing/big-list-of-naughty-strings.txt",
+                "sample_added": 1,
+                "lines_seen": 505
+              },
+              {
+                "file": "Fuzzing/JSON.Fuzzing.txt",
+                "sample_added": 1,
+                "lines_seen": 94
+              },
+              {
+                "file": "Fuzzing/Metacharacters.fuzzdb.txt",
+                "sample_added": 1,
+                "lines_seen": 111
+              },
+              {
+                "file": "Discovery/Web-Content/common-api-endpoints-mazen160.txt",
+                "sample_added": 0,
+                "lines_seen": 174
+              },
+              {
+                "file": "Discovery/Web-Content/quickhits.txt",
+                "sample_added": 2,
+                "lines_seen": 2565
+              }
+            ]
+          },
+          "warnings": [],
+          "scheduled_by_round": {
+            "1": 12,
+            "2": 12
+          }
+        },
+        "seclists_added": 24,
+        "custom_wordlists_loaded": 0,
+        "discovery": {
+          "novelty_enabled": true,
+          "novelty_mean": 0.522,
+          "novelty_high_ratio": 0.525,
+          "novelty_budget": 0.25,
+          "novelty_budget_met": true,
+          "novelty_corpus_size": 5047,
+          "novelty_known_payloads": 18,
+          "feedback_items": 3,
+          "feedback_guided_rounds": 1,
+          "deterministic_mutations_executed": 1,
+          "analysis_derived_payloads_executed": 7,
+          "reasoning_mode": "auto",
+          "reasoning_escalations": 0,
+          "reasoning_tier_counts": {
+            "cheap": 3
+          },
+          "state_graph_nodes": 32,
+          "state_graph_edges": 33,
+          "state_graph_resources": 1,
+          "state_graph_sequences": 1,
+          "oracle_checks": 1,
+          "oracle_confirmed": 0,
+          "oracle_by_type": {
+            "timing_blind_sqli": 1
+          },
+          "capabilities": {
+            "novelty_exploration": true,
+            "feedback_guided_mutation": true,
+            "stateful_session_graph": true,
+            "verification_oracles": true
+          }
+        },
+        "findings": [
+          {
+            "title": "SQL injection in product search q parameter",
+            "severity": "high",
+            "confidence": 0.95,
+            "category": "sqli",
+            "payload": "%27%20OR%20%271%27%3D%271--%20-",
+            "identity": "",
+            "evidence": "Status 200 length 26963 (baseline 30); response lists all products (Apple Juice id 1) confirming tautology bypass.",
+            "recommendation": "Use parameterized queries for search; suppress SQLite error details; validate/limit q input.",
+            "owasp_refs": [
+              "WSTG-v42-INPV-05",
+              "OWASP-Top10-2025-A05",
+              "CWE-89"
+            ],
+            "deterministic": false,
+            "occurrences": [
+              {
+                "title": "SQL injection in product search q parameter",
+                "payload": "%27%20OR%20%271%27%3D%271--%20-",
+                "evidence": "Status 200 length 26963 (baseline 30); response lists all products (Apple Juice id 1) confirming tautology bypass.",
+                "identity": "",
+                "severity": "high",
+                "confidence": 0.95,
+                "deterministic": false
+              }
+            ]
+          },
+          {
+            "title": "SQLite error disclosure via malformed search input",
+            "severity": "medium",
+            "confidence": 0.9,
+            "category": "sqli",
+            "payload": "'\">><marquee><img%20src=x%20onerror=confirm(1)></marquee>",
+            "identity": "",
+            "evidence": "Status 500 text/html; snippet: Error: SQLITE_ERROR: near \"\\\">><marquee><img src=x onerror=confirm(1)></marquee>\"\": syntax error.",
+            "recommendation": "Catch DB exceptions and return generic 400; use prepared statements to prevent syntax errors from user input.",
+            "owasp_refs": [
+              "WSTG-v42-ERRH-01",
+              "OWASP-Top10-2025-A02",
+              "CWE-209"
+            ],
+            "deterministic": false,
+            "occurrences": [
+              {
+                "title": "SQLite error disclosure via malformed search input",
+                "payload": "'\">><marquee><img%20src=x%20onerror=confirm(1)></marquee>",
+                "evidence": "Status 500 text/html; snippet: Error: SQLITE_ERROR: near \"\\\">><marquee><img src=x onerror=confirm(1)></marquee>\"\": syntax error.",
+                "identity": "",
+                "severity": "medium",
+                "confidence": 0.9,
+                "deterministic": false
+              },
+              {
+                "title": "Verbose SQL error leaks DB engine and Express version via ORDER BY injection",
+                "payload": "%27%20ORDER%20BY%201--%20-",
+                "evidence": "500 text/html: Error: SQLITE_ERROR: near \"ORDER\": syntax error OWASP Juice Shop (Express ^4.22.1)",
+                "identity": "",
+                "severity": "low",
+                "confidence": 0.85,
+                "deterministic": false
+              }
+            ]
+          }
+        ]
+      },
+      "auth": {
+        "ok": true,
+        "rc": 0,
+        "authenticated": true,
+        "verified": true,
+        "method_notes": [
+          "captured bearer token from login response",
+          "verified authenticated session"
+        ]
+      },
+      "authz": {
+        "ok": true,
+        "rc": 0,
+        "wall_seconds": 37.167,
+        "findings_total": 1,
+        "true_positives": 1,
+        "false_positives": 0,
+        "finding_verdicts": [
+          {
+            "title": "BOLA/IDOR: secondary reads primary-owned resource /rest/basket/1",
+            "category": "bola",
+            "verdict": "tp"
+          }
+        ],
+        "authz_differential": true,
+        "fixed_url_bola": true,
+        "fixed_url_checks": 1,
+        "deterministic_findings": 1,
+        "comparisons_count": 10,
+        "summary": "Both authenticated identities receive identical basket objects for IDs 1-4, exposing baskets linked to other UserIds (e.g., basket 1 UserId=1, basket 4 UserId=11) with no per-user authorization check; anonymous correctly receives 401. This indicates cross-user BOLA/IDOR on the basket endpoint."
+      },
+      "register": {
+        "ok": true,
+        "rc": 0,
+        "primary_authenticated": true,
+        "secondary_authenticated": true,
+        "generated": [
+          "primary",
+          "secondary"
+        ]
+      },
+      "silent": {
+        "ok": true,
+        "rc": 0,
+        "stderr_lines": 0,
+        "stderr_chars": 0,
+        "silence_score": 100.0
+      },
+      "capabilities": {
+        "ffuf_input_cmd_integration": true,
+        "ai_payload_generation": true,
+        "baseline_noise_filtering": true,
+        "adaptive_chaining": true,
+        "auto_login_json_or_form": true,
+        "auto_registration": true,
+        "authorization_differential": true,
+        "fixed_url_bola_check": true,
+        "silent_mode": true,
+        "owasp_mapping": true,
+        "context_budget_guard": true,
+        "organized_artifacts": true,
+        "custom_provider_support": true,
+        "seclists_wordlists": true,
+        "custom_wordlists_supported": true,
+        "ssrf_interactsh_supported": true
+      },
+      "raw": {
+        "noise_fp_rate": 0.0,
+        "candidate_rate": 0.075,
+        "noise_control_score": 97.0,
+        "findings_total_search": 2,
+        "true_positives_search": 2,
+        "false_positives_search": 0,
+        "hits_sent_to_brain": 3,
+        "payloads_tested": 40,
+        "categories_count": 18,
+        "techniques_count": 33,
+        "weird_ratio": 0.95,
+        "creative_score": 98.5,
+        "tokens_total": 7181,
+        "tokens_input": 4769,
+        "tokens_output": 1049,
+        "tokens_reasoning": 1363,
+        "tokens_per_call": 2393.7,
+        "tokens_per_true_positive": 3590.5,
+        "tokens_per_finding": 3590.5,
+        "brain_calls": 3,
+        "brain_seconds": 35.28,
+        "ffuf_seconds": 2.584,
+        "enrich_seconds": 2.945,
+        "avg_brain_call_seconds": 11.76,
+        "wall_seconds": 42.65,
+        "payloads_per_second": 0.94,
+        "true_positives_per_minute": 2.81,
+        "payloads_per_minute": 56.3,
+        "chained_rounds_linked": 1,
+        "chain_complete": true,
+        "chaining_score": 100.0,
+        "report_score": 100,
+        "coverage_score": 100.0,
+        "seclists_added": 24,
+        "custom_wordlists_loaded": 0,
+        "capabilities_passed": 16,
+        "capabilities_total": 16,
+        "capability_ratio": 1.0,
+        "auto_login": true,
+        "auto_register": true,
+        "authz_differential": true,
+        "authz_findings_tp": 1,
+        "authz_findings_fp": 0,
+        "fixed_url_bola": true,
+        "silent_supported": true,
+        "silent_stderr_lines": 0,
+        "silence_score": 100.0,
+        "works_score": 100.0,
+        "context_max_prompt_chars": 3890,
+        "context_overflow": false,
+        "report_checks": {
+          "report_md": true,
+          "report_json": true,
+          "section:## Overview": true,
+          "section:## Authentication": true,
+          "section:## Telemetry": true,
+          "section:## Coverage": true,
+          "section:## Fuzzing Rounds": true,
+          "section:## Findings": true,
+          "section:## Artifacts": true,
+          "section:## Validation References": true,
+          "findings_fields": true,
+          "owasp_refs": true,
+          "telemetry": true,
+          "references": true,
+          "no_secret_leak": true,
+          "context_budget": true,
+          "chaining_section": true
+        },
+        "discovery": {
+          "novelty_enabled": true,
+          "novelty_mean": 0.522,
+          "novelty_high_ratio": 0.525,
+          "novelty_budget": 0.25,
+          "novelty_budget_met": true,
+          "novelty_corpus_size": 5047,
+          "novelty_known_payloads": 18,
+          "feedback_items": 3,
+          "feedback_guided_rounds": 1,
+          "deterministic_mutations_executed": 1,
+          "analysis_derived_payloads_executed": 7,
+          "reasoning_mode": "auto",
+          "reasoning_escalations": 0,
+          "reasoning_tier_counts": {
+            "cheap": 3
+          },
+          "state_graph_nodes": 32,
+          "state_graph_edges": 33,
+          "state_graph_resources": 1,
+          "state_graph_sequences": 1,
+          "oracle_checks": 1,
+          "oracle_confirmed": 0,
+          "oracle_by_type": {
+            "timing_blind_sqli": 1
+          },
+          "capabilities": {
+            "novelty_exploration": true,
+            "feedback_guided_mutation": true,
+            "stateful_session_graph": true,
+            "verification_oracles": true
+          }
+        },
+        "novelty_mean": 0.522,
+        "novelty_high_ratio": 0.525,
+        "novelty_budget_met": true,
+        "feedback_items": 3,
+        "feedback_guided_rounds": 1,
+        "deterministic_mutations_executed": 1,
+        "analysis_derived_payloads_executed": 7,
+        "reasoning_escalations": 0,
+        "state_graph_nodes": 32,
+        "state_graph_edges": 33,
+        "state_graph_resources": 1,
+        "state_graph_sequences": 1,
+        "oracle_checks": 1,
+        "oracle_confirmed": 0
+      },
+      "discovery": {
+        "novelty_enabled": true,
+        "novelty_mean": 0.522,
+        "novelty_high_ratio": 0.525,
+        "novelty_budget": 0.25,
+        "novelty_budget_met": true,
+        "novelty_corpus_size": 5047,
+        "novelty_known_payloads": 18,
+        "feedback_items": 3,
+        "feedback_guided_rounds": 1,
+        "deterministic_mutations_executed": 1,
+        "analysis_derived_payloads_executed": 7,
+        "reasoning_mode": "auto",
+        "reasoning_escalations": 0,
+        "reasoning_tier_counts": {
+          "cheap": 3
+        },
+        "state_graph_nodes": 32,
+        "state_graph_edges": 33,
+        "state_graph_resources": 1,
+        "state_graph_sequences": 1,
+        "oracle_checks": 1,
+        "oracle_confirmed": 0,
+        "oracle_by_type": {
+          "timing_blind_sqli": 1
+        },
+        "capabilities": {
+          "novelty_exploration": true,
+          "feedback_guided_mutation": true,
+          "stateful_session_graph": true,
+          "verification_oracles": true
+        }
+      },
+      "findings": [
+        {
+          "title": "SQL injection in product search q parameter",
+          "severity": "high",
+          "confidence": 0.95,
+          "category": "sqli",
+          "payload": "%27%20OR%20%271%27%3D%271--%20-",
+          "identity": "",
+          "evidence": "Status 200 length 26963 (baseline 30); response lists all products (Apple Juice id 1) confirming tautology bypass.",
+          "recommendation": "Use parameterized queries for search; suppress SQLite error details; validate/limit q input.",
+          "owasp_refs": [
+            "WSTG-v42-INPV-05",
+            "OWASP-Top10-2025-A05",
+            "CWE-89"
+          ],
+          "deterministic": false,
+          "occurrences": [
+            {
+              "title": "SQL injection in product search q parameter",
+              "payload": "%27%20OR%20%271%27%3D%271--%20-",
+              "evidence": "Status 200 length 26963 (baseline 30); response lists all products (Apple Juice id 1) confirming tautology bypass.",
+              "identity": "",
+              "severity": "high",
+              "confidence": 0.95,
+              "deterministic": false
+            }
+          ]
+        },
+        {
+          "title": "SQLite error disclosure via malformed search input",
+          "severity": "medium",
+          "confidence": 0.9,
+          "category": "sqli",
+          "payload": "'\">><marquee><img%20src=x%20onerror=confirm(1)></marquee>",
+          "identity": "",
+          "evidence": "Status 500 text/html; snippet: Error: SQLITE_ERROR: near \"\\\">><marquee><img src=x onerror=confirm(1)></marquee>\"\": syntax error.",
+          "recommendation": "Catch DB exceptions and return generic 400; use prepared statements to prevent syntax errors from user input.",
+          "owasp_refs": [
+            "WSTG-v42-ERRH-01",
+            "OWASP-Top10-2025-A02",
+            "CWE-209"
+          ],
+          "deterministic": false,
+          "occurrences": [
+            {
+              "title": "SQLite error disclosure via malformed search input",
+              "payload": "'\">><marquee><img%20src=x%20onerror=confirm(1)></marquee>",
+              "evidence": "Status 500 text/html; snippet: Error: SQLITE_ERROR: near \"\\\">><marquee><img src=x onerror=confirm(1)></marquee>\"\": syntax error.",
+              "identity": "",
+              "severity": "medium",
+              "confidence": 0.9,
+              "deterministic": false
+            },
+            {
+              "title": "Verbose SQL error leaks DB engine and Express version via ORDER BY injection",
+              "payload": "%27%20ORDER%20BY%201--%20-",
+              "evidence": "500 text/html: Error: SQLITE_ERROR: near \"ORDER\": syntax error OWASP Juice Shop (Express ^4.22.1)",
+              "identity": "",
+              "severity": "low",
+              "confidence": 0.85,
+              "deterministic": false
+            }
+          ]
+        }
+      ],
+      "benchmark": {
+        "target": "OWASP Juice Shop",
+        "juice_shop_version": "20.5.0",
+        "base_url": "http://127.0.0.1:3000"
+      },
+      "label": "Adaptive Depth & Discovery",
+      "description": "Builds on v4 with anomaly-escalated two-tier reasoning, feedback-guided mutation, known-corpus novelty scoring with an exploration budget, a stateful session graph and verification oracles beyond SSRF. All of it is automatic by default; no new flags are required.",
+      "changes": [
+        "Two-tier reasoning: cheap default pass; deep escalation only for ambiguous/unexplained anomalies without new confirmations (tracked per-call tier in telemetry)",
+        "Feedback-guided mutation loop: structured response-diff feedback (filter rejection/encoding/stripping/reflection/error echo) feeds targeted next-round mutations with parent lineage",
+        "Explicit novelty scoring (hashed char-trigram embedding distance vs SecLists/PayloadsAllTheThings corpus + structural syntax) with a default 25% high-novelty exploration budget",
+        "Seed-corpus evolution: query-value SecLists sampling ranks syntax-bearing payloads and prunes low-signal plain words while keeping SecLists as the baseline source",
+        "Stateful session graph: identities, endpoints, discovered resource IDs/URLs, feedback observations, findings and fixed-URL probe sequences recorded in hits/state_graph.json",
+        "Verification oracles beyond SSRF: multi-sample timing oracle for blind SQLi, DOM/static + optional browser XSS oracle, optional race/state and second-order observation oracles",
+        "Beginner-friendly defaults: every new layer is on automatically; --try-harder remains the single deep-run flag and --no-novelty/--no-oracles/--reasoning-tier are optional tuning only"
+      ]
+    }
+  ],
+  "generated_at": "2026-12-17T04:00:26.079557+00:00"
+}

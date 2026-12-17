@@ -1,0 +1,7758 @@
+#!/usr/bin/env python3
+"""Zipia (ffuf-ai alias) - smart fuzzing agent wrapper around ffuf.
+
+- Uses ffuf as the fuzzing engine (never modifies the ffuf binary).
+- Feeds AI-generated weird payloads into ffuf via `-input-cmd` and
+  `ffuf_ai_input.py`.
+- Uses OpenCode Go DeepSeek V4.1 Flash 1214 as the brain through `opencode run`.
+- Authenticates automatically (login form discovery, CSRF, cookies, tokens,
+  optional auto-registration) and performs differential authorization testing
+  across identities (IDOR/BOLA/BAC/privilege escalation).
+
+Use ONLY against systems you are explicitly authorized to test.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import hashlib
+import html as html_lib
+import json
+import math
+import os
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import quote, unquote, unquote_plus, urljoin, urlparse
+
+import requests
+
+from ffuf_ai_auth import (
+    Identity,
+    authenticate,
+    credential_fingerprint,
+    identity_credential_fingerprint,
+    identity_headers_for_ffuf,
+    merge_cookie_header,
+    new_session,
+    parse_forms,
+    register_identity,
+    verify_identity,
+)
+from ffuf_ai_brain import (
+    Brain,
+    BrainError,
+    DEFAULT_MODEL,
+    MAX_PROMPT_CHARS,
+    MODEL_DISPLAY_NAME,
+    free_model_candidates,
+    is_free_model,
+    list_opencode_models,
+    normalize_payloads,
+    resolve_model_choice,
+)
+from ffuf_ai_frameworks import (
+    API_BY_ID,
+    OWASP_BY_ID,
+    build_deep_focus,
+    build_focus_for_authz,
+    evaluate_framework_scan,
+    resolve_selection,
+    selection_active,
+)
+from ffuf_ai_wordlists import collect_wordlists, find_seclists_dir
+from ffuf_ai_discovery import (
+    NOVELTY_HIGH_THRESHOLD,
+    NoveltyScorer,
+    TIME_BASED_RE,
+    annotate_payloads,
+    assess_anomalies,
+    browser_xss_oracle,
+    build_novelty_scorer,
+    build_state_graph,
+    decide_escalation,
+    dom_xss_oracle,
+    ensure_exploration_budget,
+    extract_feedback,
+    feedback_for_brain,
+    generate_feedback_mutations,
+    novelty_summary,
+    race_oracle,
+    save_state_graph,
+    second_order_oracle,
+    synthetic_novel_payloads,
+    timing_oracle,
+)
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROVIDER_PATH = os.path.join(SCRIPT_DIR, "ffuf_ai_input.py")
+TOOL_VERSION = "2.4.0"
+
+SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+SQL_ERROR_RE = re.compile(
+    r"(SQL syntax|mysql_fetch|mysqli?_.*error|ORA-\d{5}|SQLITE_ERROR|SQLITE_[A-Z_]+|"
+    r"sqlite3?\.?[A-Za-z]*Error|syntax error at or near|syntax error|no such (column|table)|"
+    r"unrecognized token|quoted string not properly terminated|PostgreSQL.*ERROR|"
+    r"unclosed quotation mark|ODBC SQL|SQLSTATE\[|You have an error in your SQL syntax|"
+    r"SequelizeDatabaseError|SQLAlchemy|PrismaClient|Hibernate)",
+    re.I,
+)
+RCE_RE = re.compile(r"uid=\d+\([^)]+\)\s+gid=\d+\([^)]+\)")
+LFI_MARKERS = (
+    "root:x:0:0:",
+    "root:*:0:0:",
+    "daemon:x:1:1:",
+    "[fonts]",
+    "[extensions]",
+    "for 16-bit app support",
+)
+META_MARKERS = (
+    "ami-id",
+    "instance-id",
+    "computeMetadata",
+    "iam/security-credentials",
+    "AccessKeyId",
+    "subscriptionId",
+    "metadata.google.internal",
+)
+VOLATILE_KEYS = {
+    "createdat",
+    "updatedat",
+    "deletedat",
+    "timestamp",
+    "time",
+    "date",
+    "requestid",
+    "traceid",
+    "spanid",
+    "nonce",
+    "csrf",
+    "csrftoken",
+    "etag",
+    "lastloginip",
+    "last_login_ip",
+}
+DENIAL_RE = re.compile(
+    r'"?(success|status)"?\s*:\s*(false|"fail(ed)?"|"error")|invalid credentials|'
+    r'not found|unauthorized|forbidden|access denied|cannot get|permission denied',
+    re.I,
+)
+
+# High-precision deterministic content signals (never rely on the model to see these).
+PRIVATE_KEY_MARKER_RE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"
+    r"|BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY"
+    r"|PuTTY-User-Key-File-\d+:"
+    r"|-----BEGIN PGP PRIVATE KEY BLOCK-----"
+    r"|BEGIN PGP PRIVATE KEY BLOCK",
+    re.I,
+)
+PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"(?is)(-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"
+    r"|BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY"
+    r"|PuTTY-User-Key-File-\d+:"
+    r"|-----BEGIN PGP PRIVATE KEY BLOCK-----"
+    r"|BEGIN PGP PRIVATE KEY BLOCK)"
+    r".*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----"
+    r"|END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY"
+    r"|END PGP PRIVATE KEY BLOCK|$)"
+)
+_CRED_KEY_PATTERN = (
+    r"(?:AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID|AWS_SESSION_TOKEN|DATABASE_URL|DB_PASSWORD"
+    r"|DATABASE_PASSWORD|MYSQL_PASSWORD|POSTGRES_PASSWORD|REDIS_PASSWORD|SMTP_PASSWORD"
+    r"|MAIL_PASSWORD|SECRET_KEY|API_SECRET|API_KEY|APIKEY|ACCESS_TOKEN|AUTH_TOKEN"
+    r"|REFRESH_TOKEN|CLIENT_SECRET|JWT_SECRET|ENCRYPTION_KEY|PRIVATE_KEY(?:_BASE64)?"
+    r"|[A-Z][A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY))"
+)
+CREDENTIAL_JSON_RE = re.compile(
+    r'"(?P<key>apiKey|api_key|apikey|client_secret|clientSecret|aws_secret_access_key'
+    r'|aws_access_key_id|db_password|database_password|password|passwd|secret|secret_key'
+    r'|private_key|encryption_key|mail_password|smtp_password)"\s*:\s*"(?P<val>[^"\r\n]{4,})"',
+    re.I,
+)
+CREDENTIAL_JSON_REDACT_RE = re.compile(
+    r'("(?P<key>apiKey|api_key|apikey|client_secret|clientSecret|aws_secret_access_key'
+    r'|aws_access_key_id|db_password|database_password|password|passwd|secret|secret_key'
+    r'|private_key|encryption_key|mail_password|smtp_password)"\s*:\s*")[^"\r\n]*(")',
+    re.I,
+)
+CREDENTIAL_ENV_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<key>" + _CRED_KEY_PATTERN + r")\s*(?P<sep>[=:])\s*"
+    r"(?P<quote>['\"]?)(?P<val>[^\s'\"<>&,;]{4,})(?P=quote)"
+)
+CREDENTIAL_ENV_REDACT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<key>" + _CRED_KEY_PATTERN + r")\s*(?P<sep>[=:])\s*"
+    r"(?P<quote>['\"]?)(?P<val>[^\s'\"<>&,;]+)(?P=quote)"
+)
+CREDENTIAL_PLACEHOLDER_RE = re.compile(
+    r"^(?:\*+|x{3,}|<[^>]*>|\$\{[^}]*\}|%?\(?[^)]*\)?s|null|none|true|false|undefined|"
+    r"redacted|todo|changeme|change_me|change-me|example|placeholder|your[_-]?[a-z0-9_-]*)$",
+    re.I,
+)
+DETERMINISTIC_CONTENT_SIGNALS = {
+    "directory_listing_detected",
+    "private_key_material",
+    "sensitive_credential_material",
+    "possible_lfi_file_content",
+    "possible_command_injection_uid",
+    "possible_ssrf_metadata_response",
+    "possible_unescaped_xss_reflection",
+}
+BODY_CANARY_SIGNAL_PREFIXES = (
+    "sql_error_signature:",
+    "possible_template_math_eval_",
+)
+
+OWASP_REFERENCE_SOURCES = [
+    {"name": "OWASP WSTG v4.2 (stable) / v5.0 (dev)", "url": "https://github.com/OWASP/wstg"},
+    {"name": "OWASP Top 10 2025", "url": "https://owasp.org/Top10/2025/"},
+    {"name": "OWASP API Security Top 10 2023", "url": "https://github.com/OWASP/API-Security"},
+    {
+        "name": "OWASP API Security Testing Framework v2.0.2 (16 test cases)",
+        "url": "https://github.com/OWASP/www-project-api-security-testing-framework",
+    },
+    {"name": "OWASP Hunting 1.0.4 (65 vulnerability categories)", "url": "https://github.com/OWASP/OWASP-Hunting"},
+    {"name": "PayloadsAllTheThings", "url": "https://github.com/swisskyrepo/PayloadsAllTheThings"},
+    {"name": "PayloadBase (OWASP Top 10:2025, CWE-mapped)", "url": "https://github.com/ayodyadsr/PayloadBase"},
+]
+
+
+# ---------------------------------------------------------------------------
+# Request model
+# ---------------------------------------------------------------------------
+@dataclass
+class RequestTemplate:
+    url: str
+    method: str = "GET"
+    headers: List[Tuple[str, str]] = field(default_factory=list)
+    data: Optional[str] = None
+    keyword: str = "FUZZ"
+
+    def fuzz_in_url(self) -> bool:
+        return self.keyword in self.url
+
+
+def parse_raw_request(path: str) -> Tuple[str, str, List[Tuple[str, str]], Optional[str]]:
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        raw = fh.read()
+    raw = raw.replace("\r\n", "\n")
+    head, sep, body = raw.partition("\n\n")
+    lines = head.splitlines()
+    if not lines:
+        raise ValueError("empty raw request file")
+    parts = lines[0].split()
+    method = parts[0].upper()
+    target = parts[1] if len(parts) > 1 else "/"
+    headers: List[Tuple[str, str]] = []
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers.append((k.strip(), v.strip()))
+    return method, target, headers, (body if sep and body else None)
+
+
+def merge_cookie_strings(a: str, b: str) -> str:
+    cookies: Dict[str, str] = {}
+    for blob in (a, b):
+        if not blob:
+            continue
+        for part in blob.split(";"):
+            if "=" in part:
+                k, v = part.strip().split("=", 1)
+                cookies[k] = v
+    return "; ".join(f"{k}={v}" for k, v in cookies.items())
+
+
+def build_template(args: argparse.Namespace, require_keyword: bool = True) -> Tuple[RequestTemplate, str]:
+    # Raw --cookie/--user1-cookie is applied to the primary Identity in
+    # setup_identities (with cookie_override=True) so it never leaks to the
+    # secondary identity or duplicates template cookies.
+    base_cookie = ""
+    raw_headers: List[Tuple[str, str]] = []
+    raw_method = None
+    raw_data = None
+    url = getattr(args, "url", None)
+    request_file = getattr(args, "request", None)
+    if request_file:
+        raw_method, raw_target, raw_headers, raw_data = parse_raw_request(request_file)
+        if not url:
+            host = ""
+            for k, v in raw_headers:
+                if k.lower() == "host":
+                    host = v
+                    break
+            if not host:
+                raise SystemExit("--request has no Host header and --url was not provided")
+            proto = getattr(args, "request_proto", "https")
+            url = f"{proto}://{host}{raw_target if raw_target.startswith('/') else '/' + raw_target}"
+    if not url:
+        raise SystemExit("target URL is required (-u/--url or --request)")
+
+    headers: List[Tuple[str, str]] = []
+    for k, v in raw_headers:
+        lk = k.lower()
+        if lk == "content-length" or lk == "transfer-encoding":
+            continue
+        if lk == "cookie":
+            base_cookie = merge_cookie_strings(base_cookie, v)
+        else:
+            headers.append((k, v))
+    for h in getattr(args, "header", None) or []:
+        if ":" not in h:
+            raise SystemExit(f"invalid header (expected 'Name: Value'): {h}")
+        k, v = h.split(":", 1)
+        k, v = k.strip(), v.strip()
+        if k.lower() == "cookie":
+            base_cookie = merge_cookie_strings(base_cookie, v)
+            continue
+        # Replace existing header with same name (case-insensitive).
+        headers = [(hk, hv) for hk, hv in headers if hk.lower() != k.lower()]
+        headers.append((k, v))
+    method = (getattr(args, "method", None) or raw_method or "GET").upper()
+    data = getattr(args, "data", None) if getattr(args, "data", None) is not None else raw_data
+    tmpl = RequestTemplate(url=url, method=method, headers=headers, data=data, keyword="FUZZ")
+    locations = []
+    if "FUZZ" in tmpl.url:
+        locations.append("url")
+    if any("FUZZ" in v for _, v in tmpl.headers):
+        locations.append("header")
+    if tmpl.data and "FUZZ" in tmpl.data:
+        locations.append("body")
+    if not locations and require_keyword:
+        raise SystemExit(
+            "FUZZ keyword not found in target URL, headers, or body. "
+            "Example: -u 'https://target/search?q=FUZZ'"
+        )
+    return tmpl, base_cookie
+
+
+# ---------------------------------------------------------------------------
+# HTTP request helpers
+# ---------------------------------------------------------------------------
+def effective_headers(
+    tmpl: RequestTemplate, identity: Optional[Identity], base_cookie: str
+) -> List[Tuple[str, str]]:
+    out: List[Tuple[str, str]] = []
+    index: Dict[str, int] = {}
+
+    def set_h(name: str, value: str) -> None:
+        lname = name.lower()
+        if lname in index:
+            out[index[lname]] = (out[index[lname]][0], value)
+        else:
+            index[lname] = len(out)
+            out.append((name, value))
+
+    for k, v in tmpl.headers:
+        set_h(k, v)
+    if identity:
+        for k, v in identity.headers.items():
+            set_h(k, v)
+    cookie = merge_cookie_header(base_cookie, identity)
+    if cookie:
+        set_h("Cookie", cookie)
+    return out
+
+
+def perform_request(
+    tmpl: RequestTemplate,
+    identity: Optional[Identity],
+    base_cookie: str,
+    payload: str,
+    timeout: int = 10,
+    verify_tls: bool = True,
+    result_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    keyword = tmpl.keyword
+    url = result_url if result_url else tmpl.url.replace(keyword, payload)
+    headers = {
+        k: v.replace(keyword, payload)
+        for k, v in effective_headers(tmpl, identity, base_cookie)
+    }
+    data = tmpl.data.replace(keyword, payload) if tmpl.data is not None else None
+    try:
+        resp = requests.request(
+            tmpl.method,
+            url,
+            headers=headers,
+            data=data,
+            timeout=timeout,
+            allow_redirects=False,
+            verify=verify_tls,
+        )
+    except requests.RequestException as exc:
+        return {
+            "status": 0,
+            "length": 0,
+            "words": 0,
+            "lines": 0,
+            "content_type": "",
+            "location": "",
+            "headers": {},
+            "body": "",
+            "error": str(exc)[:300],
+        }
+    content = resp.content or b""
+    body = resp.text if resp.text is not None else content.decode("utf-8", "replace")
+    return {
+        "status": resp.status_code,
+        "length": len(content),
+        "words": len(content.split()),
+        "lines": content.count(b"\n") + (0 if content.endswith(b"\n") or not content else 1),
+        "content_type": resp.headers.get("content-type", ""),
+        "location": resp.headers.get("location", ""),
+        "headers": {k.lower(): v for k, v in resp.headers.items()},
+        "body": body,
+        "error": "",
+    }
+
+
+def fetch_url_with_identity(
+    url: str,
+    identity: Optional[Identity],
+    base_cookie: str,
+    timeout: int = 10,
+    verify_tls: bool = True,
+    method: str = "GET",
+    data: Optional[str] = None,
+) -> Dict[str, Any]:
+    headers: Dict[str, str] = {}
+    if identity:
+        headers.update(identity.headers)
+    cookie = merge_cookie_header(base_cookie, identity)
+    if cookie:
+        headers["Cookie"] = cookie
+    try:
+        resp = requests.request(
+            method,
+            url,
+            headers=headers,
+            data=data,
+            timeout=timeout,
+            allow_redirects=False,
+            verify=verify_tls,
+        )
+    except requests.RequestException as exc:
+        return {"status": 0, "length": 0, "body": "", "error": str(exc)[:300], "headers": {}, "location": ""}
+    body = resp.text if resp.text is not None else (resp.content or b"").decode("utf-8", "replace")
+    return {
+        "status": resp.status_code,
+        "length": len(resp.content or b""),
+        "body": body,
+        "error": "",
+        "headers": {k.lower(): v for k, v in resp.headers.items()},
+        "location": resp.headers.get("location", ""),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Response normalization / canaries / false-positive guards
+# ---------------------------------------------------------------------------
+VOLATILE_VALUE_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b|"
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|"
+    r"\b[0-9a-f]{24,}\b",
+    re.I,
+)
+
+
+def _replace_payload_tokens(text: str, payloads: Iterable[str]) -> str:
+    variants: List[str] = []
+    for p in payloads:
+        if not p:
+            continue
+        variants.append(p)
+        u = unquote(p)
+        if u != p:
+            variants.append(u)
+        u2 = unquote_plus(u)
+        if u2 not in variants:
+            variants.append(u2)
+    for v in sorted(set(variants), key=len, reverse=True):
+        if len(v) >= 2:
+            text = text.replace(v, "«P»")
+    return text
+
+
+def _clean_json(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in sorted(obj.items()):
+            if str(k).lower() in VOLATILE_KEYS:
+                continue
+            out[k] = _clean_json(v)
+        return out
+    if isinstance(obj, list):
+        return [_clean_json(v) for v in obj]
+    if isinstance(obj, str):
+        s = VOLATILE_VALUE_RE.sub("«V»", obj)
+        s = re.sub(r"\s+", " ", s).strip()
+        return s
+    return obj
+
+
+def canonicalize_body(body: str, payloads: Optional[Iterable[str]] = None) -> str:
+    """Normalize volatile noise and echoed payloads before comparing responses."""
+    if not body:
+        return ""
+    tokens = list(payloads or []) + ["__ffufai_baseline__"]
+    text = _replace_payload_tokens(body, tokens)
+    stripped = text.lstrip()
+    if stripped[:1] in ("{", "["):
+        try:
+            parsed = json.loads(text)
+            return json.dumps(_clean_json(parsed), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            pass
+    text = VOLATILE_VALUE_RE.sub("«V»", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def body_hash(norm_body: str) -> str:
+    return hashlib.sha1(norm_body.encode("utf-8", "replace")).hexdigest()
+
+
+def _json_shape(obj: Any, depth: int = 0) -> Any:
+    """Small structural fingerprint for JSON values (ignores data values)."""
+    if depth > 3:
+        return "..."
+    if isinstance(obj, dict):
+        return {str(k): _json_shape(v, depth + 1) for k, v in sorted(obj.items())[:24]}
+    if isinstance(obj, list):
+        return {"list": _json_shape(obj[0], depth + 1) if obj else "empty"}
+    return type(obj).__name__
+
+
+def response_shape_signature(body: str, content_type: str = "") -> str:
+    """Coarse response shape used to collapse repetitive soft-diff hits.
+
+    JSON responses that share the same schema/type signature (for example a
+    search endpoint returning matching products for different benign query
+    strings) should not each consume an LLM analysis slot. Non-JSON responses
+    return an empty signature so they keep their full-body hash behaviour.
+    """
+    ct = (content_type or "").lower()
+    stripped = (body or "").lstrip()
+    if "json" not in ct and not stripped.startswith(("{", "[")):
+        return ""
+    try:
+        parsed = json.loads(body)
+    except Exception:
+        return ""
+    shape = _json_shape(parsed)
+    try:
+        return "json:" + json.dumps(shape, sort_keys=True, ensure_ascii=False, separators=(",", ":"))[:400]
+    except Exception:
+        return "json"
+
+
+STYLE_SCRIPT_RE = re.compile(r"<(style|script|noscript)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+TAG_RE = re.compile(r"<[^>]+>")
+
+
+def redact_sensitive_text(text: Any) -> Any:
+    """Redact private key blocks and secret assignments while preserving key markers."""
+    if not isinstance(text, str) or not text:
+        return text
+    out = PRIVATE_KEY_BLOCK_RE.sub(
+        lambda m: f"{m.group(1)} [REDACTED PRIVATE KEY MATERIAL]", text
+    )
+    out = CREDENTIAL_JSON_REDACT_RE.sub(
+        lambda m: f'{m.group(1)}***{m.group(3)}', out
+    )
+    out = CREDENTIAL_ENV_REDACT_RE.sub(
+        lambda m: f"{m.group('key')}{m.group('sep')}{m.group('quote')}***{m.group('quote')}",
+        out,
+    )
+    return out
+
+
+def clean_body_snippet(body: str, limit: int = 300) -> str:
+    """Turn HTML error pages into readable snippets (no CSS/JS junk), keep JSON compact."""
+    if not body:
+        return ""
+    body = str(redact_sensitive_text(body))
+    text = STYLE_SCRIPT_RE.sub(" ", body)
+    if "<" in text and ">" in text and not text.lstrip().startswith(("{", "[")):
+        text = TAG_RE.sub(" ", text)
+        text = html_lib.unescape(text)
+    text = str(redact_sensitive_text(text))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
+def redacted_snippet_around(body: str, marker: str, limit: int = 240) -> str:
+    """Return a redacted snippet around a marker, never dumping raw secret bytes."""
+    if not body:
+        return ""
+    cleaned = clean_body_snippet(body, max(limit * 4, 800))
+    if marker:
+        idx = cleaned.lower().find(marker.lower())
+        if idx >= 0:
+            start = max(0, idx - 80)
+            return cleaned[start:start + limit].strip()
+    return cleaned[:limit]
+
+
+def detect_directory_listing_marker(body: str) -> Optional[str]:
+    """Detect an HTML directory index listing; ignore baseline-like SPA shells."""
+    if not body:
+        return None
+    low = body.lower()
+    if "index of /" not in low:
+        return None
+    title_m = re.search(r"<title[^>]*>\s*(index of\s*/[^<]*)</title>", body, re.I)
+    h1_m = re.search(r"<h1[^>]*>\s*(index of\s*/[^<]*)</h1>", body, re.I)
+    dir_links = re.findall(r'<a\s+[^>]*href\s*=\s*["\']([^"\']*/)["\']', low)
+    has_parent = bool(
+        re.search(r'href\s*=\s*["\'](?:\.\./|/)["\']|parent directory|\[to parent directory\]', low)
+    )
+    listing_markers = bool(re.search(r"<(?:pre|hr)\b", low))
+    spa_shell = bool(
+        re.search(r"<div[^>]+id\s*=\s*[\"'](?:root|app)[\"']|__next_data__|ng-app", low)
+    )
+    if spa_shell and not (has_parent and listing_markers and dir_links):
+        return None
+    if (title_m or h1_m) and (not spa_shell or dir_links or has_parent or listing_markers):
+        return (title_m or h1_m).group(1).strip()[:120]
+    if has_parent and dir_links:
+        return "Index of /"
+    return None
+
+
+def extract_signal_markers(body: str) -> Dict[str, str]:
+    """Extract marker-only labels for deterministic content signals (no secret values)."""
+    markers: Dict[str, str] = {}
+    if not body:
+        return markers
+    dir_marker = detect_directory_listing_marker(body)
+    if dir_marker:
+        markers["directory_listing_detected"] = dir_marker
+    key_m = PRIVATE_KEY_MARKER_RE.search(body)
+    if key_m:
+        markers["private_key_material"] = key_m.group(0)[:120]
+    cred_marker = ""
+    for m in CREDENTIAL_JSON_RE.finditer(body):
+        val = m.group("val")
+        if CREDENTIAL_PLACEHOLDER_RE.match(val.strip()):
+            continue
+        cred_marker = f'"{m.group("key")}":'
+        break
+    if not cred_marker:
+        for m in CREDENTIAL_ENV_RE.finditer(body):
+            val = m.group("val")
+            if CREDENTIAL_PLACEHOLDER_RE.match(val.strip()):
+                continue
+            cred_marker = f"{m.group('key')}{m.group('sep')}"
+            break
+    if cred_marker:
+        markers["sensitive_credential_material"] = cred_marker
+    return markers
+
+
+def _brief_json_error(obj: Any) -> str:
+    if isinstance(obj, dict):
+        for key in ("message", "detail", "error", "reason"):
+            if key in obj:
+                val = obj[key]
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+                if isinstance(val, (dict, list)):
+                    nested = _brief_json_error(val)
+                    if nested:
+                        return nested
+    elif isinstance(obj, list):
+        for item in obj[:3]:
+            nested = _brief_json_error(item)
+            if nested:
+                return nested
+    return ""
+
+
+def sanitize_error_message(message: Any, limit: int = 400) -> str:
+    """Cap and redact report error entries; strip raw provider NDJSON/verbose noise."""
+    text = str(message if message is not None else "")
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text.strip())
+        if isinstance(parsed, dict):
+            brief = _brief_json_error(parsed)
+            if brief:
+                text = brief
+    except Exception:
+        pass
+    cleaned_lines: List[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith(("{", "[")):
+            try:
+                json.loads(s)
+                if any(
+                    tok in s
+                    for tok in ('"type"', '"role"', '"choices"', '"delta"', '"usage"', '"content"')
+                ):
+                    continue
+            except Exception:
+                if s.startswith("{"):
+                    continue
+        m_json = re.search(r"\{.*\}", s)
+        if m_json:
+            try:
+                obj = json.loads(m_json.group(0))
+                brief = _brief_json_error(obj)
+                replacement = f" {brief} " if brief else " "
+                s = (s[: m_json.start()] + replacement + s[m_json.end():]).strip()
+            except Exception:
+                pass
+        s = re.sub(
+            r'\{\s*"(?:type|role|choices|delta|usage|content)"\s*:.*',
+            " ",
+            s,
+        )
+        if s.strip():
+            cleaned_lines.append(s.strip())
+    out = " | ".join(cleaned_lines) if cleaned_lines else text
+    out = redact_secret_values(out)
+    out = re.sub(
+        r"(?i)(authorization|proxy-authorization)\s*[:=]\s*(?:(?:bearer|basic)\s+)?\S+",
+        r"\1: ***",
+        out,
+    )
+    out = re.sub(
+        r"(?i)(set-cookie|cookie)\s*[:=]\s*.*?(?=\s+\|\s+|$)",
+        r"\1: ***",
+        out,
+    )
+    out = re.sub(
+        r"(?i)\b(password2?|passwd|pass|secret|client_secret|api[_-]?key|access_token|refresh_token|token)\b(\s*[:=]\s*)([^\s,;]+)",
+        r"\1\2***",
+        out,
+    )
+    out = re.sub(r"\s+", " ", out).strip()
+    if len(out) > limit:
+        out = out[: max(1, limit - 1)].rstrip() + "…"
+    return out
+
+
+def response_is_denied(status: int, body: str) -> bool:
+    if status in (401, 403, 404, 405, 410):
+        return True
+    if status == 0 or status >= 500:
+        return True
+    return bool(DENIAL_RE.search(body or ""))
+
+
+def token_jaccard(a: str, b: str) -> float:
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    ta = set(re.findall(r"[a-zA-Z0-9_.:-]+", a.lower()))
+    tb = set(re.findall(r"[a-zA-Z0-9_.:-]+", b.lower()))
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / len(ta | tb)
+
+
+def probe_baseline(
+    tmpl: RequestTemplate,
+    identity: Optional[Identity],
+    base_cookie: str,
+    timeout: int,
+    verify_tls: bool,
+) -> Dict[str, Any]:
+    t_probe = time.perf_counter()
+    res = perform_request(
+        tmpl,
+        identity,
+        base_cookie,
+        "__ffufai_baseline__",
+        timeout=timeout,
+        verify_tls=verify_tls,
+    )
+    probe_ms = round((time.perf_counter() - t_probe) * 1000.0, 2)
+    norm = canonicalize_body(res["body"], ["__ffufai_baseline__"])
+    headers = res.get("headers") or {}
+    observations: List[str] = []
+    if headers:
+        if "x-content-type-options" not in headers:
+            observations.append("missing X-Content-Type-Options header")
+        if "x-frame-options" not in headers:
+            observations.append("missing X-Frame-Options header")
+        if "content-security-policy" not in headers:
+            observations.append("missing Content-Security-Policy header")
+        if tmpl.url.startswith("https://") and "strict-transport-security" not in headers:
+            observations.append("missing Strict-Transport-Security header")
+        server = headers.get("server", "")
+        if any(ch.isdigit() for ch in server) or "x-powered-by" in headers:
+            observations.append(f"technology/version disclosure via headers ({server or 'X-Powered-By'})")
+        set_cookie = headers.get("set-cookie", "")
+        if set_cookie:
+            low_sc = set_cookie.lower()
+            missing = [flag for flag, token in (("HttpOnly", "httponly"), ("Secure", "secure"), ("SameSite", "samesite")) if token not in low_sc]
+            if missing:
+                observations.append("session cookie missing flags: " + ", ".join(missing))
+    return {
+        "status": res["status"],
+        "length": res["length"],
+        "words": res["words"],
+        "lines": res["lines"],
+        "content_type": res["content_type"],
+        "location": res["location"],
+        "snippet": clean_body_snippet(res["body"], 240),
+        "norm_body": norm,
+        "norm_hash": body_hash(norm),
+        "shape_signature": response_shape_signature(res["body"], res["content_type"]),
+        "duration_ms": probe_ms,
+        "headers_selected": {
+            k: headers.get(k)
+            for k in ("server", "x-powered-by", "content-type", "cache-control", "x-content-type-options", "x-frame-options", "content-security-policy")
+            if k in headers
+        },
+        "observations": observations,
+        "error": res.get("error", ""),
+    }
+
+
+def _decoded_variants(payload: str) -> str:
+    cur = payload
+    for _ in range(2):
+        cur = unquote_plus(unquote(cur))
+    return cur
+
+
+def canary_signals(
+    payload: str,
+    body: str,
+    headers: Optional[Dict[str, str]] = None,
+    location: str = "",
+    target_url: str = "",
+) -> List[str]:
+    if not body and not location and not headers:
+        return []
+    signals: List[str] = []
+    decoded = _decoded_variants(payload)
+    decoded_low = decoded.lower()
+    low_body = (body or "").lower()
+    # Arithmetic/template evaluation canaries: the expected product must be computed
+    # from arithmetic in the payload, must not already appear literally in the
+    # payload (raw or decoded), and must be observable beyond payload reflection.
+    for m in re.finditer(r"(\d+)\s*\*\s*'?(\d+)'?", decoded):
+        try:
+            product = str(int(m.group(1)) * int(m.group(2)))
+        except Exception:
+            continue
+        if len(product) < 2 or product in decoded or product in payload:
+            continue
+        body_wo_reflection = body or ""
+        for form in (decoded, payload, quote(decoded), quote(payload), quote(decoded, safe="")):
+            if form:
+                body_wo_reflection = body_wo_reflection.replace(form, "")
+        if re.search(rf"(?<!\d){re.escape(product)}(?!\d)", body_wo_reflection):
+            signals.append(f"possible_template_math_eval_{product}")
+            break
+    # Traversal / local file read.
+    if any(m in (body or "") for m in LFI_MARKERS) and any(
+        t in decoded_low for t in ("..", "/etc/passwd", "etc/passwd", "/proc/self", "win.ini")
+    ):
+        signals.append("possible_lfi_file_content")
+    # SQL errors.
+    m = SQL_ERROR_RE.search(body or "")
+    if m:
+        signals.append(f"sql_error_signature:{m.group(0)[:60]}")
+    # Command execution.
+    if RCE_RE.search(body or "") and any(t in decoded for t in ("id", "whoami", ";", "|", "$(", "`")):
+        signals.append("possible_command_injection_uid")
+    # Unescaped HTML/JS reflection: require the payload itself (or a dangerous
+    # marker plus distinctive payload context) raw in the body, not just any
+    # benign page <script> tag.
+    xss_markers = ("<script", "onerror=", "onload=", "<svg", "javascript:", '"><img', "'><img")
+    if any(marker in decoded_low for marker in xss_markers):
+        raw_reflected = bool(decoded.strip()) and decoded.strip().lower() in low_body
+        if not raw_reflected:
+            for marker in xss_markers:
+                idx = decoded_low.find(marker)
+                if idx < 0 or marker not in low_body:
+                    continue
+                snippet = decoded_low[max(0, idx - 4): idx + len(marker) + 16]
+                if len(snippet) >= len(marker) + 4 and snippet in low_body:
+                    raw_reflected = True
+                    break
+        if raw_reflected:
+            signals.append("possible_unescaped_xss_reflection")
+    # SSRF metadata indicators.
+    if any(t in decoded_low for t in ("169.254.169.254", "metadata", "127.0.0.1", "localhost", "localtest.me")) and any(
+        m.lower() in low_body for m in META_MARKERS
+    ):
+        signals.append("possible_ssrf_metadata_response")
+    # Open redirect / CRLF response header effects.
+    loc = location or ""
+    if loc and any(t in loc for t in ("http://", "https://", "//")) and (
+        payload in loc or unquote(payload) in loc
+    ):
+        signals.append("possible_open_redirect_location")
+    if headers:
+        if headers.get("x-ffufai-canary") or headers.get("x-ffufai-injected"):
+            signals.append("possible_crlf_header_injection")
+    # High-precision deterministic content signals.
+    if detect_directory_listing_marker(body):
+        signals.append("directory_listing_detected")
+    if body and PRIVATE_KEY_MARKER_RE.search(body):
+        signals.append("private_key_material")
+    if body:
+        for m in CREDENTIAL_JSON_RE.finditer(body):
+            if not CREDENTIAL_PLACEHOLDER_RE.match(m.group("val").strip()):
+                signals.append("sensitive_credential_material")
+                break
+        else:
+            for m in CREDENTIAL_ENV_RE.finditer(body):
+                if not CREDENTIAL_PLACEHOLDER_RE.match(m.group("val").strip()):
+                    signals.append("sensitive_credential_material")
+                    break
+    return signals
+
+
+def ffuf_result_score(entry: Dict[str, Any], baseline: Dict[str, Any]) -> float:
+    if entry.get("baseline_like") and not entry.get("signals"):
+        return 0.0
+    score = 0.0
+    if entry["status"] != baseline.get("status"):
+        score += 40
+    base_len = baseline.get("length", 0) or 0
+    delta = entry["length"] - base_len
+    if delta != 0:
+        # Log-scaled so a large data disclosure outranks a small benign subset diff
+        # without letting one huge response dominate signal-bearing hits.
+        score += min(60.0, 10.0 * math.log10(1 + abs(delta)))
+    if entry.get("signals"):
+        score += 80 * len(entry["signals"])
+    if entry.get("reflected") and not entry.get("signals"):
+        score += 10
+    return score
+
+
+# ---------------------------------------------------------------------------
+# ffuf execution (fast bash-builtin input provider + concurrent enrichment)
+# ---------------------------------------------------------------------------
+def provider_script_path() -> str:
+    """Return a runnable path to ffuf_ai_input.py (also works from the single-file zipapp)."""
+    if os.path.exists(PROVIDER_PATH):
+        return PROVIDER_PATH
+    try:
+        import zipfile
+        zip_path = os.path.abspath(sys.argv[0])
+        with zipfile.ZipFile(zip_path) as zf:
+            data = zf.read("ffuf_ai_input.py")
+        cache_dir = os.path.expanduser("~/.cache/ffuf-ai")
+        os.makedirs(cache_dir, exist_ok=True)
+        out = os.path.join(cache_dir, "ffuf_ai_input.py")
+        if not os.path.exists(out) or open(out, "rb").read() != data:
+            with open(out, "wb") as fh:
+                fh.write(data)
+        return out
+    except Exception:
+        return PROVIDER_PATH
+
+
+def build_ffuf_cmd(
+    args: argparse.Namespace,
+    tmpl: RequestTemplate,
+    headers: List[Tuple[str, str]],
+    plan_path: str,
+    plan_len: int,
+    payload_dir: Optional[str] = None,
+) -> List[str]:
+    provider = getattr(args, "input_provider", "fast")
+    if provider == "python" or not payload_dir:
+        input_cmd = (
+            f"{shlex.quote(sys.executable)} {shlex.quote(provider_script_path())} "
+            f"--plan {shlex.quote(plan_path)} --num $FFUF_NUM"
+        )
+    else:
+        # Pure shell builtins + one file read: no Python process per payload.
+        input_cmd = f"IFS= read -r p < {shlex.quote(payload_dir)}/$FFUF_NUM; printf %s \"$p\""
+    cmd = [
+        "ffuf",
+        "-u",
+        tmpl.url,
+        "-X",
+        tmpl.method,
+        "-input-cmd",
+        input_cmd,
+        "-input-num",
+        str(plan_len),
+        "-input-shell",
+        "/bin/sh",
+        "-json",
+        "-s",
+        "-noninteractive",
+        "-mc",
+        "all",
+        "-t",
+        str(args.threads),
+        "-timeout",
+        str(args.timeout),
+    ]
+    if args.rate:
+        cmd += ["-rate", str(args.rate)]
+    for k, v in headers:
+        cmd += ["-H", f"{k}: {v}"]
+    if tmpl.data is not None:
+        cmd += ["-d", tmpl.data]
+    if args.insecure:
+        cmd += ["-k"]
+    if args.ffuf_arg:
+        cmd += list(args.ffuf_arg)
+    return cmd
+
+
+def redact_cmd(cmd: List[str]) -> List[str]:
+    out: List[str] = []
+    sensitive_header_bits = ("authorization", "cookie", "api-key", "token", "secret", "session")
+    i = 0
+    while i < len(cmd):
+        tok = cmd[i]
+        if tok == "-H" and i + 1 < len(cmd):
+            h = cmd[i + 1]
+            if ":" in h:
+                name, _ = h.split(":", 1)
+                lname = name.strip().lower()
+                if lname in ("proxy-authorization",) or any(bit in lname for bit in sensitive_header_bits):
+                    h = f"{name}: ***"
+            out += ["-H", h]
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def decode_ffuf_payload(event: Dict[str, Any], keyword: str = "FUZZ") -> str:
+    inp = event.get("input") or {}
+    val = inp.get(keyword)
+    if val is None:
+        for k, v in inp.items():
+            if k != "FFUFHASH":
+                val = v
+                break
+    if val is None:
+        return ""
+    try:
+        return base64.b64decode(val).decode("utf-8", "replace")
+    except Exception:
+        return str(val)
+
+
+def parse_ffuf_stdout(stdout: str, payloads: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+    by_payload = {p["payload"]: p for p in payloads}
+    results: List[Dict[str, Any]] = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        if "status" not in ev:
+            continue
+        payload = decode_ffuf_payload(ev)
+        meta = by_payload.get(payload)
+        if meta is None:
+            pos = ev.get("position")
+            if isinstance(pos, int) and 1 <= pos <= len(payloads):
+                meta = payloads[pos - 1]
+                payload = meta["payload"]
+            else:
+                meta = {"payload": payload, "category": "unknown", "technique": "", "rationale": ""}
+        results.append(
+            {
+                "payload": payload,
+                "meta": meta,
+                "position": ev.get("position"),
+                "status": int(ev.get("status") or 0),
+                "length": int(ev.get("length") or 0),
+                "words": int(ev.get("words") or 0),
+                "lines": int(ev.get("lines") or 0),
+                "content_type": ev.get("content-type") or ev.get("content_type") or "",
+                "location": ev.get("redirectlocation") or "",
+                "duration": ev.get("duration") or 0,
+                "url": ev.get("url") or "",
+            }
+        )
+    return results
+
+
+def _ensure_subdir(out_dir: str, name: str) -> str:
+    path = os.path.join(out_dir, name)
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def run_ffuf_once(
+    args: argparse.Namespace,
+    tmpl: RequestTemplate,
+    identity: Optional[Identity],
+    base_cookie: str,
+    out_dir: str,
+    label: str,
+    payloads: List[Dict[str, str]],
+) -> Tuple[List[Dict[str, Any]], float]:
+    plans_dir = _ensure_subdir(out_dir, "plans")
+    raw_dir = _ensure_subdir(out_dir, "raw")
+    plan_path = os.path.join(plans_dir, f"plan_{label}.json")
+    with open(plan_path, "w", encoding="utf-8") as fh:
+        json.dump(payloads, fh, ensure_ascii=False, indent=2)
+    payload_dir = os.path.join(plans_dir, f"payloads_{label}")
+    os.makedirs(payload_dir, mode=0o700, exist_ok=True)
+    for idx, item in enumerate(payloads):
+        with open(os.path.join(payload_dir, str(idx)), "wb") as fh:
+            fh.write(item["payload"].encode("utf-8", "replace"))
+    headers = effective_headers(tmpl, identity, base_cookie)
+    cmd = build_ffuf_cmd(args, tmpl, headers, plan_path, len(payloads), payload_dir=payload_dir)
+    with open(os.path.join(raw_dir, f"ffuf_command_{label}.json"), "w", encoding="utf-8") as fh:
+        json.dump(redact_cmd(cmd), fh, indent=2)
+    if args.verbose:
+        print(f"[ffuf] running {len(payloads)} AI payloads ({label})", file=sys.stderr)
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=max(180, len(payloads) * max(args.timeout, 2) + 120),
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"ffuf timed out on {label}")
+    elapsed = time.monotonic() - started
+    with open(os.path.join(raw_dir, f"ffuf_stdout_{label}.jsonl"), "w", encoding="utf-8") as fh:
+        fh.write(proc.stdout)
+    with open(os.path.join(raw_dir, f"ffuf_stderr_{label}.log"), "w", encoding="utf-8") as fh:
+        fh.write(proc.stderr)
+    results = parse_ffuf_stdout(proc.stdout, payloads)
+    if not results and proc.returncode != 0:
+        raise RuntimeError(
+            f"ffuf failed on {label} (rc={proc.returncode}): {proc.stderr[-500:] or proc.stdout[-500:]}"
+        )
+    return results, elapsed
+
+
+# ---------------------------------------------------------------------------
+# SSRF OAST testing via interactsh-client
+# ---------------------------------------------------------------------------
+OAST_HOST_RE = re.compile(
+    r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$",
+    re.I,
+)
+OAST_STATUS_LEGEND = {
+    "completed": "client registered, OAST probes sent and at least one callback matched a probe nonce",
+    "no_callbacks": "client registered and OAST probes sent, but no callback matched a probe nonce within timeout (not confirmed)",
+    "unavailable": "interactsh-client binary was not found; SSRF OAST testing did not run",
+    "failed": "client startup/registration, token resolution, or ffuf probe execution failed; no SSRF finding claimed",
+    "skipped": "OAST phase skipped (e.g. --dry-run or unreachable target baseline)",
+}
+OAST_SELF_PROTOCOLS = {"self", "register", "registration", "heartbeat", "update", "log"}
+
+
+def redact_oast_text(text: Any, secrets_values: Optional[Iterable[str]] = None) -> Any:
+    """Redact OAST tokens/secrets and token-bearing CLI args from arbitrary text."""
+    if not isinstance(text, str):
+        return text
+    secs = [str(s) for s in (secrets_values or []) if s]
+    out = redact_secret_values(text, secs)
+    for sec in secs:
+        out = out.replace(sec, "***")
+    out = re.sub(r"(?i)((?:-t|--token|-token|--oast-token|--interactsh-token)\s+)(\S+)", r"\1***", out)
+    out = re.sub(
+        r"(?i)((?:[\"']?(?:token|api[_-]?key|auth[_-]?token)[\"']?\s*[:=]\s*[\"']?))[^\s,;\"'}]+",
+        r"\1***",
+        out,
+    )
+    return out
+
+
+def _oast_extract_domain(payload_path: str) -> Optional[str]:
+    """Read the registered interactsh payload/domain from payload.txt."""
+    try:
+        with open(payload_path, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read()
+    except OSError:
+        return None
+    for raw_line in content.splitlines():
+        line = raw_line.strip().strip("\"'")
+        if not line or line.startswith(("{", "[")):
+            continue
+        candidate = line
+        if "://" in candidate:
+            try:
+                parsed = urlparse(candidate)
+                candidate = parsed.hostname or ""
+            except Exception:
+                continue
+        else:
+            candidate = candidate.split("/", 1)[0]
+            if "@" in candidate:
+                candidate = candidate.rsplit("@", 1)[1]
+            if candidate.count(":") == 1:
+                candidate = candidate.split(":", 1)[0]
+        candidate = candidate.strip().strip("[]()").strip(".").lower()
+        if candidate.startswith("*."):
+            candidate = candidate[2:]
+        if OAST_HOST_RE.match(candidate):
+            return candidate
+    return None
+
+
+def _read_oast_interactions(path: str) -> List[Dict[str, Any]]:
+    records: List[Dict[str, Any]] = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(obj, dict):
+                    records.append(obj)
+    except OSError:
+        pass
+    return records
+
+
+def correlate_oast_interactions(
+    interactions: Iterable[Any],
+    probes: Iterable[Dict[str, Any]],
+    secrets_values: Optional[Iterable[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Correlate interactsh interactions to probes strictly by unique nonce.
+
+    Returns deterministic matched-interaction entries, deduped by
+    (nonce, protocol, unique-id/full-id). Non-matching and self interactions are
+    ignored. Raw snippets are redacted and truncated.
+    """
+    probe_list: List[Tuple[str, str]] = []
+    for probe in probes or []:
+        if not isinstance(probe, dict):
+            continue
+        nonce = str(probe.get("nonce") or "").strip().lower()
+        if not nonce:
+            continue
+        probe_list.append((nonce, str(probe.get("payload") or "")))
+    if not probe_list:
+        return []
+
+    matched: List[Dict[str, Any]] = []
+    seen: set = set()
+    secs = [str(s) for s in (secrets_values or []) if s]
+    for raw_rec in interactions or []:
+        rec: Any = raw_rec
+        if isinstance(rec, str):
+            try:
+                rec = json.loads(rec)
+            except Exception:
+                continue
+        if not isinstance(rec, dict):
+            continue
+        try:
+            blob = json.dumps(rec, ensure_ascii=False, sort_keys=True, default=str)
+        except Exception:
+            blob = str(rec)
+        blob_low = blob.lower()
+        matched_nonce = None
+        matched_payload = ""
+        for nonce, payload in probe_list:
+            if nonce in blob_low:
+                matched_nonce = nonce
+                matched_payload = payload
+                break
+        if not matched_nonce:
+            continue
+        protocol_raw = (
+            rec.get("protocol")
+            or rec.get("type")
+            or rec.get("interaction-type")
+            or rec.get("interaction_type")
+            or ""
+        )
+        protocol = str(protocol_raw).strip().lower()
+        itype = str(rec.get("interaction-type") or rec.get("interaction_type") or "").strip().lower()
+        if rec.get("self") is True or protocol in OAST_SELF_PROTOCOLS or itype in OAST_SELF_PROTOCOLS:
+            continue
+        interaction_keys = (
+            "raw-request",
+            "raw-response",
+            "raw_request",
+            "raw_response",
+            "unique-id",
+            "full-id",
+            "unique_id",
+            "full_id",
+            "remote-address",
+            "remote_address",
+        )
+        if not protocol and not any(rec.get(k) for k in interaction_keys):
+            continue
+        unique_id = str(
+            rec.get("unique-id") or rec.get("unique_id") or rec.get("uniqueId") or rec.get("id") or ""
+        ).strip()
+        full_id = str(rec.get("full-id") or rec.get("full_id") or rec.get("fullId") or "").strip()
+        dedupe_id = unique_id or full_id or hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()[:16]
+        key = (matched_nonce, protocol or "unknown", dedupe_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        remote_address = str(
+            rec.get("remote-address")
+            or rec.get("remote_address")
+            or rec.get("remoteAddress")
+            or ""
+        )
+        timestamp = str(rec.get("timestamp") or rec.get("time") or rec.get("created_at") or "")
+        raw_parts: List[str] = []
+        for k in (
+            "raw-request",
+            "raw_request",
+            "raw-response",
+            "raw_response",
+        ):
+            val = rec.get(k)
+            if val:
+                raw_parts.append(str(val))
+        if raw_parts:
+            raw_snippet = "\n".join(raw_parts)
+        else:
+            raw_snippet = json.dumps(rec, ensure_ascii=False, sort_keys=True, default=str)
+        raw_snippet = str(redact_oast_text(raw_snippet, secs))[:600]
+        matched.append(
+            {
+                "nonce": matched_nonce,
+                "probe_payload": str(redact_oast_text(matched_payload, secs))[:500],
+                "protocol": protocol or "unknown",
+                "remote_address": str(redact_oast_text(remote_address, secs))[:200],
+                "timestamp": str(redact_oast_text(timestamp, secs))[:120],
+                "unique_id": str(redact_oast_text(unique_id, secs))[:200],
+                "full_id": str(redact_oast_text(full_id, secs))[:300],
+                "raw_snippet": raw_snippet,
+            }
+        )
+    return matched
+
+
+def build_oast_ssrf_finding(
+    matched: Dict[str, Any],
+    target: str,
+    identity_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    protocol = str(matched.get("protocol") or "unknown").strip().lower()
+    proto_disp = protocol.upper()
+    nonce = str(matched.get("nonce") or "")
+    snippet = str(matched.get("raw_snippet") or "")[:300].replace("\n", " ")
+    evidence = (
+        f"interactsh OAST callback confirmed correlation by nonce={nonce}: "
+        f"protocol={protocol} remote_address={matched.get('remote_address') or '-'} "
+        f"timestamp={matched.get('timestamp') or '-'} "
+        f"unique_id={matched.get('unique_id') or '-'} full_id={matched.get('full_id') or '-'} "
+        f"raw={snippet}"
+    )
+    return {
+        "title": f"SSRF confirmed via interactsh OAST callback ({proto_disp}) on {target}",
+        "severity": "high",
+        "confidence": 0.97,
+        "category": "ssrf",
+        "payload": str(matched.get("probe_payload") or ""),
+        "identity": str(identity_name or ""),
+        "evidence": evidence[:1000],
+        "recommendation": (
+            "Treat all user-controlled URLs/hosts as untrusted: enforce an allowlist of approved "
+            "outbound destinations, block link-local/loopback/cloud-metadata ranges, disable "
+            "unnecessary URL schemes/redirects, and re-validate after redirects."
+        ),
+        "deterministic": True,
+        "oast_evidence": {
+            "protocol": protocol,
+            "remote_address": str(matched.get("remote_address") or ""),
+            "timestamp": str(matched.get("timestamp") or ""),
+            "unique_id": str(matched.get("unique_id") or ""),
+            "full_id": str(matched.get("full_id") or ""),
+            "nonce": nonce,
+            "probe_payload": str(matched.get("probe_payload") or ""),
+            "raw_snippet": str(matched.get("raw_snippet") or ""),
+        },
+    }
+
+
+def _terminate_process_group(proc: Optional[subprocess.Popen], grace: float = 3.0) -> None:
+    """Terminate a start_new_session process group: SIGTERM, wait up to 3s, then SIGKILL."""
+    if proc is None:
+        return
+    pgid = proc.pid
+
+    def _group_alive() -> bool:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    try:
+        if proc.poll() is None or _group_alive():
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            if proc.poll() is not None and not _group_alive():
+                break
+            time.sleep(0.05)
+        if proc.poll() is None or _group_alive():
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+    except Exception:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except Exception:
+            pass
+
+
+def _write_redacted_log(tmp_path: str, final_path: str, secrets_values: List[str]) -> None:
+    data = ""
+    try:
+        if os.path.exists(tmp_path):
+            with open(tmp_path, "r", encoding="utf-8", errors="replace") as fh:
+                data = fh.read()
+    except OSError:
+        data = ""
+    safe = redact_oast_text(data, secrets_values)
+    try:
+        with open(final_path, "w", encoding="utf-8") as fh:
+            fh.write(safe)
+        os.chmod(final_path, 0o600)
+    except OSError:
+        pass
+    try:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+    except OSError:
+        pass
+
+
+def run_ssrf_oast_phase(
+    args: argparse.Namespace,
+    tmpl: RequestTemplate,
+    primary: Optional[Identity],
+    base_cookie: str,
+    out_dir: str,
+    findings: List[Dict[str, Any]],
+    observations: List[str],
+    all_metas: List[Dict[str, Any]],
+    timings: Dict[str, float],
+    errors: List[str],
+    baseline_failed: bool = False,
+) -> Dict[str, Any]:
+    """First-class SSRF OAST phase using interactsh-client.
+
+    Sends unique-nonce interactsh callback URLs through ffuf, waits for the
+    client's JSONL interaction output, and only reports SSRF when a callback
+    contains a probe nonce. Saves redacted artifacts under <out_dir>/oast/.
+    """
+    phase_started = time.monotonic()
+    oast_dir = _ensure_subdir(out_dir, "oast")
+    results_path = os.path.join(oast_dir, "oast_results.json")
+    interactions_path = os.path.join(oast_dir, "interactions.jsonl")
+    payload_path = os.path.join(oast_dir, "payload.txt")
+    probes_path = os.path.join(oast_dir, "probes.json")
+    tmp_out = os.path.join(oast_dir, ".interactsh_stdout.tmp")
+    tmp_err = os.path.join(oast_dir, ".interactsh_stderr.tmp")
+    final_out = os.path.join(oast_dir, "interactsh_stdout.log")
+    final_err = os.path.join(oast_dir, "interactsh_stderr.log")
+
+    timeout_s = max(0.1, float(getattr(args, "oast_timeout", 12) or 12))
+    poll_interval = max(1, int(getattr(args, "oast_poll_interval", 1) or 1))
+    probes_n = max(1, int(getattr(args, "oast_probes", 4) or 4))
+    binary = str(getattr(args, "interactsh_client", "interactsh-client") or "interactsh-client")
+    servers_raw = getattr(args, "oast_server", None)
+    servers = [s.strip() for s in str(servers_raw or "").split(",") if s.strip()]
+
+    proc: Optional[subprocess.Popen] = None
+    stdout_fh = None
+    stderr_fh = None
+    token: Optional[str] = None
+    token_secrets: List[str] = []
+    status = "failed"
+    safe_error: Optional[str] = None
+    registered = False
+    ffuf_seconds = 0.0
+    callback_seconds = 0.0
+    raw_interactions_seen = 0
+    matched_entries: List[Dict[str, Any]] = []
+    probes_report: List[Dict[str, Any]] = []
+    probes_payloads: List[Dict[str, Any]] = []
+    stored_cmd: List[str] = []
+
+    # Avoid stale callback files from a reused output directory.
+    for stale in (interactions_path, payload_path, probes_path):
+        try:
+            if os.path.exists(stale):
+                os.remove(stale)
+        except OSError:
+            pass
+
+    old_sigterm = None
+    handler_installed = False
+    if threading.current_thread() is threading.main_thread():
+        try:
+            old_sigterm = signal.getsignal(signal.SIGTERM)
+
+            def _on_sigterm(signum: int, frame: Any) -> None:
+                raise KeyboardInterrupt()
+
+            signal.signal(signal.SIGTERM, _on_sigterm)
+            handler_installed = True
+        except Exception:
+            handler_installed = False
+
+    try:
+        try:
+            if baseline_failed:
+                status = "skipped"
+                safe_error = None
+                note = "SSRF OAST: skipped because target baseline request failed (not confirmed)"
+                if note not in observations:
+                    observations.append(note)
+            elif not shutil.which(binary):
+                status = "unavailable"
+                safe_error = f"interactsh-client binary not found: {binary}"
+                errors.append(f"SSRF OAST: {safe_error}")
+                print(f"[oast] {safe_error}; SSRF OAST testing unavailable", file=sys.stderr)
+            else:
+                try:
+                    token = resolve_cli_secret(getattr(args, "oast_token", None), "--oast-token")
+                except SystemExit as exc:
+                    detail = getattr(exc, "code", None)
+                    detail = str(detail if detail not in (None, "") else exc)
+                    safe_error = f"could not resolve --oast-token: {detail}"
+                    status = "failed"
+                    errors.append(f"SSRF OAST: {safe_error}")
+                    print(f"[oast] {safe_error}", file=sys.stderr)
+                if token:
+                    token_secrets = [str(token)]
+                if safe_error is None:
+                    base_cmd = [
+                        binary,
+                        "-json",
+                        "-o",
+                        interactions_path,
+                        "-psf",
+                        payload_path,
+                        "-pi",
+                        str(poll_interval),
+                        "-duc",
+                        "-nf",
+                    ]
+                    if servers_raw:
+                        base_cmd += ["-s", str(servers_raw)]
+                    stored_cmd = list(base_cmd)
+                    actual_cmd = list(base_cmd)
+                    if token:
+                        actual_cmd += ["-t", token]
+                        stored_cmd += ["-t", "***"]
+                    try:
+                        stdout_fh = open(tmp_out, "wb")
+                        stderr_fh = open(tmp_err, "wb")
+                        proc = subprocess.Popen(
+                            actual_cmd,
+                            stdin=subprocess.DEVNULL,
+                            stdout=stdout_fh,
+                            stderr=stderr_fh,
+                            start_new_session=True,
+                        )
+                    except OSError as exc:
+                        status = "failed"
+                        safe_error = str(redact_oast_text(f"failed to start interactsh-client: {exc}", token_secrets))
+                        errors.append(f"SSRF OAST: {safe_error}")
+                        print(f"[oast] {safe_error}", file=sys.stderr)
+                    if proc is not None:
+                        domain: Optional[str] = None
+                        deadline = time.monotonic() + 10.0
+                        while time.monotonic() < deadline:
+                            domain = _oast_extract_domain(payload_path)
+                            if domain:
+                                break
+                            if proc.poll() is not None:
+                                break
+                            time.sleep(0.1)
+                        if not domain:
+                            status = "failed"
+                            if proc.poll() is not None:
+                                safe_error = (
+                                    "interactsh-client exited before registering a payload "
+                                    f"(rc={proc.returncode})"
+                                )
+                            else:
+                                safe_error = "interactsh-client did not write a payload/domain within 10s"
+                            safe_error = str(redact_oast_text(safe_error, token_secrets))
+                            errors.append(f"SSRF OAST: {safe_error}")
+                            print(f"[oast] {safe_error}", file=sys.stderr)
+                        else:
+                            registered = True
+                            seen_nonces: set = set()
+                            for i in range(probes_n):
+                                nonce = secrets.token_hex(6)
+                                while nonce in seen_nonces:
+                                    nonce = secrets.token_hex(6)
+                                seen_nonces.add(nonce)
+                                host = f"{nonce}.{domain}"
+                                scheme = "http" if i % 2 == 0 else "https"
+                                payload = f"{scheme}://{host}/ffufai/{nonce}"
+                                probes_report.append({"nonce": nonce, "payload": payload, "host": host})
+                                probes_payloads.append(
+                                    {
+                                        "payload": payload,
+                                        "category": "ssrf",
+                                        "technique": "oast_interactsh",
+                                        "rationale": f"unique interactsh OAST SSRF callback probe nonce={nonce}",
+                                        "nonce": nonce,
+                                        "host": host,
+                                        "scheme": scheme,
+                                    }
+                                )
+                            try:
+                                with open(probes_path, "w", encoding="utf-8") as fh:
+                                    json.dump(probes_report, fh, ensure_ascii=False, indent=2)
+                                os.chmod(probes_path, 0o600)
+                            except OSError:
+                                pass
+                            ffuf_failed = False
+                            try:
+                                _, ffuf_seconds = run_ffuf_once(
+                                    args,
+                                    tmpl,
+                                    primary,
+                                    base_cookie,
+                                    out_dir,
+                                    "ssrf_oast",
+                                    probes_payloads,
+                                )
+                                timings["ffuf"] = float(timings.get("ffuf", 0.0)) + float(ffuf_seconds)
+                            except Exception as exc:
+                                ffuf_failed = True
+                                status = "failed"
+                                safe_error = str(
+                                    redact_oast_text(f"ffuf probe execution failed during SSRF OAST: {exc}", token_secrets)
+                                )
+                                errors.append(f"SSRF OAST: {safe_error}")
+                                print(f"[oast] {safe_error}", file=sys.stderr)
+                            if not ffuf_failed:
+                                cb_started = time.monotonic()
+                                deadline = cb_started + timeout_s
+                                while True:
+                                    records = _read_oast_interactions(interactions_path)
+                                    raw_interactions_seen = max(raw_interactions_seen, len(records))
+                                    matched_entries = correlate_oast_interactions(
+                                        records, probes_report, secrets_values=token_secrets
+                                    )
+                                    if len({m["nonce"] for m in matched_entries}) >= len(probes_report):
+                                        break
+                                    now = time.monotonic()
+                                    if now >= deadline:
+                                        break
+                                    time.sleep(min(0.4, max(0.05, deadline - now)))
+                                callback_seconds = time.monotonic() - cb_started
+                                status = "completed" if matched_entries else "no_callbacks"
+        finally:
+            _terminate_process_group(proc)
+            for fh in (stdout_fh, stderr_fh):
+                try:
+                    if fh is not None:
+                        fh.flush()
+                        fh.close()
+                except Exception:
+                    pass
+            _write_redacted_log(tmp_out, final_out, token_secrets)
+            _write_redacted_log(tmp_err, final_err, token_secrets)
+            if token_secrets and os.path.exists(interactions_path):
+                try:
+                    with open(interactions_path, "r", encoding="utf-8", errors="replace") as fh:
+                        raw_inter = fh.read()
+                    safe_inter = redact_oast_text(raw_inter, token_secrets)
+                    if safe_inter != raw_inter:
+                        with open(interactions_path, "w", encoding="utf-8") as fh:
+                            fh.write(safe_inter)
+                    os.chmod(interactions_path, 0o600)
+                except OSError:
+                    pass
+            elif os.path.exists(interactions_path):
+                try:
+                    os.chmod(interactions_path, 0o600)
+                except OSError:
+                    pass
+
+        if status == "completed" and matched_entries:
+            raw_findings = [
+                build_oast_ssrf_finding(
+                    entry,
+                    tmpl.url,
+                    identity_name=primary.name if primary is not None else None,
+                )
+                for entry in matched_entries
+            ]
+            findings[:] = merge_findings(findings, raw_findings)
+        if status == "no_callbacks":
+            note = (
+                f"SSRF OAST: {len(probes_report)} probes sent, 0 callbacks within "
+                f"{timeout_s:g}s (not confirmed)"
+            )
+            if note not in observations:
+                observations.append(note)
+        if status in ("completed", "no_callbacks") and probes_payloads:
+            all_metas.extend(probes_payloads)
+
+        stderr_tail = ""
+        try:
+            if os.path.exists(final_err):
+                with open(final_err, "r", encoding="utf-8", errors="replace") as fh:
+                    stderr_tail = fh.read()[-400:]
+        except OSError:
+            stderr_tail = ""
+        if status == "failed" and stderr_tail.strip():
+            tail_note = "stderr: " + stderr_tail.strip()[-240:]
+            if not safe_error:
+                safe_error = tail_note
+            elif tail_note not in safe_error:
+                safe_error = f"{safe_error}; {tail_note}"
+            if errors:
+                for idx in range(len(errors) - 1, -1, -1):
+                    if errors[idx].startswith("SSRF OAST:"):
+                        errors[idx] = f"SSRF OAST: {safe_error}"
+                        break
+        timings["oast"] = round(time.monotonic() - phase_started, 3)
+        result: Dict[str, Any] = {
+            "status": status,
+            "status_legend": OAST_STATUS_LEGEND,
+            "binary": binary,
+            "servers": [str(redact_oast_text(s, token_secrets)) for s in servers],
+            "token_provided": bool(token),
+            "started": proc is not None,
+            "registered": registered,
+            "probes_count": len(probes_report),
+            "callbacks_count": len(matched_entries),
+            "raw_interactions_seen": raw_interactions_seen,
+            "timeout": timeout_s,
+            "poll_interval": poll_interval,
+            "oast_probes_requested": probes_n,
+            "ffuf_seconds": round(ffuf_seconds, 3),
+            "callback_seconds": round(callback_seconds, 3),
+            "command": [str(redact_oast_text(c, token_secrets)) for c in stored_cmd],
+            "probes": probes_report,
+            "interactions": matched_entries,
+            "error": safe_error,
+            "stderr_tail": stderr_tail.strip()[-400:],
+            "artifacts": {
+                "dir": oast_dir,
+                "results": results_path,
+                "probes": probes_path,
+                "interactions_raw": interactions_path,
+                "payload": payload_path,
+                "stdout": final_out,
+                "stderr": final_err,
+            },
+        }
+        try:
+            with open(results_path, "w", encoding="utf-8") as fh:
+                json.dump(result, fh, ensure_ascii=False, indent=2)
+            os.chmod(results_path, 0o600)
+        except OSError:
+            pass
+        return result
+    finally:
+        if handler_installed:
+            try:
+                signal.signal(signal.SIGTERM, old_sigterm)
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Enrichment / analysis
+# ---------------------------------------------------------------------------
+def enrich_ffuf_results(
+    args: argparse.Namespace,
+    tmpl: RequestTemplate,
+    identity: Optional[Identity],
+    base_cookie: str,
+    baseline: Dict[str, Any],
+    raw_results: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    verify_tls = not args.insecure
+    fetch_limit = min(max(args.max_analyze_hits * 2, 30), 50)
+    if len(raw_results) > fetch_limit:
+        raw_results = sorted(
+            raw_results,
+            key=lambda r: (r["status"] != baseline.get("status"), abs(r["length"] - baseline.get("length", 0))),
+            reverse=True,
+        )[:fetch_limit]
+    if not raw_results:
+        return []
+    base_norm = baseline.get("norm_body", "")
+    target_host = urlparse(tmpl.url).netloc
+
+    def enrich_one(r: Dict[str, Any]) -> Dict[str, Any]:
+        t_fetch = time.perf_counter()
+        fetched = perform_request(
+            tmpl,
+            identity,
+            base_cookie,
+            r["payload"],
+            timeout=args.timeout,
+            verify_tls=verify_tls,
+            result_url=r["url"] if tmpl.fuzz_in_url() else None,
+        )
+        fetch_ms = round((time.perf_counter() - t_fetch) * 1000.0, 2)
+        body = fetched.get("body", "")
+        payload = r["payload"]
+        norm = canonicalize_body(body, [payload])
+        status = r["status"] or fetched["status"]
+        headers = fetched.get("headers") or {}
+        location = r["location"] or fetched.get("location", "")
+        content_type = r["content_type"] or fetched["content_type"]
+        signals = canary_signals(payload, body, headers=headers, location=location, target_url=tmpl.url)
+        signal_markers = extract_signal_markers(body)
+        # Body-derived signals must not fire on an identical baseline response (e.g. an
+        # app that legitimately renders the same page for every payload). Header/location
+        # signals (open redirect, CRLF) are intentionally retained because the body can
+        # still match the baseline while the response headers change.
+        if norm == base_norm:
+            signals = [
+                s
+                for s in signals
+                if s not in DETERMINISTIC_CONTENT_SIGNALS
+                and not s.startswith(BODY_CANARY_SIGNAL_PREFIXES)
+                and s != "possible_unescaped_xss_reflection"
+            ]
+            signal_markers = {
+                k: v for k, v in signal_markers.items() if k not in DETERMINISTIC_CONTENT_SIGNALS
+            }
+        baseline_like = (
+            status == baseline.get("status")
+            and norm == base_norm
+            and not signals
+        )
+        reflected = len(payload) >= 3 and (payload in body or unquote(payload) in body)
+        item = {
+            "payload": payload,
+            "category": r["meta"].get("category", ""),
+            "technique": r["meta"].get("technique", ""),
+            "rationale": r["meta"].get("rationale", ""),
+            "status": status,
+            "length": r["length"] or fetched["length"],
+            "words": r["words"] or fetched["words"],
+            "lines": r["lines"] or fetched["lines"],
+            "content_type": content_type,
+            "location": location,
+            "url": r["url"],
+            "baseline_status": baseline.get("status"),
+            "baseline_length": baseline.get("length"),
+            "delta_length": (r["length"] or fetched["length"]) - (baseline.get("length") or 0),
+            "signals": signals,
+            "signal_markers": signal_markers,
+            "baseline_like": baseline_like,
+            "reflected": reflected,
+            "norm_hash": body_hash(norm),
+            "shape_signature": response_shape_signature(body, content_type),
+            "shape_changed": bool(
+                baseline.get("shape_signature")
+                and response_shape_signature(body, content_type) != baseline.get("shape_signature")
+            ),
+            "duration_ms": fetch_ms,
+            "body_snippet": clean_body_snippet(body, 320),
+            "fetch_error": fetched.get("error", ""),
+        }
+        item["score"] = ffuf_result_score(item, baseline)
+        return item
+
+    workers = min(8, len(raw_results))
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        enriched = list(pool.map(enrich_one, raw_results))
+    enriched.sort(key=lambda x: x["score"], reverse=True)
+    return enriched
+
+
+def _hit_fingerprint(hit: Dict[str, Any]) -> Tuple[Any, ...]:
+    """Collapse duplicate response behaviors (e.g. many variants of the same SQL error)."""
+    signal_keys = []
+    for s in hit.get("signals") or []:
+        if s.startswith("sql_error_signature"):
+            signal_keys.append("sql_error")
+        elif s.startswith("possible_template_math_eval"):
+            signal_keys.append("template_math_eval")
+        else:
+            signal_keys.append(s)
+    if signal_keys:
+        return (
+            hit.get("status"),
+            hit.get("content_type"),
+            tuple(sorted(set(signal_keys))),
+            None,
+        )
+    # For signal-free hits, collapse identical JSON response shapes (e.g. multiple
+    # benign search-result subset diffs) so the strongest representative consumes
+    # the analysis slot instead of every numeric/query variant.
+    shape = hit.get("shape_signature") or ""
+    return (
+        hit.get("status"),
+        hit.get("content_type"),
+        (),
+        ("shape", shape) if shape else ("body", hit.get("norm_hash")),
+        bool(hit.get("reflected")),
+    )
+
+
+def select_hits_for_brain(enriched: List[Dict[str, Any]], max_hits: int) -> List[Dict[str, Any]]:
+    candidates = [h for h in enriched if (not h.get("baseline_like")) or h.get("signals")]
+    if not candidates:
+        # Send one representative baseline-like hit so the model knows nothing anomalous occurred.
+        return enriched[:1]
+    # Signal-bearing hits first (they are already score-sorted, but make the
+    # priority explicit), then distinct high-delta soft diffs.
+    ordered = sorted(
+        candidates,
+        key=lambda h: (bool(h.get("signals")), float(h.get("score") or 0.0)),
+        reverse=True,
+    )
+    deduped: List[Dict[str, Any]] = []
+    seen_fp = set()
+    for h in ordered:
+        fp = _hit_fingerprint(h)
+        if fp in seen_fp:
+            continue
+        seen_fp.add(fp)
+        deduped.append(h)
+        if len(deduped) >= max_hits:
+            break
+    return deduped
+
+
+def hit_for_brain(hit: Dict[str, Any]) -> Dict[str, Any]:
+    """Compact hit record sent to the LLM (baseline lives once in CTX)."""
+    out = {
+        "payload": hit["payload"][:200],
+        "category": hit["category"],
+        "technique": hit["technique"][:80],
+        "status": hit["status"],
+        "length": hit["length"],
+        "delta_length": hit["delta_length"],
+        "content_type": hit["content_type"][:40],
+        "signals": hit["signals"],
+        "baseline_like": hit.get("baseline_like", False),
+        "body_snippet": hit["body_snippet"][:220],
+    }
+    if hit.get("status") != hit.get("baseline_status") or hit.get("length") != hit.get("baseline_length"):
+        out["baseline_status"] = hit["baseline_status"]
+        out["baseline_length"] = hit["baseline_length"]
+    return out
+
+
+def observed_hit_entry(
+    hit: Dict[str, Any], source: str = "", round_num: Optional[int] = None
+) -> Dict[str, Any]:
+    entry = {
+        "source": source,
+        "payload": str(hit.get("payload") or "")[:240],
+        "category": str(hit.get("category") or "")[:80],
+        "status": hit.get("status"),
+        "baseline_status": hit.get("baseline_status"),
+        "length": hit.get("length"),
+        "delta_length": hit.get("delta_length"),
+        "content_type": str(hit.get("content_type") or "")[:60],
+        "signals": list(hit.get("signals") or []),
+        "signal_markers": dict(hit.get("signal_markers") or {}),
+        "reflected": bool(hit.get("reflected")),
+        "baseline_like": bool(hit.get("baseline_like")),
+        "body_snippet": redact_sensitive_text(str(hit.get("body_snippet") or ""))[:300],
+    }
+    if round_num is not None:
+        entry["round"] = round_num
+    return entry
+
+
+def collect_observed_hits(
+    enriched: Iterable[Dict[str, Any]], source: str = "", round_num: Optional[int] = None
+) -> List[Dict[str, Any]]:
+    observed: List[Dict[str, Any]] = []
+    for h in enriched or []:
+        high_signal = bool(
+            h.get("signals")
+            or h.get("reflected")
+            or h.get("status") != h.get("baseline_status")
+            or not h.get("baseline_like")
+            or h.get("delta_length")
+        )
+        if not high_signal:
+            continue
+        observed.append(observed_hit_entry(h, source=source, round_num=round_num))
+    return observed
+
+
+def _is_info_disclosure_text(category: str, title: str) -> bool:
+    cat = (category or "").lower().strip()
+    ttl = (title or "").lower().strip()
+    if re.search(r"\b(sql\s+injection|sqli|sql-injection)\b", ttl):
+        return False
+    if any(
+        k in cat
+        for k in (
+            "info-disclosure", "info_disclosure", "information-disclosure", "information_disclosure",
+            "information disclosure", "info disclosure", "information exposure", "information_exposure",
+            "error-disclosure", "error_disclosure", "diagnostic", "debug",
+        )
+    ):
+        return True
+    return bool(
+        re.search(
+            r"(verbose|detailed|stack)\s+(?:sql\w*\s+)?(?:error|trace|exception)|"
+            r"(?:error|stack|exception|debug|verbose|database)\s+(?:message\s+|trace\s+)?disclosure|"
+            r"(?:error|stack|exception)\s+leak|information\s+(?:disclosure|exposure)|"
+            r"verbose\s+error|stack\s+trace",
+            ttl,
+        )
+    )
+
+
+def derive_owasp_refs(category: str, title: str) -> List[str]:
+    text = f"{category} {title}".lower()
+    if _is_info_disclosure_text(category, title):
+        # Verbose DB/stack error messages are a diagnostic-disclosure issue even
+        # when the response text mentions SQL/SQLite; keep refs aligned to the
+        # disclosure root cause (the SQLi finding carries the injection refs).
+        return ["WSTG-v42-ERRH-01", "OWASP-Top10-2025-A02", "CWE-209"]
+    if any(k in text for k in ("directory_listing", "directory listing", "index of /")):
+        return [
+            "WSTG-v42-CONF-07",
+            "API8:2023",
+            "OWASP-Top10-2025-A02",
+            "CWE-548",
+            "CWE-200",
+        ]
+    if any(k in text for k in ("private_key", "private key", "key material")):
+        return [
+            "WSTG-v42-CONF-07",
+            "API8:2023",
+            "OWASP-Top10-2025-A02",
+            "CWE-538",
+            "CWE-200",
+        ]
+    if any(
+        k in text
+        for k in (
+            "sensitive_credential",
+            "sensitive credential",
+            "credential material",
+            "secret material",
+            "exposed secret",
+            "exposed credential",
+            ".env",
+        )
+    ):
+        return [
+            "WSTG-v42-CONF-07",
+            "API8:2023",
+            "OWASP-Top10-2025-A02",
+            "OWASP-Top10-2025-A05",
+            "CWE-538",
+            "CWE-200",
+        ]
+    if any(k in text for k in ("nosql", "no-sql", "mongo")):
+        return ["WSTG-v42-INPV-05", "OWASP-Top10-2025-A05", "CWE-943"]
+    if any(k in text for k in ("sql", "sqli")):
+        return ["WSTG-v42-INPV-05", "OWASP-Top10-2025-A05", "CWE-89"]
+    if any(k in text for k in ("ssti", "template", "server-side template")):
+        return ["WSTG-v42-INPV-18", "OWASP-Top10-2025-A05", "CWE-1336"]
+    if "xss" in text or "cross-site scripting" in text:
+        return ["WSTG-v42-INPV-01", "WSTG-v42-INPV-02", "OWASP-Top10-2025-A05", "CWE-79"]
+    if any(k in text for k in ("lfi", "traversal", "file inclusion", "path traversal", "local file")):
+        return ["WSTG-v42-ATHZ-01", "OWASP-Top10-2025-A01", "CWE-22"]
+    if any(k in text for k in ("command", "os injection", "remote code execution", "cmdi")) or re.search(r"\brce\b", text):
+        return ["WSTG-v42-INPV-12", "OWASP-Top10-2025-A05", "CWE-78"]
+    if any(k in text for k in ("ssrf", "server-side request forgery")):
+        return ["WSTG-v42-INPV-19", "API7:2023", "CWE-918"]
+    if any(k in text for k in ("crlf", "header injection", "response splitting")):
+        return ["WSTG-v42-INPV-15", "OWASP-Top10-2025-A05", "CWE-113"]
+    if "prototype" in text:
+        return ["OWASP-Top10-2025-A05", "CWE-1321"]
+    if any(k in text for k in ("idor", "bola", "object level", "insecure direct object")):
+        return ["WSTG-v42-ATHZ-04", "API1:2023", "OWASP-Top10-2025-A01", "CWE-639"]
+    if any(
+        k in text
+        for k in (
+            "bfla", "function level", "privilege escalation", "privilege",
+            "access control", "access-control", "access_control", "broken access",
+            "authorization", "authz",
+        )
+    ):
+        return ["WSTG-v42-ATHZ-02", "API5:2023", "OWASP-Top10-2025-A01", "CWE-285"]
+    if "cors" in text or "access-control-allow-origin" in text:
+        return ["WSTG-v42-CLNT-07", "OWASP-Top10-2025-A02", "CWE-942"]
+    if any(k in text for k in ("auth", "jwt", "session", "credential", "login bypass", "login")):
+        return ["API2:2023", "OWASP-Top10-2025-A07", "CWE-287"]
+    if any(k in text for k in ("inventory", "documentation", "api-docs", "api docs", "swagger", "openapi")):
+        return ["API9:2023", "WSTG-v42-CONF-05", "CWE-200"]
+    if any(k in text for k in ("error disclosure", "verbose", "stack trace", "exception", "information disclosure", "info disclosure", "information exposure", "error message", "debug")):
+        return ["WSTG-v42-ERRH-01", "OWASP-Top10-2025-A02", "CWE-209"]
+    if any(k in text for k in ("excessive data", "sensitive data", "sensitive field", "sensitive-field", "data exposure", "exposure")):
+        return ["API3:2023", "OWASP-Top10-2025-A01", "CWE-200"]
+    if any(k in text for k in ("misconfig", "security misconfiguration", "header")):
+        return ["WSTG-v42-CONF-07", "API8:2023", "OWASP-Top10-2025-A02", "CWE-16"]
+    if "redirect" in text:
+        return ["WSTG-v42-CLNT-04", "CWE-601"]
+    if any(k in text for k in ("xxe", "xml external")):
+        return ["WSTG-v42-INPV-07", "OWASP-Top10-2025-A05", "CWE-611"]
+    if any(k in text for k in ("mass assignment", "property level", "property")):
+        return ["API3:2023", "OWASP-Top10-2025-A01", "CWE-915"]
+    return ["OWASP-Top10-2025-A05", "WSTG-v42-INPV"]
+
+
+def finding_family(f: Dict[str, Any]) -> str:
+    """Classify a finding into a stable root-cause family.
+
+    Explicit disclosure/diagnostic wording is checked before substring matching
+    on "sql": otherwise a title like "Verbose SQLite error disclosure" is
+    incorrectly treated as SQL injection and deduped into the injection finding
+    even though the remediation (error handling) and root cause are distinct.
+    """
+    cat = str(f.get("category", "") or "").lower().strip()
+    title = str(f.get("title", "") or "").lower().strip()
+    text = f"{cat} {title}"
+    if any(k in text for k in ("directory_listing", "directory listing", "index of /")):
+        return "directory-listing"
+    if any(
+        k in text
+        for k in (
+            "private_key", "private key", "sensitive_credential", "sensitive credential",
+            "credential material", "sensitive_data_exposure", "sensitive data exposure",
+            "secret material", "exposed secret", "exposed credential", "aws_secret",
+        )
+    ):
+        return "sensitive-data"
+    if any(
+        k in text
+        for k in (
+            "idor", "bola", "object level", "bfla", "privilege", "broken access",
+            "access control", "access-control", "access_control", "authorization", "authorisation", "authz",
+        )
+    ):
+        return "access-control"
+    if any(k in text for k in ("crlf", "header injection")):
+        return "crlf"
+    if "prototype" in text:
+        return "prototype"
+    if "cors" in text:
+        return "cors"
+
+    if _is_info_disclosure_text(category=str(f.get("category", "") or ""), title=str(f.get("title", "") or "")):
+        return "info"
+    explicit_sqli = bool(
+        cat in ("sqli", "sql-injection", "sql_injection", "sql injection")
+        or re.search(r"\b(sql\s+injection|sqli|sql-injection)\b", title)
+    )
+    if explicit_sqli:
+        return "sqli"
+
+    if "ssti" in text or "template" in text:
+        return "ssti"
+    if "xss" in text or "cross-site scripting" in text:
+        return "xss"
+    if any(k in text for k in ("lfi", "traversal", "file inclusion", "local file")):
+        return "lfi"
+    if any(k in text for k in ("command", "rce", "os injection")):
+        return "cmdi"
+    if "ssrf" in text:
+        return "ssrf"
+    if any(k in text for k in ("nosql", "no-sql")) or re.search(r"\bsql(i)?\b|\bsql\s+error\b", text):
+        return "sqli"
+    if any(k in text for k in ("auth", "login", "jwt", "session", "credential")):
+        return "auth"
+    if "redirect" in text:
+        return "redirect"
+    if any(k in text for k in ("misconfig", "disclosure", "verbose", "error", "exposure")):
+        return "info"
+    return "other"
+
+
+def speculative_reason(raw: Any) -> Optional[str]:
+    if not isinstance(raw, dict):
+        return "malformed finding"
+    if raw.get("deterministic"):
+        return None
+    try:
+        conf = float(raw.get("confidence", 0.5))
+    except Exception:
+        conf = 0.5
+    if conf < 0.5:
+        return f"low confidence ({conf:.2f})"
+    text = " ".join(str(raw.get(k) or "") for k in ("title", "category", "evidence")).lower()
+    if re.search(r"\b(unconfirmed|possible|possibly|suspected|likely|proposed|public|publicly)\b", text):
+        return "speculative wording"
+    if "likely intended" in text:
+        return "speculative wording"
+    if "prototype" in text or "proto pollution" in text:
+        # Query-parser key pollution alone is not proof of prototype
+        # pollution: require an explicit observable pollution/differential
+        # marker (e.g. an admin/isAdmin flag changed or a confirmed
+        # two-request differential), not just a filter bypass/different result.
+        behavioral = re.search(
+            r"(polluted\s*[=:]\s*true|isadmin\s*[=:]\s*true|admin\s+flag|privilege\s+(changed|escalat)|"
+            r"confirmed by\s+(a\s+)?(second|differential|two-request)|"
+            r"(with|without)\s+(the\s+)?(payload|polluted)|differential\s+response\s+confirmed|"
+            r"verified by\s+(a\s+)?(second|differential|two-request))",
+            text,
+        )
+        if not behavioral:
+            return "prototype pollution without observable pollution/differential evidence"
+    return None
+
+
+def is_speculative_finding(raw: Any) -> bool:
+    return speculative_reason(raw) is not None
+
+
+NEGATIVE_FINDING_RE = re.compile(
+    r"\b(properly|correctly|successfully)\s+(denied|protected|rejected|enforced|blocked)\b|"
+    r"\bno\s+(auth\s+bypass|vulnerab\w*|issue|impact|exposure|finding)\s+(observed|found|detected)?\b|"
+    r"\bnot\s+(vulnerable|affected|exploitable)\b|"
+    r"\baccess\s+was\s+(properly\s+)?denied\b|"
+    r"\b(secure|safe)\s+against\b",
+    re.I,
+)
+
+
+def is_negative_finding(raw: Any) -> bool:
+    """Model sometimes reports a passed check ("anonymous access properly
+    denied") as a finding. Those are negative results, never vulnerabilities."""
+    if not isinstance(raw, dict):
+        return False
+    title = str(raw.get("title") or raw.get("name") or "")
+    evidence = str(raw.get("evidence") or "")
+    if NEGATIVE_FINDING_RE.search(title):
+        return True
+    # Evidence-only negative wording is only trusted when the title itself
+    # does not claim an actual exploit/vulnerability.
+    if NEGATIVE_FINDING_RE.search(evidence) and not re.search(
+        r"\b(injection|xss|traversal|bypass|bol[ao]|idor|escalation|exposure|disclosure|read[s]?\s+another)\b",
+        title,
+        re.I,
+    ):
+        return True
+    return False
+
+
+def split_model_findings(raw_items: Iterable[Any]) -> Tuple[List[Any], List[Dict[str, Any]]]:
+    """Split model output into confirmed findings and unconfirmed leads."""
+    confirmed: List[Any] = []
+    leads: List[Dict[str, Any]] = []
+    for raw in raw_items or []:
+        if is_negative_finding(raw):
+            continue
+        reason = speculative_reason(raw)
+        if reason is None:
+            confirmed.append(raw)
+            continue
+        norm = normalize_finding(raw)
+        if norm:
+            norm["lead_reason"] = reason
+            leads.append(norm)
+    return confirmed, leads
+
+
+def normalize_finding(raw: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    title = str(raw.get("title") or raw.get("name") or "").strip()
+    if not title:
+        return None
+    sev = str(raw.get("severity") or "info").lower().strip()
+    if sev not in SEVERITY_ORDER:
+        sev = "info"
+    try:
+        conf = float(raw.get("confidence", 0.5))
+    except Exception:
+        conf = 0.5
+    category = str(raw.get("category") or "generic")[:80]
+    # Static taxonomy only: never trust model-supplied reference IDs.
+    refs = derive_owasp_refs(category, title)[:8]
+    recommendation = str(raw.get("recommendation") or "").strip()
+    if not recommendation:
+        fam = finding_family({"category": category, "title": title})
+        defaults = {
+            "sqli": "Use parameterized queries/ORM bindings and never concatenate input into SQL; return generic errors.",
+            "ssti": "Render user input only as data, not template source; use sandboxed/allowlisted templates.",
+            "xss": "Apply context-aware output encoding and a restrictive Content-Security-Policy.",
+            "lfi": "Resolve paths against an allowlisted base directory and reject traversal sequences.",
+            "cmdi": "Avoid shell invocation with user input; use argument-array APIs and strict allowlists.",
+            "ssrf": "Allowlist outbound destinations and block metadata/link-local ranges.",
+            "access-control": "Enforce object-level ownership and role checks server-side for every request.",
+            "auth": "Enforce authentication and session integrity server-side; never rely on client-supplied identity.",
+            "redirect": "Allowlist redirect targets and reject external/protocol-relative URLs.",
+            "cors": "Validate Origin against an exact allowlist; never combine reflected origins with credentials.",
+            "info": "Return generic error responses and avoid exposing stack traces or query details.",
+        }
+        recommendation = defaults.get(fam, "Validate input server-side, apply least privilege, and add regression tests for this case.")
+    out = {
+        "title": str(redact_sensitive_text(title))[:200],
+        "severity": sev,
+        "confidence": max(0.0, min(1.0, conf)),
+        "category": category,
+        "payload": str(raw.get("payload") or "")[:500],
+        "identity": str(raw.get("identity") or "")[:60],
+        "evidence": str(redact_sensitive_text(str(raw.get("evidence") or "")))[:1000],
+        "recommendation": str(redact_sensitive_text(recommendation))[:500],
+        "owasp_refs": refs,
+        "deterministic": bool(raw.get("deterministic", False)),
+    }
+    if raw.get("lead_reason"):
+        out["lead_reason"] = str(raw.get("lead_reason"))[:160]
+    if "ownership_proof" in raw:
+        out["ownership_proof"] = bool(raw.get("ownership_proof"))
+    if raw.get("ownership_label"):
+        out["ownership_label"] = str(raw.get("ownership_label"))[:40]
+    if isinstance(raw.get("oast_evidence"), dict):
+        oe = raw["oast_evidence"]
+        out["oast_evidence"] = {
+            "protocol": str(oe.get("protocol") or "")[:40],
+            "remote_address": str(oe.get("remote_address") or "")[:200],
+            "timestamp": str(oe.get("timestamp") or "")[:120],
+            "unique_id": str(oe.get("unique_id") or "")[:200],
+            "full_id": str(oe.get("full_id") or "")[:300],
+            "nonce": str(oe.get("nonce") or "")[:80],
+            "probe_payload": str(oe.get("probe_payload") or "")[:500],
+            "raw_snippet": str(oe.get("raw_snippet") or "")[:1200],
+        }
+    return out
+
+
+OWNERSHIP_CLAIM_REPLACEMENTS = (
+    (re.compile(r"(?i)primary-owned"), "cross-user accessible"),
+    (re.compile(r"(?i)user1-owned"), "cross-user accessible"),
+    (re.compile(r"(?i)owned by (?:the )?primary"), "cross-user accessible"),
+    (re.compile(r"(?i)owned by user1"), "cross-user accessible"),
+)
+
+
+def sanitize_ownership_claims(finding: Any) -> Any:
+    """Downgrade unsupported model ownership wording to cross-user wording."""
+    if not isinstance(finding, dict):
+        return finding
+    is_access_control = finding_family(finding) == "access-control"
+    if not is_access_control:
+        return finding
+    if finding.get("deterministic") is True and finding.get("ownership_proof") is True:
+        return finding
+    out = dict(finding)
+    changed = False
+    for key in ("title", "evidence", "recommendation"):
+        val = out.get(key)
+        if not isinstance(val, str):
+            continue
+        new_val = val
+        for pattern, repl in OWNERSHIP_CLAIM_REPLACEMENTS:
+            new_val = pattern.sub(repl, new_val)
+        if new_val != val:
+            out[key] = new_val
+            changed = True
+    if changed:
+        out["ownership_proof"] = False
+        out.setdefault("ownership_label", "unverified")
+    return out
+
+
+def collect_identity_secret_values(
+    primary: Optional[Identity], secondary: Optional[Identity]
+) -> List[str]:
+    secrets: set = set()
+    for ident in (primary, secondary):
+        if ident is None:
+            continue
+        if ident.password:
+            secrets.add(str(ident.password))
+        for k, v in (ident.headers or {}).items():
+            sv = str(v or "")
+            if sv:
+                secrets.add(sv)
+                if sv.lower().startswith("bearer "):
+                    secrets.add(sv.split(None, 1)[1].strip())
+        for k, v in (ident.cookies or {}).items():
+            if v:
+                secrets.add(str(v))
+        if ident.basic_auth:
+            secrets.add(str(ident.basic_auth[1]))
+    return sorted((x for x in secrets if x and len(x) >= 4), key=len, reverse=True)
+
+
+def redact_secret_values(text: Any, secrets: Optional[Iterable[str]] = None) -> Any:
+    if not isinstance(text, str):
+        return text
+    out = text
+    for sec in secrets or []:
+        if sec and len(sec) >= 4:
+            out = out.replace(sec, "***")
+    out = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", r"\1***", out)
+    out = re.sub(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}", "***", out)
+    return out
+
+
+def _occurrence_entry(f: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "title": str(f.get("title") or "")[:200],
+        "payload": str(f.get("payload") or "")[:500],
+        "evidence": str(f.get("evidence") or "")[:600],
+        "identity": str(f.get("identity") or "")[:60],
+        "severity": str(f.get("severity") or "info"),
+        "confidence": round(float(f.get("confidence", 0.5)), 3),
+        "deterministic": bool(f.get("deterministic")),
+    }
+
+
+def _finding_endpoint_key(f: Dict[str, Any]) -> str:
+    """Extract a stable endpoint URL/path for access-control root-cause separation."""
+    blobs = [str(f.get("payload") or ""), str(f.get("title") or ""), str(f.get("evidence") or "")]
+    url_re = re.compile(r"https?://[^\s'\"<>)\]]+", re.I)
+    for blob in blobs:
+        urls = sorted({u.rstrip(".,;") for u in url_re.findall(blob)})
+        if urls:
+            paths = []
+            for u in urls:
+                parsed = urlparse(u)
+                path = (parsed.path or "/").rstrip("/") or "/"
+                if parsed.query:
+                    path += "?" + parsed.query
+                paths.append(path)
+            return "|".join(sorted(set(paths))[:3])
+    for blob in blobs:
+        s = blob.strip()
+        if s.startswith("/") and " " not in s:
+            return s.rstrip("/") or "/"
+        m = re.search(r"(?<![A-Za-z0-9])/[A-Za-z0-9_.\-/]+", blob)
+        if m:
+            return m.group(0).rstrip("/") or "/"
+    return ""
+
+
+def _same_root_cause(old: Dict[str, Any], new: Dict[str, Any]) -> bool:
+    fam = finding_family(new)
+    if finding_family(old) != fam:
+        return False
+    if fam in ("access-control", "directory-listing", "sensitive-data"):
+        old_ep = _finding_endpoint_key(old)
+        new_ep = _finding_endpoint_key(new)
+        if old_ep and new_ep and old_ep != new_ep:
+            return False
+    return True
+
+
+def merge_findings(existing: List[Dict[str, Any]], new_raw: Iterable[Any]) -> List[Dict[str, Any]]:
+    def exact_key(f: Dict[str, Any]) -> Tuple[str, str, str, str, str]:
+        return (
+            str(f.get("title") or "").lower(),
+            str(f.get("payload") or ""),
+            str(f.get("category") or "").lower(),
+            str(f.get("identity") or ""),
+            str(f.get("evidence") or "")[:240],
+        )
+
+    seen = {exact_key(f) for f in existing}
+    for raw in new_raw:
+        f = normalize_finding(raw)
+        if not f:
+            continue
+        key = exact_key(f)
+        if key in seen:
+            continue
+        target_idx = None
+        for i, old in enumerate(existing):
+            if _same_root_cause(old, f):
+                target_idx = i
+                break
+        if target_idx is None:
+            f["occurrences"] = [_occurrence_entry(f)]
+            seen.add(key)
+            existing.append(f)
+            continue
+        old = existing[target_idx]
+        old_occs = list(old.get("occurrences") or [_occurrence_entry(old)])
+        new_occ = _occurrence_entry(f)
+        if not any(
+            o.get("payload") == new_occ["payload"]
+            and o.get("evidence") == new_occ["evidence"]
+            and o.get("identity") == new_occ["identity"]
+            for o in old_occs
+        ):
+            old_occs.append(new_occ)
+        old_occs = old_occs[:25]
+
+        def rank(item: Dict[str, Any]) -> Tuple[int, float, int]:
+            return (
+                SEVERITY_ORDER.get(item.get("severity"), 9),
+                -float(item.get("confidence", 0.5)),
+                0 if item.get("deterministic") else 1,
+            )
+
+        chosen = f if rank(f) < rank(old) else old
+        if chosen is f and old.get("deterministic") and not chosen.get("deterministic"):
+            chosen["deterministic"] = True
+        if chosen is old and f.get("oast_evidence") and not old.get("oast_evidence"):
+            chosen["oast_evidence"] = f["oast_evidence"]
+        if chosen is f and old.get("oast_evidence") and not chosen.get("oast_evidence"):
+            chosen["oast_evidence"] = old["oast_evidence"]
+        refs: List[str] = []
+        for r in (old.get("owasp_refs") or []) + (f.get("owasp_refs") or []):
+            if r not in refs:
+                refs.append(r)
+        chosen["owasp_refs"] = refs[:8]
+        chosen["occurrences"] = old_occs
+        existing[target_idx] = chosen
+        seen.add(key)
+    existing.sort(
+        key=lambda f: (
+            SEVERITY_ORDER.get(f.get("severity"), 9),
+            -float(f.get("confidence", 0.5)),
+            0 if f.get("deterministic") else 1,
+        )
+    )
+    for f in existing:
+        if not f.get("occurrences"):
+            f["occurrences"] = [_occurrence_entry(f)]
+    return existing
+
+
+def dedupe_observed_hits(items: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Canonical dedupe for the observed-hits ledger/counts."""
+    seen: set = set()
+    out: List[Dict[str, Any]] = []
+    for h in items or []:
+        if not isinstance(h, dict):
+            continue
+        key = (
+            str(h.get("payload") or ""),
+            h.get("status"),
+            h.get("length"),
+            tuple(h.get("signals") or []),
+            bool(h.get("baseline_like")),
+            str(h.get("body_snippet") or "")[:160],
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(h)
+    return out
+
+
+def _deterministic_marker(hit: Dict[str, Any], signal: str, snippet: str) -> str:
+    markers = hit.get("signal_markers")
+    if isinstance(markers, dict) and markers.get(signal):
+        return str(redact_sensitive_text(str(markers.get(signal))))[:120]
+    if signal == "directory_listing_detected":
+        return detect_directory_listing_marker(snippet) or "Index of /"
+    if signal == "private_key_material":
+        m = PRIVATE_KEY_MARKER_RE.search(snippet)
+        return m.group(0)[:120] if m else "PRIVATE KEY"
+    if signal == "sensitive_credential_material":
+        for m in CREDENTIAL_JSON_RE.finditer(snippet):
+            return f'"{m.group("key")}":'
+        for m in CREDENTIAL_ENV_RE.finditer(snippet):
+            return f"{m.group('key')}{m.group('sep')}"
+        return "secret assignment marker"
+    if signal.startswith("sql_error_signature:"):
+        suffix = signal.split(":", 1)[1].strip()
+        m = SQL_ERROR_RE.search(snippet)
+        return (m.group(0) if m else suffix or "SQL error")[:120]
+    if signal == "possible_lfi_file_content":
+        for marker in LFI_MARKERS:
+            if marker in snippet:
+                return marker[:120]
+        return "local file content marker"
+    if signal.startswith("possible_template_math_eval_"):
+        return signal.rsplit("_", 1)[-1][:40]
+    if signal == "possible_command_injection_uid":
+        m = RCE_RE.search(snippet)
+        return (m.group(0) if m else "uid=")[:120]
+    return signal
+
+
+def _deterministic_covered(
+    existing: Dict[str, Any], family: str, payload: str, target_label: str
+) -> bool:
+    if finding_family(existing) != family:
+        return False
+    if str(existing.get("payload") or "").strip() == str(payload or "").strip():
+        return True
+    ep_new = _finding_endpoint_key(
+        {"payload": payload, "title": target_label, "evidence": ""}
+    )
+    ep_old = _finding_endpoint_key(existing)
+    return bool(ep_new and ep_old and ep_new == ep_old)
+
+
+SQL_PAYLOAD_METACHAR_RE = re.compile(
+    r"['\"`;)]|--|/\*|%27|%22|%2d%2d|%3b|%29|"
+    r"\b(?:or|and|union|select|order|sleep|benchmark|waitfor|cast|substr|sqlite_version)\b",
+    re.I,
+)
+
+
+def promote_deterministic_findings(
+    enriched_hits: Iterable[Dict[str, Any]],
+    findings: List[Dict[str, Any]],
+    target_label: str = "",
+) -> List[Dict[str, Any]]:
+    """Promote high-precision observed signals to deterministic findings.
+
+    Deterministic promotion never relies on model confidence for evidence
+    gating: each finding requires an observed signal from the live response
+    and a payload/response condition that excludes baseline-like noise. SQL
+    injection and verbose SQL error disclosure are emitted as distinct root
+    causes (parameterized query vs error handling) rather than merged.
+    """
+    new_candidates: List[Dict[str, Any]] = []
+    seen_candidates: set = set()
+    for hit in enriched_hits or []:
+        if not isinstance(hit, dict):
+            continue
+        if hit.get("baseline_like"):
+            continue
+        signals = list(hit.get("signals") or [])
+        deterministic_hit = any(
+            sig in DETERMINISTIC_CONTENT_SIGNALS
+            or sig.startswith(BODY_CANARY_SIGNAL_PREFIXES)
+            for sig in signals
+        )
+        if not deterministic_hit:
+            continue
+        payload = str(hit.get("payload") or "")
+        status = hit.get("status")
+        length = hit.get("length")
+        raw_snippet = str(hit.get("body_snippet") or "")
+        target_host_path = _finding_endpoint_key(
+            {"payload": target_label, "title": target_label, "evidence": ""}
+        )
+
+        def add_candidate(
+            family: str,
+            category: str,
+            title: str,
+            severity: str,
+            confidence: float,
+            recommendation: str,
+            signal: str,
+            marker: str,
+            snippet: str,
+            candidate_payload: str = "",
+        ) -> None:
+            use_payload = candidate_payload or payload
+            cand_key = (family, use_payload.strip())
+            if cand_key in seen_candidates:
+                return
+            for f in list(findings) + new_candidates:
+                if finding_family(f) != family:
+                    continue
+                if family in ("sqli", "info", "ssti", "lfi", "cmdi"):
+                    # One deterministic candidate per single-target root cause; model
+                    # findings and later payload variants merge as occurrences.
+                    return
+                if _deterministic_covered(f, family, use_payload, target_label):
+                    return
+            seen_candidates.add(cand_key)
+            evidence = (
+                f"HTTP {status}, {length}B; signal={signal}; marker={marker}; "
+                f"snippet={snippet!r}"
+            )
+            new_candidates.append(
+                {
+                    "title": title,
+                    "severity": severity,
+                    "confidence": confidence,
+                    "category": category,
+                    "payload": use_payload[:500],
+                    "identity": str(hit.get("identity") or "")[:60],
+                    "evidence": str(redact_sensitive_text(evidence))[:1000],
+                    "recommendation": recommendation,
+                    "owasp_refs": derive_owasp_refs(category, title),
+                    "deterministic": True,
+                }
+            )
+
+        for signal in signals:
+            if signal == "directory_listing_detected":
+                marker = _deterministic_marker(hit, signal, raw_snippet)
+                snippet = str(redact_sensitive_text(redacted_snippet_around(raw_snippet, marker, limit=220)))
+                shown = payload.strip() or target_label or "(unknown)"
+                if shown and not shown.startswith("/") and re.match(r"^[A-Za-z0-9_.-]+/?$", shown):
+                    shown = "/" + shown.lstrip("/")
+                add_candidate(
+                    "directory-listing",
+                    "directory_listing",
+                    f"Directory listing exposed at {shown[:120]}",
+                    "medium",
+                    0.9,
+                    "Disable directory indexes on the web server and remove unintended "
+                    "files/directories from public web roots.",
+                    signal,
+                    marker,
+                    snippet,
+                )
+            elif signal == "private_key_material":
+                marker = _deterministic_marker(hit, signal, raw_snippet)
+                snippet = str(redact_sensitive_text(redacted_snippet_around(raw_snippet, marker, limit=220)))
+                add_candidate(
+                    "sensitive-data",
+                    "sensitive_data_exposure",
+                    "Private key material exposed in HTTP response"
+                    + (f" for payload {payload[:100]}" if payload else ""),
+                    "high",
+                    0.97,
+                    "Revoke and rotate the exposed key immediately; remove private key material "
+                    "from web-accessible responses and storage.",
+                    signal,
+                    marker,
+                    snippet,
+                )
+            elif signal == "sensitive_credential_material":
+                marker = _deterministic_marker(hit, signal, raw_snippet)
+                snippet = str(redact_sensitive_text(redacted_snippet_around(raw_snippet, marker, limit=220)))
+                add_candidate(
+                    "sensitive-data",
+                    "sensitive_data_exposure",
+                    "Sensitive credential material exposed in HTTP response"
+                    + (f" for payload {payload[:100]}" if payload else ""),
+                    "high",
+                    0.93,
+                    "Rotate the exposed credentials immediately, remove secrets from responses "
+                    "and source, and load them from a secrets manager.",
+                    signal,
+                    marker,
+                    snippet,
+                )
+            elif signal.startswith("sql_error_signature:"):
+                decoded_payload = _decoded_variants(payload)
+                if not SQL_PAYLOAD_METACHAR_RE.search(decoded_payload):
+                    continue
+                marker = _deterministic_marker(hit, signal, raw_snippet)
+                snippet = str(redact_sensitive_text(redacted_snippet_around(raw_snippet, marker, limit=220)))
+                if not snippet.strip():
+                    snippet = str(redact_sensitive_text(raw_snippet[:220]))
+                location = target_host_path or target_label or "target parameter"
+                # 1) SQL injection: attacker-controlled SQL metacharacter reaches the DB parser.
+                add_candidate(
+                    "sqli",
+                    "sqli",
+                    f"SQL injection in {location[:140]} (database error evidence)",
+                    "high",
+                    0.88,
+                    "Use parameterized queries/ORM bindings instead of concatenating input into SQL; "
+                    "reject malformed search/filter syntax before it reaches the database.",
+                    signal,
+                    marker,
+                    snippet,
+                )
+                # 2) Verbose SQL error disclosure: separate root cause and remediation.
+                add_candidate(
+                    "info",
+                    "information_disclosure",
+                    f"Verbose SQL error disclosure in response for {location[:140]}",
+                    "medium",
+                    0.9,
+                    "Disable detailed database errors and stack traces in production responses; "
+                    "log them server-side with a generic client error.",
+                    signal,
+                    marker,
+                    snippet,
+                )
+            elif signal.startswith("possible_template_math_eval_"):
+                marker = _deterministic_marker(hit, signal, raw_snippet)
+                snippet = str(redact_sensitive_text(redacted_snippet_around(raw_snippet, marker, limit=220)))
+                add_candidate(
+                    "ssti",
+                    "ssti",
+                    "Server-side template injection confirmed by evaluated arithmetic canary",
+                    "high",
+                    0.92,
+                    "Render user input only as data, not as template source; use sandboxed templates "
+                    "and strict input allowlists.",
+                    signal,
+                    marker,
+                    snippet,
+                )
+            elif signal == "possible_lfi_file_content":
+                marker = _deterministic_marker(hit, signal, raw_snippet)
+                snippet = str(redact_sensitive_text(redacted_snippet_around(raw_snippet, marker, limit=220)))
+                add_candidate(
+                    "lfi",
+                    "lfi",
+                    "Local file inclusion/path traversal confirmed by file content marker",
+                    "high",
+                    0.92,
+                    "Resolve paths against an allowlisted base directory and reject traversal sequences.",
+                    signal,
+                    marker,
+                    snippet,
+                )
+            elif signal == "possible_command_injection_uid":
+                marker = _deterministic_marker(hit, signal, raw_snippet)
+                snippet = str(redact_sensitive_text(redacted_snippet_around(raw_snippet, marker, limit=220)))
+                add_candidate(
+                    "cmdi",
+                    "command_injection",
+                    "OS command injection confirmed by command output canary",
+                    "critical",
+                    0.95,
+                    "Avoid shell invocation with user input; use argument-array APIs and strict allowlists.",
+                    signal,
+                    marker,
+                    snippet,
+                )
+    if not new_candidates:
+        return findings
+    return merge_findings(findings, new_candidates)
+
+
+def baseline_public(baseline: Dict[str, Any]) -> Dict[str, Any]:
+    keep = (
+        "status",
+        "length",
+        "words",
+        "lines",
+        "content_type",
+        "location",
+        "snippet",
+        "headers_selected",
+        "observations",
+        "error",
+    )
+    return {k: baseline.get(k) for k in keep if k in baseline}
+
+
+def brain_context(
+    tmpl: RequestTemplate,
+    baseline: Dict[str, Any],
+    identities_public: List[Dict[str, Any]],
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    headers_safe = [{"name": k, "has_fuzz": "FUZZ" in v} for k, v in tmpl.headers]
+    ctx: Dict[str, Any] = {
+        "keyword": tmpl.keyword,
+        "url_template": tmpl.url,
+        "method": tmpl.method,
+        "fuzz_in_url": tmpl.fuzz_in_url(),
+        "fuzz_locations": [
+            loc
+            for loc, present in (
+                ("url", "FUZZ" in tmpl.url),
+                ("header", any("FUZZ" in v for _, v in tmpl.headers)),
+                ("body", bool(tmpl.data and "FUZZ" in (tmpl.data or ""))),
+            )
+            if present
+        ],
+        "request_headers": headers_safe,
+        "body_template": (tmpl.data or "")[:300],
+        "baseline": {
+            k: baseline.get(k)
+            for k in ("status", "length", "words", "lines", "content_type", "location", "snippet", "error")
+            if k in baseline
+        },
+        "identities": identities_public,
+    }
+    if extra:
+        for k, v in extra.items():
+            if isinstance(v, str):
+                ctx[k] = v[:600]
+            else:
+                ctx[k] = v
+    return ctx
+
+
+# ---------------------------------------------------------------------------
+# Identity helpers
+# ---------------------------------------------------------------------------
+def parse_cookie_pairs(cookie_str: str) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for part in (cookie_str or "").split(";"):
+        if "=" in part:
+            k, v = part.strip().split("=", 1)
+            out[k] = v
+    return out
+
+
+def resolve_cli_secret(value: Optional[str], option_name: str) -> Optional[str]:
+    """Resolve a CLI secret from literal, @file, env:VAR or $VAR. Never logs values."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        value = str(value)
+    if value.startswith("@"):
+        path = value[1:]
+        if not path:
+            raise SystemExit(f"{option_name}: expected @filepath")
+        try:
+            with open(os.path.expanduser(path), "r", encoding="utf-8") as fh:
+                return fh.read().strip()
+        except OSError as exc:
+            raise SystemExit(f"{option_name}: cannot read secret file ({exc.strerror or 'error'})") from exc
+    if value.startswith("env:"):
+        name = value[4:].strip()
+        if not name or name not in os.environ:
+            raise SystemExit(f"{option_name}: environment variable {name or '?'} is not set")
+        return os.environ[name].strip()
+    if value.startswith("$") and len(value) > 1 and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value[1:]):
+        name = value[1:]
+        if name in os.environ:
+            return os.environ[name].strip()
+    return value.strip()
+
+
+def _primary_bearer_arg(args: argparse.Namespace) -> Optional[str]:
+    return getattr(args, "bearer", None) or getattr(args, "user1_bearer", None) or getattr(args, "bearer1", None)
+
+
+def _primary_cookie_arg(args: argparse.Namespace) -> Optional[str]:
+    return getattr(args, "cookie", None) or getattr(args, "user1_cookie", None) or getattr(args, "cookie1", None)
+
+
+def _secondary_bearer_arg(args: argparse.Namespace) -> Optional[str]:
+    return getattr(args, "user2_bearer", None) or getattr(args, "bearer2", None)
+
+
+def _secondary_cookie_arg(args: argparse.Namespace) -> Optional[str]:
+    return getattr(args, "user2_cookie", None) or getattr(args, "cookie2", None)
+
+
+def _resolve_bearer(value: Optional[str], option_name: str) -> Optional[str]:
+    resolved = resolve_cli_secret(value, option_name)
+    if resolved and resolved.lower().startswith("bearer "):
+        resolved = resolved.split(None, 1)[1].strip()
+    return resolved
+
+
+def _resolve_cookie(value: Optional[str], option_name: str) -> Optional[str]:
+    resolved = resolve_cli_secret(value, option_name)
+    return resolved.strip() if resolved is not None else None
+
+
+def _canonical_cookie_material(raw_cookie: str) -> str:
+    pairs = parse_cookie_pairs(raw_cookie)
+    if pairs:
+        return ";".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+    return raw_cookie
+
+
+def _raw_credential_material(
+    bearer: Optional[str] = None,
+    cookie: Optional[str] = None,
+    api_key: Optional[str] = None,
+    basic_auth: Optional[str] = None,
+) -> str:
+    parts: List[str] = []
+    if bearer:
+        parts.append("bearer:" + bearer)
+    if cookie:
+        parts.append("cookie:" + _canonical_cookie_material(cookie))
+    if api_key:
+        parts.append("api_key:" + api_key)
+    if basic_auth:
+        parts.append("basic:" + basic_auth)
+    return "\x00".join(parts)
+
+
+def _login_credential_material(username: Optional[str], password: Optional[str]) -> str:
+    return f"credential:{username or ''}\x00{password or ''}"
+
+
+def _secondary_identity_requested(args: argparse.Namespace) -> bool:
+    return bool(
+        getattr(args, "user2", None)
+        or getattr(args, "password2", None)
+        or _secondary_bearer_arg(args)
+        or _secondary_cookie_arg(args)
+        or getattr(args, "register", False)
+    )
+
+
+def preflight_authz_identities(args: argparse.Namespace) -> Optional[str]:
+    """Validate authz identity arguments before any target traffic."""
+    want_authz = bool(getattr(args, "authz", False) or getattr(args, "authz_only", False))
+    if not want_authz:
+        return None
+    if getattr(args, "authz_only", False) and not _secondary_identity_requested(args):
+        return (
+            "authz-only requires two distinct authenticated identities: no secondary identity supplied "
+            "(use --user2/--password2, --user2-bearer/--bearer2, --user2-cookie/--cookie2, or --register)"
+        )
+    p_b = _resolve_bearer(_primary_bearer_arg(args), "--user1-bearer/--bearer")
+    p_c = _resolve_cookie(_primary_cookie_arg(args), "--user1-cookie/--cookie")
+    s_b = _resolve_bearer(_secondary_bearer_arg(args), "--user2-bearer/--bearer2")
+    s_c = _resolve_cookie(_secondary_cookie_arg(args), "--user2-cookie/--cookie2")
+    if not (s_b or s_c) and (getattr(args, "user2", None) or getattr(args, "password2", None)):
+        if not (getattr(args, "user2", None) and getattr(args, "password2", None)):
+            return "both --user2 and --password2 are required for second identity"
+    p_raw = _raw_credential_material(
+        p_b, p_c, getattr(args, "api_key", None), getattr(args, "basic_auth", None)
+    )
+    s_raw = _raw_credential_material(s_b, s_c)
+    if p_raw and s_raw and credential_fingerprint(p_raw) == credential_fingerprint(s_raw):
+        return "authorization testing requires two distinct identities: primary and secondary raw credentials are identical"
+    if (
+        getattr(args, "user", None)
+        and getattr(args, "password", None)
+        and getattr(args, "user2", None)
+        and getattr(args, "password2", None)
+    ):
+        m1 = _login_credential_material(args.user, args.password)
+        m2 = _login_credential_material(args.user2, args.password2)
+        if credential_fingerprint(m1) == credential_fingerprint(m2):
+            return "authorization testing requires two distinct identities: primary and secondary credentials are identical"
+    return None
+
+
+def identity_is_usable(identity: Optional[Identity]) -> bool:
+    if identity is None:
+        return False
+    return bool(
+        identity.authenticated
+        and identity.verified
+        and (identity.cookies or identity.headers or identity.basic_auth or identity.username or identity.password)
+    )
+
+
+def authz_validation_error(
+    args: argparse.Namespace, primary: Identity, secondary: Optional[Identity]
+) -> Optional[str]:
+    want_authz = bool(getattr(args, "authz", False) or getattr(args, "authz_only", False))
+    if not want_authz:
+        return None
+    fp1 = identity_credential_fingerprint(primary)
+    fp2 = identity_credential_fingerprint(secondary) if secondary is not None else ""
+    if secondary is not None and fp1 and fp2 and fp1 == fp2:
+        return "authorization testing requires two distinct identities: primary and secondary credential fingerprints are identical"
+    if getattr(args, "authz_only", False):
+        if secondary is None:
+            return (
+                "authz-only requires two distinct authenticated identities: secondary identity missing "
+                "(use --user2/--password2, --user2-bearer/--bearer2, --user2-cookie/--cookie2, or --register)"
+            )
+        if not identity_is_usable(primary):
+            return "authz-only requires an authenticated, verified primary identity (primary credentials missing or verification failed)"
+        if not identity_is_usable(secondary):
+            return (
+                "authz-only requires an authenticated, verified secondary identity "
+                "(secondary credentials missing or verification failed/rejected; check --user2-bearer/--user2-cookie/--user2/--password2)"
+            )
+        if not fp1 or not fp2:
+            return "authz-only requires credential fingerprints for both primary and secondary identities"
+        if fp1 == fp2:
+            return "authorization testing requires two distinct identities: primary and secondary credential fingerprints are identical"
+    return None
+
+
+def setup_identities(
+    args: argparse.Namespace, tmpl: RequestTemplate, brain: Brain
+) -> Tuple[Identity, Optional[Identity]]:
+    verify_tls = not args.insecure
+    preflight = preflight_authz_identities(args)
+    if preflight:
+        print(f"[!] {preflight}", file=sys.stderr)
+        raise SystemExit(2)
+    # Primary identity
+    primary = Identity(
+        name="primary",
+        username=getattr(args, "user", None),
+        password=getattr(args, "password", None),
+        login_url=getattr(args, "login_url", None),
+    )
+    raw_bearer = _resolve_bearer(_primary_bearer_arg(args), "--user1-bearer/--bearer")
+    raw_cookie = _resolve_cookie(_primary_cookie_arg(args), "--user1-cookie/--cookie")
+    has_raw = False
+    raw_parts: List[str] = []
+    raw_mode = ""
+    if raw_bearer:
+        primary.headers["Authorization"] = f"Bearer {raw_bearer}"
+        raw_parts.append("bearer:" + raw_bearer)
+        raw_mode = "bearer"
+        has_raw = True
+    if getattr(args, "api_key", None):
+        if ":" in args.api_key:
+            k, v = args.api_key.split(":", 1)
+            primary.headers[k.strip()] = v.strip()
+        else:
+            primary.headers["X-API-Key"] = args.api_key
+        raw_parts.append("api_key:" + str(args.api_key))
+        if not raw_mode:
+            raw_mode = "credential"
+        has_raw = True
+    if getattr(args, "basic_auth", None):
+        if ":" not in args.basic_auth:
+            raise SystemExit("--basic-auth expects user:pass")
+        u, p = args.basic_auth.split(":", 1)
+        primary.basic_auth = (u, p)
+        primary.headers["Authorization"] = "Basic " + base64.b64encode(f"{u}:{p}".encode()).decode()
+        raw_parts.append("basic:" + str(args.basic_auth))
+        if not raw_mode:
+            raw_mode = "credential"
+        has_raw = True
+    if raw_cookie:
+        primary.cookies.update(parse_cookie_pairs(raw_cookie))
+        primary.cookie_override = True
+        raw_parts.append("cookie:" + _canonical_cookie_material(raw_cookie))
+        if not raw_mode:
+            raw_mode = "cookie"
+        has_raw = True
+
+    if has_raw:
+        primary.auth_mode = raw_mode or "credential"
+        primary.credential_fingerprint = credential_fingerprint("\x00".join(raw_parts))
+        primary.authenticated = True
+        primary.verified = verify_identity(
+            primary, tmpl.url, keyword=tmpl.keyword, timeout=args.timeout, verify_tls=verify_tls
+        )
+        primary.notes.append("raw credentials supplied via CLI")
+        if not primary.verified:
+            primary.notes.append("primary raw credential verification failed (identity rejected or unusable)")
+    elif getattr(args, "register", False):
+        # With --register, supplied credentials (if complete) are tried as login
+        # first, then registration is attempted while preserving any supplied
+        # username (and generating only a missing password).
+        if getattr(args, "user", None) and getattr(args, "password", None):
+            authenticate(
+                primary,
+                tmpl.url,
+                login_url=getattr(args, "login_url", None),
+                timeout=args.timeout,
+                verify_tls=verify_tls,
+                brain=brain,
+                keyword=tmpl.keyword,
+            )
+        if not primary.authenticated:
+            register_identity(
+                primary,
+                tmpl.url,
+                register_url=getattr(args, "register_url", None),
+                timeout=args.timeout,
+                verify_tls=verify_tls,
+                brain=brain,
+                keyword=tmpl.keyword,
+            )
+        primary.auth_mode = "credential"
+        primary.credential_fingerprint = credential_fingerprint(
+            _login_credential_material(primary.username, primary.password)
+        )
+    elif getattr(args, "user", None) or getattr(args, "password", None):
+        if not (getattr(args, "user", None) and getattr(args, "password", None)):
+            raise SystemExit("both --user and --password are required for form login")
+        authenticate(
+            primary,
+            tmpl.url,
+            login_url=getattr(args, "login_url", None),
+            timeout=args.timeout,
+            verify_tls=verify_tls,
+            brain=brain,
+            keyword=tmpl.keyword,
+        )
+        primary.auth_mode = "credential"
+        primary.credential_fingerprint = credential_fingerprint(
+            _login_credential_material(primary.username, primary.password)
+        )
+    else:
+        primary.auth_mode = "anonymous"
+        primary.notes.append("no credentials supplied; running unauthenticated")
+
+    # Secondary identity for authorization differential testing
+    secondary: Optional[Identity] = None
+    want_secondary = bool(getattr(args, "authz", False) or getattr(args, "authz_only", False))
+    if want_secondary:
+        raw2_bearer = _resolve_bearer(_secondary_bearer_arg(args), "--user2-bearer/--bearer2")
+        raw2_cookie = _resolve_cookie(_secondary_cookie_arg(args), "--user2-cookie/--cookie2")
+        if raw2_bearer or raw2_cookie:
+            secondary = Identity(
+                name="secondary",
+                username=getattr(args, "user2", None),
+                login_url=getattr(args, "login_url2", None) or getattr(args, "login_url", None),
+            )
+            sec_parts: List[str] = []
+            sec_mode = ""
+            if raw2_bearer:
+                secondary.headers["Authorization"] = f"Bearer {raw2_bearer}"
+                sec_parts.append("bearer:" + raw2_bearer)
+                sec_mode = "bearer"
+            if raw2_cookie:
+                secondary.cookies.update(parse_cookie_pairs(raw2_cookie))
+                secondary.cookie_override = True
+                sec_parts.append("cookie:" + _canonical_cookie_material(raw2_cookie))
+                if not sec_mode:
+                    sec_mode = "cookie"
+            secondary.auth_mode = sec_mode or "credential"
+            secondary.credential_fingerprint = credential_fingerprint("\x00".join(sec_parts))
+            secondary.authenticated = True
+            secondary.verified = verify_identity(
+                secondary, tmpl.url, keyword=tmpl.keyword, timeout=args.timeout, verify_tls=verify_tls
+            )
+            secondary.notes.append("raw secondary credentials supplied via CLI")
+            if not secondary.verified:
+                secondary.notes.append(
+                    "secondary raw credential verification failed (identity rejected or unusable)"
+                )
+        elif getattr(args, "user2", None) or getattr(args, "password2", None):
+            if not (getattr(args, "user2", None) and getattr(args, "password2", None)):
+                raise SystemExit("both --user2 and --password2 are required for second identity")
+            secondary = Identity(
+                name="secondary",
+                username=args.user2,
+                password=args.password2,
+                login_url=getattr(args, "login_url2", None) or getattr(args, "login_url", None),
+            )
+            authenticate(
+                secondary,
+                tmpl.url,
+                login_url=secondary.login_url,
+                timeout=args.timeout,
+                verify_tls=verify_tls,
+                brain=brain,
+                keyword=tmpl.keyword,
+            )
+            secondary.auth_mode = "credential"
+            secondary.credential_fingerprint = credential_fingerprint(
+                _login_credential_material(secondary.username, secondary.password)
+            )
+        elif getattr(args, "register", False):
+            secondary = Identity(name="secondary")
+            register_identity(
+                secondary,
+                tmpl.url,
+                register_url=getattr(args, "register_url", None),
+                timeout=args.timeout,
+                verify_tls=verify_tls,
+                brain=brain,
+                keyword=tmpl.keyword,
+            )
+            secondary.auth_mode = "credential"
+            secondary.credential_fingerprint = credential_fingerprint(
+                _login_credential_material(secondary.username, secondary.password)
+            )
+    validation = authz_validation_error(args, primary, secondary)
+    if validation:
+        print(f"[!] {validation}", file=sys.stderr)
+        raise SystemExit(2)
+    return primary, secondary
+
+
+def refresh_identity(
+    identity: Identity, tmpl: RequestTemplate, args: argparse.Namespace, brain: Brain
+) -> bool:
+    if not (identity.username and identity.password):
+        return False
+    verify_tls = not args.insecure
+    fresh = Identity(
+        name=identity.name,
+        username=identity.username,
+        password=identity.password,
+        login_url=identity.login_url or args.login_url,
+    )
+    authenticate(
+        fresh,
+        tmpl.url,
+        login_url=fresh.login_url,
+        timeout=args.timeout,
+        verify_tls=verify_tls,
+        brain=brain,
+        keyword=tmpl.keyword,
+    )
+    if fresh.authenticated:
+        identity.cookies = fresh.cookies
+        identity.headers = fresh.headers
+        identity.verified = fresh.verified
+        identity.authenticated = fresh.authenticated
+        identity.notes.extend(fresh.notes)
+        return True
+    return False
+
+
+def identities_public(primary: Identity, secondary: Optional[Identity]) -> List[Dict[str, Any]]:
+    out = [primary.public()]
+    if secondary:
+        out.append(secondary.public())
+    out.append(
+        {
+            "name": "anonymous",
+            "username": None,
+            "authenticated": False,
+            "verified": False,
+            "auth_mode": "anonymous",
+            "credential_fingerprint": "",
+        }
+    )
+    return out
+
+
+SENSITIVE_RESPONSE_KEYS = {
+    "password",
+    "passwd",
+    "secret",
+    "ssn",
+    "credit_card",
+    "creditcard",
+    "api_key",
+    "apikey",
+    "private_key",
+    "access_token",
+    "refresh_token",
+}
+
+
+def _collect_sensitive_keys(obj: Any, found: Optional[set] = None) -> set:
+    if found is None:
+        found = set()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if str(k).lower() in SENSITIVE_RESPONSE_KEYS:
+                found.add(str(k))
+            if isinstance(v, (dict, list)):
+                _collect_sensitive_keys(v, found)
+    elif isinstance(obj, list):
+        for v in obj:
+            if isinstance(v, (dict, list)):
+                _collect_sensitive_keys(v, found)
+    return found
+
+
+def run_framework_passive_checks(
+    args: argparse.Namespace,
+    tmpl: RequestTemplate,
+    base_cookie: str,
+    primary: Identity,
+    baseline: Dict[str, Any],
+    selection: Dict[str, Any],
+) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, bool]]:
+    """Deterministic checks used by -owasp / -apisec / -webapi modes."""
+    verify_tls = not args.insecure
+    owasp_sel = set(selection.get("owasp") or [])
+    api_sel = set(selection.get("apisec") or [])
+    findings: List[Dict[str, Any]] = []
+    extra_notes: List[str] = []
+    flags: Dict[str, bool] = {
+        "passive_ran": False,
+        "sensitive_check_ran": False,
+        "inventory_probe_ran": False,
+    }
+    origin = f"{urlparse(tmpl.url).scheme}://{urlparse(tmpl.url).netloc}"
+    marker_url = tmpl.url.replace(tmpl.keyword, "__ffufai_check__")
+
+    if "A02" in owasp_sel or "API8" in owasp_sel:
+        flags["passive_ran"] = True
+        obs = baseline.get("observations") or []
+        if obs:
+            extra_notes.extend(o for o in obs if o not in extra_notes)
+        else:
+            extra_notes.append("No passive security-header observations were detected.")
+        # CORS check: only reflected-origin + credentials is a high-confidence finding;
+        # wildcard/reflected-without-credentials are passive observations.
+        try:
+            test_origin = "https://ffuf-ai-canary.example"
+            hdrs = {"Origin": test_origin}
+            if primary:
+                hdrs.update(primary.headers)
+            cookie = merge_cookie_header(base_cookie, primary)
+            if cookie:
+                hdrs["Cookie"] = cookie
+            resp = requests.get(marker_url, headers=hdrs, timeout=args.timeout, allow_redirects=False, verify=verify_tls)
+            acao = resp.headers.get("access-control-allow-origin", "")
+            acac = resp.headers.get("access-control-allow-credentials", "").lower()
+            if acao == test_origin and acac == "true":
+                findings.append(
+                    {
+                        "title": "CORS misconfiguration: reflected origin with credentials",
+                        "severity": "high",
+                        "confidence": 0.95,
+                        "category": "cors_misconfiguration",
+                        "payload": f"Origin: {test_origin}",
+                        "evidence": f"Access-Control-Allow-Origin={acao!r}, Access-Control-Allow-Credentials={acac!r}",
+                        "recommendation": "Validate Origin against an exact allowlist; never combine reflected origins with credentials.",
+                        "deterministic": True,
+                    }
+                )
+            elif acao == "*":
+                extra_notes.append(
+                    "passive CORS observation: wildcard Access-Control-Allow-Origin: *"
+                    + (" with credentials" if acac == "true" else "")
+                )
+            elif acao:
+                extra_notes.append(
+                    f"passive CORS observation: Access-Control-Allow-Origin={acao!r}, "
+                    f"Access-Control-Allow-Credentials={acac!r}"
+                )
+        except requests.RequestException:
+            pass
+
+    if "API3" in api_sel or "A04" in owasp_sel or "API1" in api_sel:
+        flags["sensitive_check_ran"] = True
+        res = perform_request(
+            tmpl, primary, base_cookie, "__ffufai_baseline__", timeout=args.timeout, verify_tls=verify_tls
+        )
+        body = res.get("body", "")
+        keys: set = set()
+        try:
+            keys = _collect_sensitive_keys(json.loads(body))
+        except Exception:
+            # Fallback for non-JSON responses: look for common key:value patterns.
+            for k in SENSITIVE_RESPONSE_KEYS:
+                if re.search(rf'["\']?{re.escape(k)}["\']?\s*[:=]', body or "", re.I):
+                    keys.add(k)
+        if keys:
+            extra_notes.append(
+                "passive data-exposure observation: sensitive-looking response fields present: "
+                + ", ".join(sorted(keys)[:10])
+            )
+
+    if "API9" in api_sel:
+        flags["inventory_probe_ran"] = True
+        doc_paths = ["/api-docs", "/api-docs/", "/swagger.json", "/openapi.json", "/swagger-ui.html", "/v3/api-docs", "/api/swagger.json"]
+        exposed: List[str] = []
+        for path in doc_paths:
+            try:
+                resp = requests.get(origin + path, timeout=min(args.timeout, 5), allow_redirects=True, verify=verify_tls)
+                low = (resp.text or "").lower()
+                if resp.status_code == 200 and any(t in low for t in ("swagger", "openapi", '"paths"', "api-docs")):
+                    exposed.append(origin + path)
+            except requests.RequestException:
+                continue
+        if exposed:
+            findings.append(
+                {
+                    "title": "Exposed API documentation / inventory endpoint",
+                    "severity": "low",
+                    "confidence": 0.9,
+                    "category": "api_inventory_exposure",
+                    "payload": exposed[0],
+                    "evidence": "Reachable API documentation: " + ", ".join(exposed[:5]),
+                    "recommendation": "Restrict API docs/specs to authenticated internal users or disable them in production.",
+                    "deterministic": True,
+                }
+            )
+            extra_notes.append("Exposed API documentation paths: " + ", ".join(exposed))
+
+    return findings, extra_notes, flags
+
+
+# ---------------------------------------------------------------------------
+# Main fuzzing agent
+# ---------------------------------------------------------------------------
+def _token_summary_line(usage: Dict[str, Any]) -> str:
+    calls = int(usage.get("calls") or 0)
+    avg_seconds = round(float(usage.get("wall_seconds", 0)) / calls, 2) if calls else 0
+    return (
+        f"{usage.get('total_tokens', 0)} (in={usage.get('input_tokens', 0)} "
+        f"out={usage.get('output_tokens', 0)} reasoning={usage.get('reasoning_tokens', 0)}) | "
+        f"calls={calls} attempts={usage.get('attempts', calls)} "
+        f"ok={usage.get('successful_calls', 0)} failed={usage.get('failed_attempts', 0)} "
+        f"retries={usage.get('retries', 0)} | avg={avg_seconds}s"
+    )
+
+
+def run_oracle_phase(
+    args: argparse.Namespace,
+    tmpl: RequestTemplate,
+    primary: Optional[Identity],
+    base_cookie: str,
+    all_enriched: List[Dict[str, Any]],
+    findings: List[Dict[str, Any]],
+    leads: List[Dict[str, Any]],
+    observed_hits: List[Dict[str, Any]],
+    dirs: Dict[str, str],
+    timings: Dict[str, float],
+    verify_tls: bool,
+) -> Optional[Dict[str, Any]]:
+    """Deterministic verification oracles beyond SSRF OAST.
+
+    Timing (blind SQLi), DOM/static + optional browser XSS, optional concurrent
+    state/race and optional second-order delayed observation. A finding is only
+    promoted from an oracle when it returns confirmed=True.
+    """
+    if getattr(args, "no_oracles", False):
+        print("[oracles] disabled (--no-oracles)", file=sys.stderr)
+        return {"status": "disabled", "checks_count": 0, "confirmed_count": 0, "checks": []}
+    oracles_dir = _ensure_subdir(args.output, "oracles")
+    dirs["oracles"] = oracles_dir
+    started = time.monotonic()
+    checks: List[Dict[str, Any]] = []
+    new_findings: List[Dict[str, Any]] = []
+    new_leads: List[Dict[str, Any]] = []
+    probe_timeout = max(2, min(int(getattr(args, "timeout", 10) or 10), 6))
+
+    def probe(payload: str) -> Dict[str, Any]:
+        return perform_request(
+            tmpl,
+            primary,
+            base_cookie,
+            payload,
+            timeout=probe_timeout,
+            verify_tls=verify_tls,
+        )
+
+    # --- Timing oracle for blind/time-based SQLi candidates -----------------
+    timing_candidates: List[Dict[str, Any]] = []
+    seen_timing: set = set()
+    for h in all_enriched or []:
+        payload = str(h.get("payload") or "")
+        if not payload or payload in seen_timing:
+            continue
+        if h.get("baseline_like") and not h.get("signals"):
+            continue
+        if TIME_BASED_RE.search(payload) or TIME_BASED_RE.search(unquote_plus(unquote(payload))):
+            seen_timing.add(payload)
+            timing_candidates.append(h)
+    if not timing_candidates:
+        # When SQL error evidence exists but the model did not propose a
+        # time-based probe, synthesize one bounded timing confirmation probe.
+        has_sql_evidence = any(
+            any(str(s).startswith("sql_error_signature") for s in (h.get("signals") or []))
+            for h in (all_enriched or [])
+        ) or any(finding_family(f) == "sqli" for f in findings or [])
+        if has_sql_evidence:
+            timing_candidates = [
+                {
+                    "payload": "'%20AND%20SLEEP%281%29--",
+                    "category": "sqli",
+                    "technique": "oracle-synthesized timing confirmation probe",
+                    "synthetic_oracle_probe": True,
+                }
+            ]
+    for h in timing_candidates[:2]:
+        payload = str(h["payload"])
+        try:
+            res = timing_oracle(probe, payload, samples=3, min_delta=1.2)
+            if h.get("synthetic_oracle_probe"):
+                res["synthetic_probe"] = True
+        except Exception as exc:
+            res = {"type": "timing_blind_sqli", "payload": payload[:200], "confirmed": False, "error": str(exc)[:160]}
+        checks.append(res)
+        if res.get("confirmed"):
+            title = "Blind time-based SQL injection confirmed by timing oracle"
+            new_findings.append(
+                {
+                    "title": title,
+                    "severity": "high",
+                    "confidence": 0.93,
+                    "category": "sqli",
+                    "payload": payload,
+                    "evidence": f"Timing oracle: {res.get('evidence', '')}; statuses={res.get('statuses')}",
+                    "recommendation": "Use parameterized queries/ORM bindings; do not concatenate input into SQL.",
+                    "owasp_refs": derive_owasp_refs("sqli", title),
+                    "deterministic": True,
+                    "oracle": "timing",
+                }
+            )
+    print(
+        f"[oracles] timing: {len(timing_candidates[:2])} candidate(s) checked, "
+        f"confirmed={sum(1 for c in checks if c.get('type') == 'timing_blind_sqli' and c.get('confirmed'))}",
+        file=sys.stderr,
+    )
+
+    # --- DOM/static (and optional browser) XSS oracle -----------------------
+    xss_candidates = [h for h in (all_enriched or []) if "possible_unescaped_xss_reflection" in (h.get("signals") or [])][:2]
+    for h in xss_candidates:
+        payload = str(h.get("payload") or "")
+        fetched = probe(payload)
+        body = fetched.get("body", "")
+        res = dom_xss_oracle(payload, body)
+        checks.append(res)
+        confirmed = bool(res.get("confirmed"))
+        browser_res: Optional[Dict[str, Any]] = None
+        if getattr(args, "browser_oracle", False) and confirmed:
+            url = tmpl.url.replace(tmpl.keyword, payload)
+            browser_res = browser_xss_oracle(url, payload[:60], timeout_s=8.0)
+            checks.append(browser_res)
+            confirmed = bool(browser_res.get("confirmed")) or confirmed
+        if confirmed:
+            title = "Reflected XSS confirmed in active HTML execution context"
+            new_findings.append(
+                {
+                    "title": title,
+                    "severity": "high",
+                    "confidence": 0.92 if (browser_res and browser_res.get("confirmed")) else 0.86,
+                    "category": "xss",
+                    "payload": payload,
+                    "evidence": f"XSS oracle: {res.get('evidence', '')}" + (f"; browser: {browser_res.get('evidence')}" if browser_res else ""),
+                    "recommendation": "HTML-encode untrusted input in the correct output context and apply a strict CSP; never insert raw input into scripts or event attributes.",
+                    "owasp_refs": derive_owasp_refs("xss", title),
+                    "deterministic": True,
+                    "oracle": "xss_dom",
+                }
+            )
+    if xss_candidates:
+        print(f"[oracles] xss: {len(xss_candidates)} reflection candidate(s) checked", file=sys.stderr)
+
+    # --- Optional concurrent state/race oracle ------------------------------
+    if getattr(args, "race_oracle", False):
+        seed_payload = next((str(h.get("payload")) for h in all_enriched if h.get("payload")), "__ffufai_race_probe__")
+
+        def normalized_probe(p: str) -> Dict[str, Any]:
+            r = probe(p)
+            r = dict(r)
+            r["body"] = canonicalize_body(str(r.get("body") or ""), [p])
+            return r
+
+        try:
+            race_res = race_oracle(normalized_probe, seed_payload, concurrency=5)
+        except Exception as exc:
+            race_res = {"type": "race_concurrent_state", "payload": seed_payload[:200], "confirmed": False, "error": str(exc)[:160]}
+        checks.append(race_res)
+        if race_res.get("confirmed"):
+            new_leads.append(
+                {
+                    "title": "Possible race condition: concurrent requests produced inconsistent response states",
+                    "severity": "medium",
+                    "confidence": 0.6,
+                    "category": "race_condition",
+                    "payload": seed_payload,
+                    "evidence": f"Concurrent state oracle: {race_res.get('evidence', '')}",
+                    "recommendation": "Verify state transitions under concurrency and enforce atomic/locked updates.",
+                    "lead_reason": "Concurrent read variance can also come from dynamic pages; confirm with state-changing workflow evidence.",
+                    "owasp_refs": derive_owasp_refs("race_condition", "race condition"),
+                }
+            )
+        print(f"[oracles] race: confirmed={bool(race_res.get('confirmed'))}", file=sys.stderr)
+
+    # --- Optional second-order delayed observation --------------------------
+    second_urls = list(getattr(args, "second_order_url", None) or [])
+    if second_urls:
+        marker = str(getattr(args, "second_order_marker", "ffufai-stored-canary") or "ffufai-stored-canary")
+        probe_fns = [
+            (lambda u=u: fetch_url_with_identity(u, primary, base_cookie, timeout=getattr(args, "timeout", 10), verify_tls=verify_tls))
+            for u in second_urls[:8]
+        ]
+        try:
+            so_res = second_order_oracle(probe_fns, marker, delay_s=float(getattr(args, "second_order_delay", 0.0) or 0.0))
+        except Exception as exc:
+            so_res = {"type": "second_order_stored_observation", "confirmed": False, "error": str(exc)[:160]}
+        checks.append(so_res)
+        if so_res.get("confirmed"):
+            new_leads.append(
+                {
+                    "title": "Stored payload marker observed on delayed second-order follow-up",
+                    "severity": "medium",
+                    "confidence": 0.65,
+                    "category": "stored_xss",
+                    "payload": marker,
+                    "evidence": f"Second-order oracle: {so_res.get('evidence', '')}",
+                    "recommendation": "Validate stored observations in follow-up endpoints and encode on output.",
+                    "lead_reason": "Marker persistence observed; active execution context still requires confirmation.",
+                    "owasp_refs": derive_owasp_refs("stored_xss", "stored xss"),
+                }
+            )
+        print(f"[oracles] second-order: urls={len(second_urls)} confirmed={bool(so_res.get('confirmed'))}", file=sys.stderr)
+
+    if new_findings:
+        findings[:] = merge_findings(findings, new_findings)
+    if new_leads:
+        leads[:] = merge_findings(leads, new_leads)
+    elapsed_oracle = round(time.monotonic() - started, 3)
+    timings["oracles"] = timings.get("oracles", 0.0) + elapsed_oracle
+    by_type: Dict[str, int] = {}
+    for c in checks:
+        t = str(c.get("type") or "unknown")
+        by_type[t] = by_type.get(t, 0) + 1
+    compact_checks = []
+    for c in checks:
+        item = {k: v for k, v in c.items() if k not in ("body",)}
+        if isinstance(item.get("payload"), str):
+            item["payload"] = item["payload"][:200]
+        compact_checks.append(item)
+    result = {
+        "status": "completed",
+        "oracles": {
+            "timing_blind_sqli": not getattr(args, "no_oracles", False),
+            "xss_dom_static": True,
+            "xss_browser": bool(getattr(args, "browser_oracle", False)),
+            "race_concurrent_state": bool(getattr(args, "race_oracle", False)),
+            "second_order": bool(second_urls),
+        },
+        "checks_count": len(checks),
+        "confirmed_count": sum(1 for c in checks if c.get("confirmed")),
+        "by_type": by_type,
+        "checks": compact_checks,
+        "elapsed_seconds": elapsed_oracle,
+    }
+    result_path = os.path.join(oracles_dir, "oracles_results.json")
+    with open(result_path, "w", encoding="utf-8") as fh:
+        json.dump(result, fh, ensure_ascii=False, indent=2)
+    result["artifact"] = result_path
+    return result
+
+
+def run_fuzz(args: argparse.Namespace) -> int:
+    run_started = time.monotonic()
+    timings: Dict[str, float] = {"ffuf": 0.0, "enrich": 0.0, "auth": 0.0}
+    errors: List[str] = []
+    warnings: List[str] = []
+    if getattr(args, "authz_only", False):
+        args.authz = True
+    # Explicit --rounds takes precedence over deep-mode defaults/expansions.
+    explicit_rounds = args.rounds is not None
+    if args.rounds is None:
+        args.rounds = 2
+    if getattr(args, "try_harder", False):
+        if not explicit_rounds:
+            args.rounds = max(args.rounds, 3)
+        args.count = max(args.count, 16)
+        args.max_analyze_hits = max(args.max_analyze_hits, 16)
+        args.authz_count = max(args.authz_count, 16)
+    hard_rule = ""
+    if getattr(args, "try_harder", False):
+        hard_rule = (
+            " TRY HARDER: maximize coverage with polyglots, nested/mixed encodings, WAF/parser differentials, "
+            "boundary values and authz hypotheses; confirm suspected findings with independent payloads and chain follow-ups."
+        )
+    exclusive_prompt_extra = ((args.prompt_extra or "") + hard_rule).strip()
+    user_prompt = str(getattr(args, "user_prompt", None) or "").strip()[:1200]
+    if user_prompt:
+        exclusive_prompt_extra = (
+            exclusive_prompt_extra
+            + f" USER INSTRUCTION (follow it; if it says avoid/do not test something, comply): {user_prompt}"
+        ).strip()
+    effective_prompt_extra = exclusive_prompt_extra
+    selection = resolve_selection(args)
+    framework_mode = selection_active(selection)
+    ssrf_enabled = bool(getattr(args, "ssrf", False)) or ("API7" in (selection.get("apisec") or []))
+    if framework_mode:
+        selected_total = len(selection.get("owasp") or []) + len(selection.get("apisec") or [])
+        if args.count < min(40, selected_total * 2):
+            args.count = min(40, selected_total * 2)
+        if not explicit_rounds and args.rounds < 2:
+            args.rounds = 2
+        key_ids = set(selection.get("owasp") or []) | set(selection.get("apisec") or [])
+        if key_ids & {"A01", "A07", "API1", "API2", "API5"}:
+            args.authz = True
+        effective_prompt_extra = (
+            effective_prompt_extra
+            + " For each payload, set category to the relevant vulnerability class or selected framework ID; ensure every selected framework category is represented."
+        ).strip()
+    tmpl, base_cookie = build_template(args)
+    preflight_error = preflight_authz_identities(args)
+    if preflight_error:
+        print(f"[!] {preflight_error}", file=sys.stderr)
+        return 2
+    os.makedirs(args.output, mode=0o700, exist_ok=True)
+    dirs = {
+        "root": args.output,
+        "auth": _ensure_subdir(args.output, "auth"),
+        "plans": _ensure_subdir(args.output, "plans"),
+        "raw": _ensure_subdir(args.output, "raw"),
+        "hits": _ensure_subdir(args.output, "hits"),
+        "brain": _ensure_subdir(args.output, "brain"),
+        "authz": _ensure_subdir(args.output, "authz"),
+        "findings": _ensure_subdir(args.output, "findings"),
+        "oracles": _ensure_subdir(args.output, "oracles"),
+    }
+    if ssrf_enabled:
+        dirs["oast"] = _ensure_subdir(args.output, "oast")
+    brain = Brain(
+        model=args.model,
+        timeout=args.brain_timeout,
+        cwd=None,
+        verbose=args.verbose,
+        api_base=getattr(args, "api_base", None),
+        api_key=getattr(args, "llm_api_key", None),
+        api_model=getattr(args, "api_model", None),
+        max_retries=getattr(args, "model_retries", 3),
+        escalation_model=getattr(args, "escalation_model", None),
+        free_mode=bool(getattr(args, "free", False)),
+    )
+    print(f"zipia {TOOL_VERSION} :: ffuf engine + AI brain", file=sys.stderr)
+    print(f":: Notice : authorized testing only", file=sys.stderr)
+    print(f":: Method : {tmpl.method}", file=sys.stderr)
+    print(f":: URL    : {tmpl.url}", file=sys.stderr)
+    print(
+        f":: Brain  : {MODEL_DISPLAY_NAME} ({args.model} -> {brain.model}; backend={brain.backend}"
+        + (f", api_model={brain.api_model}" if brain.api_base else "")
+        + ")",
+        file=sys.stderr,
+    )
+    print(f":: Engine : ffuf -input-cmd ({getattr(args, 'input_provider', 'fast')}) | rounds={args.rounds} x {args.count} | try_harder={bool(getattr(args, 'try_harder', False))}", file=sys.stderr)
+    if framework_mode:
+        print(f":: Scan   : {selection.get('banner')}", file=sys.stderr)
+    print(f":: Output : {args.output}", file=sys.stderr)
+    print(
+        f":: Stages : auth -> baseline -> payload-plan -> fuzz x{args.rounds} -> "
+        f"analyze/adapt -> " + ("authz -> " if args.authz else "") + "report",
+        file=sys.stderr,
+    )
+
+    print(":: Stage  : 1/6 authentication & session setup", file=sys.stderr)
+    t0 = time.monotonic()
+    try:
+        primary, secondary = setup_identities(args, tmpl, brain)
+    except SystemExit as exc:
+        if exc.code == 2:
+            return 2
+        raise
+    timings["auth"] = round(time.monotonic() - t0, 3)
+    validation_error = authz_validation_error(args, primary, secondary)
+    if validation_error:
+        print(f"[!] {validation_error}", file=sys.stderr)
+        return 2
+    for ident in [primary, secondary]:
+        if ident is None:
+            continue
+        pub_ident = ident.public()
+        print(
+            f":: Auth {ident.name:<9}: user={ident.username or '-'} "
+            f"mode={pub_ident.get('auth_mode')} fp={pub_ident.get('credential_fingerprint') or '-'} "
+            f"authenticated={ident.authenticated} verified={ident.verified} "
+            f"cookies={sorted(ident.cookies.keys())} headers={sorted(ident.headers.keys())}",
+            file=sys.stderr,
+        )
+        if args.verbose:
+            for note in ident.notes:
+                print(f"       {note}", file=sys.stderr)
+
+    auth_state_path = os.path.join(dirs["auth"], "auth_state.json")
+    with open(auth_state_path, "w", encoding="utf-8") as fh:
+        json.dump(
+            {
+                "primary": primary.to_storage(),
+                "secondary": secondary.to_storage() if secondary else None,
+            },
+            fh,
+            indent=2,
+        )
+    os.chmod(auth_state_path, 0o600)
+    auth_summary_path = os.path.join(dirs["auth"], "summary.json")
+    with open(auth_summary_path, "w", encoding="utf-8") as fh:
+        json.dump(
+            {
+                "primary": primary.public(),
+                "secondary": secondary.public() if secondary else None,
+                "notes": {"primary": primary.notes, "secondary": secondary.notes if secondary else []},
+            },
+            fh,
+            indent=2,
+        )
+    os.chmod(auth_summary_path, 0o600)
+    for ident in [primary, secondary]:
+        if ident is not None and ident.notes:
+            for note in ident.notes:
+                if ("could not" in note or "failed" in note) and not args.silent:
+                    print(f"[auth] {ident.name} note: {note}", file=sys.stderr)
+    auth_requested = bool(
+        getattr(args, "user", None)
+        or getattr(args, "password", None)
+        or getattr(args, "register", False)
+        or _primary_bearer_arg(args)
+        or _primary_cookie_arg(args)
+        or getattr(args, "api_key", None)
+        or getattr(args, "basic_auth", None)
+    )
+    if auth_requested and not primary.authenticated:
+        msg = "authentication requested but primary identity is not authenticated"
+        print(f"[!] {msg}", file=sys.stderr)
+        errors.append(msg)
+
+    verify_tls = not args.insecure
+    print(":: Stage  : 2/6 baseline characterisation", file=sys.stderr)
+    baseline = probe_baseline(tmpl, primary, base_cookie, args.timeout, verify_tls)
+    print(
+        f":: Baseline : HTTP {baseline['status']} | {baseline['length']}B | "
+        f"{baseline['words']} words | {baseline['lines']} lines",
+        file=sys.stderr,
+    )
+    if args.verbose:
+        print(
+            f"           norm_hash={baseline.get('norm_hash', '')} snippet={baseline.get('snippet', '')[:160]!r}",
+            file=sys.stderr,
+        )
+    baseline_failed = bool(baseline.get("error")) or not baseline.get("status")
+    if baseline_failed:
+        reason = baseline.get("error") or f"HTTP status {baseline.get('status')}"
+        msg = f"target unreachable or baseline request failed: {reason}"
+        print(f"[!] {msg}", file=sys.stderr)
+        errors.append(msg)
+    if not baseline_failed and not (primary.authenticated or primary.cookies or primary.headers) and (
+        baseline.get("status") in (401, 403)
+        or (300 <= baseline.get("status", 0) < 400 and "login" in (baseline.get("location") or "").lower())
+    ):
+        print(
+            "[hint] Target looks protected. Add authentication with: "
+            "--user/--password, --register (auto-create account), --cookie, or --bearer.",
+            file=sys.stderr,
+        )
+
+    pub_ids = identities_public(primary, secondary)
+    base_extra: Dict[str, Any] = {}
+    if user_prompt:
+        base_extra["user_instruction"] = user_prompt[:600]
+    if args.techniques:
+        base_extra["techniques_hint"] = args.techniques
+    if framework_mode:
+        base_extra["selected_frameworks"] = {
+            "modes": selection.get("modes"),
+            "owasp": selection.get("owasp"),
+            "apisec": selection.get("apisec"),
+        }
+    context = brain_context(tmpl, baseline, pub_ids, base_extra)
+    if args.context:
+        context["user_context"] = args.context
+
+    seen: set = set()
+    seen_ai: set = set()
+    findings: List[Dict[str, Any]] = []
+    leads: List[Dict[str, Any]] = []
+    observed_hits: List[Dict[str, Any]] = []
+    args._leads = leads
+    args._observed_hits = observed_hits
+    round_reports: List[Dict[str, Any]] = []
+    payload_history: List[Dict[str, Any]] = []
+    all_metas: List[Dict[str, Any]] = []
+    chained_rounds = 0
+    pending_source = "initial"
+    initial_generation_ok = False
+    analysis_ok_rounds = 0
+    all_enriched: List[Dict[str, Any]] = []
+    all_feedback: List[Dict[str, Any]] = []
+    feedbacks_by_round: Dict[int, List[Dict[str, Any]]] = {}
+    escalation_events: List[Dict[str, Any]] = []
+    mutation_lineage: List[Dict[str, Any]] = []
+    exploration_summaries: List[Dict[str, Any]] = []
+    oracle_results: Optional[Dict[str, Any]] = None
+    state_graph: Optional[Dict[str, Any]] = None
+    novelty_scorer = None
+    if not getattr(args, "no_novelty", False):
+        try:
+            novelty_scorer = build_novelty_scorer(getattr(args, "seclists_dir", None))
+            print(
+                f":: Novelty  : scorer ready (corpus={novelty_scorer.corpus_size} payloads, "
+                f"sources={len(novelty_scorer.sources)}, exploration_budget={args.exploration_budget})",
+                file=sys.stderr,
+            )
+        except Exception as exc:
+            print(f"[novelty] scorer unavailable: {sanitize_error_message(exc)}", file=sys.stderr)
+            novelty_scorer = None
+    wordlist_data = collect_wordlists(args, tmpl, selection)
+    wordlist_queue = normalize_payloads(
+        wordlist_data.get("payloads") or [],
+        keyword=tmpl.keyword,
+        url_position=tmpl.fuzz_in_url(),
+        avoid=seen,
+    )
+    if novelty_scorer is not None and wordlist_queue:
+        wordlist_queue = annotate_payloads(wordlist_queue, novelty_scorer)
+    for warning in wordlist_data.get("warnings") or []:
+        print(f"[wordlists] {warning}", file=sys.stderr)
+    sl_info = wordlist_data.get("seclists") or {}
+    c_info = wordlist_data.get("custom") or {}
+    print(
+        f":: Wordlists: {len(wordlist_queue)} payloads (custom={c_info.get('entries', 0)}, "
+        f"SecLists={sl_info.get('added', 0)} from {sl_info.get('dir') or 'not found'})",
+        file=sys.stderr,
+    )
+    focus = args.techniques or (
+        "broad web vulnerability discovery with weird payloads, parser differentials, "
+        "encoding bypasses and reliable canaries"
+    )
+    if framework_mode:
+        deep_focus = build_deep_focus(selection)
+        focus = deep_focus + ((" USER FOCUS: " + args.techniques) if args.techniques else "")
+
+    pending: List[Dict[str, Any]] = []
+    print(":: Stage  : 3/6 payload planning (AI + wordlists)", file=sys.stderr)
+    if baseline_failed:
+        pending = []
+    elif getattr(args, "authz_only", False):
+        args.authz = True
+        pending = []
+    else:
+        print(f"[brain] generating {args.count} AI payloads (model={args.model})", file=sys.stderr)
+        try:
+            pending, _ = brain.generate_payloads(
+                context,
+                count=args.count,
+                focus=focus,
+                avoid=seen,
+                extra_rules=effective_prompt_extra,
+            )
+            initial_generation_ok = True
+            if novelty_scorer is not None:
+                pending, expl = ensure_exploration_budget(
+                    pending,
+                    novelty_scorer,
+                    budget=float(getattr(args, "exploration_budget", 0.25) or 0.0),
+                    url_position=tmpl.fuzz_in_url(),
+                )
+                exploration_summaries.append({"phase": "initial", **expl})
+            print(
+                f"[plan] AI payloads ready: {len(pending)} "
+                f"({', '.join(sorted({p.get('category', 'generic') for p in pending}))})",
+                file=sys.stderr,
+            )
+            if args.verbose and exploration_summaries:
+                print(f"       novelty/exploration: {exploration_summaries[-1]}", file=sys.stderr)
+        except BrainError as exc:
+            print(f"[!] Brain error generating payloads: {sanitize_error_message(exc)}", file=sys.stderr)
+            warnings.append(f"payload generation fell back to deterministic exploration set: {exc}")
+            pending = annotate_payloads(
+                synthetic_novel_payloads(count=args.count, url_position=tmpl.fuzz_in_url()),
+                novelty_scorer,
+            )[: args.count]
+            print(
+                f"[plan] deterministic fallback payloads ready: {len(pending)} "
+                f"({', '.join(sorted({p.get('category', 'generic') for p in pending}))})",
+                file=sys.stderr,
+            )
+
+    if args.dry_run:
+        usage = brain.usage_summary()
+        elapsed = round(time.monotonic() - run_started, 3)
+        dry_telemetry = {
+            "mode": "dry_run",
+            "elapsed_seconds": elapsed,
+            "brain_seconds": usage.get("wall_seconds", 0),
+            "auth_seconds": round(timings["auth"], 3),
+            "ffuf_seconds": round(timings["ffuf"], 3),
+            "enrich_seconds": round(timings["enrich"], 3),
+            "total_payloads_tested": 0,
+            "payloads_per_second": 0,
+            "brain_calls": usage.get("calls", 0),
+            "brain_attempts": usage.get("attempts", usage.get("calls", 0)),
+            "brain_successful_calls": usage.get("successful_calls", 0),
+            "brain_failed_attempts": usage.get("failed_attempts", 0),
+            "brain_retries": usage.get("retries", 0),
+            "total_tokens": usage.get("total_tokens", 0),
+            "input_tokens": usage.get("input_tokens", 0),
+            "output_tokens": usage.get("output_tokens", 0),
+            "reasoning_tokens": usage.get("reasoning_tokens", 0),
+            "tokens_per_call": usage.get("avg_tokens_per_call", 0),
+            "tokens_per_finding": None,
+            "avg_brain_call_seconds": round(usage.get("wall_seconds", 0) / usage["calls"], 2) if usage.get("calls") else 0,
+            "input_provider": getattr(args, "input_provider", "fast"),
+            "errors": [sanitize_error_message(e) for e in errors],
+        }
+        preview = {
+            "target": tmpl.url,
+            "method": tmpl.method,
+            "model": args.model,
+            "user_prompt": user_prompt,
+            "payloads": pending,
+            "wordlists": {
+                "loaded": len(wordlist_queue),
+                "custom": c_info,
+                "seclists": sl_info,
+                "warnings": wordlist_data.get("warnings") or [],
+                "preview": wordlist_queue[:20],
+            },
+        }
+        if ssrf_enabled:
+            preview["ssrf_oast"] = {"status": "skipped", "reason": "dry_run"}
+            print("[oast] SSRF OAST phase skipped in --dry-run mode", file=sys.stderr)
+        plan_path = os.path.join(dirs["plans"], "plan_dryrun.json")
+        with open(plan_path, "w", encoding="utf-8") as fh:
+            json.dump(pending, fh, ensure_ascii=False, indent=2)
+        if wordlist_queue:
+            wl_plan_path = os.path.join(dirs["plans"], "plan_wordlists_dryrun.json")
+            with open(wl_plan_path, "w", encoding="utf-8") as fh:
+                json.dump(wordlist_queue, fh, ensure_ascii=False, indent=2)
+        usage_path = os.path.join(dirs["brain"], "usage.json")
+        with open(usage_path, "w", encoding="utf-8") as fh:
+            json.dump(usage, fh, ensure_ascii=False, indent=2)
+        dry_telemetry_path = os.path.join(args.output, "telemetry.json")
+        with open(dry_telemetry_path, "w", encoding="utf-8") as fh:
+            json.dump(dry_telemetry, fh, ensure_ascii=False, indent=2)
+        for path in (plan_path, usage_path, dry_telemetry_path):
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        print(json.dumps(preview, ensure_ascii=False, indent=2))
+        print(f"[*] Dry run saved to {plan_path}", file=sys.stderr)
+        print(f":: Tokens   : {_token_summary_line(usage)}", file=sys.stderr)
+        print(f":: Telemetry: {dry_telemetry_path}", file=sys.stderr)
+        if baseline_failed:
+            return 3
+        if errors:
+            return 4
+        return 0
+
+    effective_rounds = (
+        0
+        if (
+            baseline_failed
+            or getattr(args, "authz_only", False)
+            or (not pending and not initial_generation_ok and not wordlist_queue)
+        )
+        else args.rounds
+    )
+    wordlist_chunks: Dict[int, List[Dict[str, Any]]] = {}
+    if wordlist_queue and effective_rounds > 0:
+        chunk = max(1, (len(wordlist_queue) + effective_rounds - 1) // effective_rounds)
+        for r in range(1, effective_rounds + 1):
+            part = wordlist_queue[(r - 1) * chunk : r * chunk]
+            if part:
+                wordlist_chunks[r] = part
+    for round_num in range(1, effective_rounds + 1):
+        ai_round = [p for p in pending if p["payload"] not in seen][: args.count]
+        wl_round = wordlist_chunks.get(round_num) or []
+        round_payloads: List[Dict[str, Any]] = []
+        used_now: set = set()
+        for p in ai_round + wl_round:
+            payload_value = p.get("payload")
+            if not payload_value or payload_value in seen or payload_value in used_now:
+                continue
+            used_now.add(payload_value)
+            round_payloads.append(p)
+        if not round_payloads:
+            print(f"[*] No new payloads for round {round_num}; stopping early.", file=sys.stderr)
+            break
+        for p in round_payloads:
+            seen.add(p["payload"])
+            all_metas.append(p)
+        for p in ai_round:
+            seen_ai.add(p["payload"])
+        if round_num > 1 and pending_source.startswith("analysis"):
+            chained_rounds += 1
+        print(
+            f":: Round {round_num}/{args.rounds} : {len(ai_round)} AI + {len(wl_round)} wordlist payloads "
+            f"({len(round_payloads)} total) -> ffuf (-input-cmd {getattr(args, 'input_provider', 'fast')})",
+            file=sys.stderr,
+        )
+        baseline = probe_baseline(tmpl, primary, base_cookie, args.timeout, verify_tls)
+        label = f"round{round_num}"
+        print(f"[ffuf] round {round_num}: launching ffuf for {len(round_payloads)} payloads...", file=sys.stderr)
+        raw_results, ffuf_seconds = run_ffuf_once(
+            args, tmpl, primary, base_cookie, args.output, label, round_payloads
+        )
+        timings["ffuf"] += ffuf_seconds
+        print(
+            f"[ffuf] round {round_num}: completed in {ffuf_seconds:.2f}s, raw results={len(raw_results)}",
+            file=sys.stderr,
+        )
+        # Detect expired session (large share of 401/403 when baseline wasn't denied).
+        denied = sum(1 for r in raw_results if r["status"] in (401, 403))
+        if (
+            raw_results
+            and denied >= max(2, int(len(raw_results) * 0.6))
+            and baseline.get("status") not in (401, 403)
+            and primary.username
+            and primary.password
+        ):
+            print("[auth] large number of 401/403 responses; attempting session refresh", file=sys.stderr)
+            if refresh_identity(primary, tmpl, args, brain):
+                baseline = probe_baseline(tmpl, primary, base_cookie, args.timeout, verify_tls)
+                raw_results, ffuf_seconds_retry = run_ffuf_once(
+                    args, tmpl, primary, base_cookie, args.output, label + "_retry", round_payloads
+                )
+                timings["ffuf"] += ffuf_seconds_retry
+
+        t_enrich = time.monotonic()
+        enriched = enrich_ffuf_results(
+            args, tmpl, primary, base_cookie, baseline, raw_results
+        )
+        enrich_seconds = time.monotonic() - t_enrich
+        timings["enrich"] += enrich_seconds
+        with open(os.path.join(dirs["hits"], f"hits_{label}.json"), "w", encoding="utf-8") as fh:
+            json.dump(enriched, fh, ensure_ascii=False, indent=2)
+        observed_hits.extend(collect_observed_hits(enriched, source=label, round_num=round_num))
+        all_enriched.extend(enriched)
+        selected = select_hits_for_brain(enriched, args.max_analyze_hits)
+        brain_hits = [hit_for_brain(h) for h in selected]
+        baseline_like_count = sum(1 for h in enriched if h.get("baseline_like"))
+        anomalous_count = len(enriched) - baseline_like_count
+        print(
+            f"[hits] round {round_num}: enriched={len(enriched)} in {enrich_seconds:.2f}s | "
+            f"anomalies={anomalous_count} baseline_like={baseline_like_count} "
+            f"signals={sum(1 for h in enriched if h.get('signals'))} hits->brain={len(brain_hits)}",
+            file=sys.stderr,
+        )
+        round_feedback = extract_feedback(selected, baseline, limit=8)
+        feedbacks_by_round[round_num] = round_feedback
+        all_feedback.extend(round_feedback)
+        with open(os.path.join(dirs["hits"], f"feedback_{label}.json"), "w", encoding="utf-8") as fh:
+            json.dump(round_feedback, fh, ensure_ascii=False, indent=2)
+        assessment = assess_anomalies(
+            enriched,
+            baseline,
+            findings,
+            leads_count=len(leads),
+            observations_count=len(observed_hits),
+        )
+        print(
+            f"[anomaly] round {round_num}: score={assessment.get('score')} level={assessment.get('level')} "
+            f"reasons={','.join(assessment.get('reasons') or []) or 'none'} "
+            f"unexplained={assessment.get('unexplained_anomalies', 0)} feedback={len(round_feedback)}",
+            file=sys.stderr,
+        )
+        for h in selected[:3]:
+            sig = ",".join(h.get("signals") or []) or ("baseline-like" if h.get("baseline_like") else "diff")
+            print(
+                f"  {h['status']:>3}  {h['length']:>6}B  {h['payload'][:60]!r}  [{h['category']}]  {sig[:70]}",
+                file=sys.stderr,
+            )
+            if args.verbose:
+                print(f"       snippet={h.get('body_snippet', '')[:160]!r}", file=sys.stderr)
+        analysis_ctx = brain_context(
+            tmpl,
+            baseline,
+            pub_ids,
+            {
+                "techniques_hint": args.techniques or "",
+                "previous_round_summary": (payload_history[-1]["summary"] if payload_history else "")[:300],
+                "previous_findings_count": len(findings),
+                "response_feedback": feedback_for_brain(round_feedback, limit=5),
+                "prior_findings": [
+                    {"category": f.get("category"), "title": str(f.get("title") or "")[:100]}
+                    for f in findings[:8]
+                ],
+                **({"user_instruction": user_prompt[:600]} if user_prompt else {}),
+            },
+        )
+        next_count = args.count if round_num < args.rounds else 0
+        analysis_skipped = False
+        tier_mode = str(getattr(args, "reasoning_tier", "auto") or "auto").lower()
+        initial_tier = "deep" if tier_mode == "deep" else "cheap"
+        analysis_tier = initial_tier
+        deep_escalated = False
+        if round_num == args.rounds and anomalous_count == 0:
+            analysis = {
+                "summary": "No anomalous responses observed in final round; analysis call skipped.",
+                "findings": [],
+                "next_payloads": [],
+                "skipped": True,
+                "reason": "no_anomalous_hits",
+            }
+            brain_seconds = 0.0
+            analysis_skipped = True
+            print(
+                f"[brain] round {round_num}: no anomalous hits and this is the final round; "
+                "skipping model analysis to save tokens",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"[brain] round {round_num}: analyzing {len(brain_hits)} hit(s) "
+                f"({'final round, no follow-up payloads' if next_count == 0 else f'up to {next_count} next payloads'})...",
+                file=sys.stderr,
+            )
+            t_brain = time.monotonic()
+            try:
+                analysis, _ = brain.analyze_round(
+                    analysis_ctx,
+                    round_num,
+                    brain_hits,
+                    next_count=next_count,
+                    avoid=list(seen_ai),
+                    reasoning_tier=initial_tier,
+                )
+                analysis_ok_rounds += 1
+            except BrainError as exc:
+                print(f"[!] Brain analysis error in round {round_num}: {sanitize_error_message(exc)}", file=sys.stderr)
+                warnings.append(f"analysis round {round_num} fell back to deterministic review: {exc}")
+                analysis = {
+                    "summary": (
+                        f"Deterministic fallback analysis: {anomalous_count} anomalous response(s), "
+                        f"{len(findings)} confirmed finding(s), {len(round_feedback)} feedback item(s)."
+                    )[:400],
+                    "findings": [],
+                    "next_payloads": [],
+                    "fallback": True,
+                }
+            brain_seconds = time.monotonic() - t_brain
+            print(
+                f"[brain] round {round_num}: analysis done in {brain_seconds:.2f}s | "
+                f"raw findings={len(analysis.get('findings') or [])} next_payloads={len(analysis.get('next_payloads') or [])}",
+                file=sys.stderr,
+            )
+        confirmed_raw, new_leads = split_model_findings(analysis.get("findings") or [])
+        findings_before = len(findings)
+        leads_before = len(leads)
+        findings = merge_findings(findings, confirmed_raw)
+        after_model_merge = len(findings)
+        findings = promote_deterministic_findings(enriched, findings, tmpl.url)
+        deterministic_added = max(0, len(findings) - after_model_merge)
+        leads[:] = merge_findings(leads, new_leads)
+        round_findings_added = len(findings) - findings_before
+        round_leads_added = len(leads) - leads_before
+
+        # Two-tier reasoning policy: cheap pass above; deep verification only
+        # when an ambiguous/unexplained anomaly produced no confirmation yet.
+        decision = decide_escalation(assessment, round_findings_added, tier_mode)
+        if decision.get("deep_verify") and not analysis_skipped:
+            print(
+                f"[brain] round {round_num}: escalating to deep reasoning pass "
+                f"(reason={decision.get('reason')}, anomaly_score={assessment.get('score')}, "
+                f"unexplained={assessment.get('unexplained_anomalies')})",
+                file=sys.stderr,
+            )
+            deep_analysis_ctx = dict(analysis_ctx)
+            deep_analysis_ctx["prior_findings"] = [
+                {"category": f.get("category"), "title": str(f.get("title") or "")[:100]}
+                for f in findings[:8]
+            ]
+            t_deep = time.monotonic()
+            try:
+                deep_analysis, _ = brain.analyze_round(
+                    deep_analysis_ctx,
+                    round_num,
+                    brain_hits,
+                    next_count=next_count,
+                    avoid=list(seen_ai),
+                    reasoning_tier="deep",
+                    extra_task=(
+                        "Deep verification of ambiguous anomalies only; findings from the cheap pass "
+                        "and existing deterministic promotions are already recorded."
+                    ),
+                )
+                deep_seconds = time.monotonic() - t_deep
+                brain_seconds += deep_seconds
+                analysis_tier = "deep"
+                deep_escalated = True
+                analysis_ok_rounds += 1
+                with open(os.path.join(dirs["brain"], f"analysis_{label}_deep.json"), "w", encoding="utf-8") as fh:
+                    json.dump(deep_analysis, fh, ensure_ascii=False, indent=2)
+                deep_confirmed, deep_leads = split_model_findings(deep_analysis.get("findings") or [])
+                findings = merge_findings(findings, deep_confirmed)
+                leads[:] = merge_findings(leads, deep_leads)
+                if deep_analysis.get("findings"):
+                    round_findings_added = len(findings) - findings_before
+                if deep_analysis.get("summary") and not analysis.get("summary"):
+                    analysis["summary"] = deep_analysis["summary"]
+                # Merge follow-up payloads from the deep pass (deduped).
+                seen_next = {p["payload"] for p in analysis.get("next_payloads") or []}
+                for p in deep_analysis.get("next_payloads") or []:
+                    if p["payload"] not in seen_next:
+                        analysis.setdefault("next_payloads", []).append(p)
+                        seen_next.add(p["payload"])
+                escalation_events.append(
+                    {
+                        "round": round_num,
+                        "tier": "deep",
+                        "reason": decision.get("reason"),
+                        "anomaly_score": assessment.get("score"),
+                        "unexplained_anomalies": assessment.get("unexplained_anomalies"),
+                        "seconds": round(deep_seconds, 3),
+                        "findings_added": len(findings) - findings_before,
+                    }
+                )
+            except BrainError as exc:
+                print(f"[!] Deep reasoning pass failed in round {round_num}: {sanitize_error_message(exc)}", file=sys.stderr)
+                warnings.append(f"deep analysis round {round_num}: {exc}")
+        else:
+            print(
+                f"[reasoning] round {round_num}: tier={analysis_tier} ({decision.get('reason')})",
+                file=sys.stderr,
+            )
+        print(
+            f"[findings] round {round_num}: confirmed={len(findings)} (+{round_findings_added}) "
+            f"leads={len(leads)} (+{round_leads_added}) deterministic_promotions={deterministic_added}",
+            file=sys.stderr,
+        )
+        if args.verbose:
+            for f in findings:
+                print(
+                    f"           - [{f.get('severity', 'info').upper()}] {f.get('title', '')[:120]} "
+                    f"({f.get('category', '')}, conf={f.get('confidence', 0):.2f}, occurrences={len(f.get('occurrences') or [])})",
+                    file=sys.stderr,
+                )
+        with open(os.path.join(dirs["brain"], f"analysis_{label}.json"), "w", encoding="utf-8") as fh:
+            json.dump(analysis, fh, ensure_ascii=False, indent=2)
+        payload_history.append(
+            {
+                "round": round_num,
+                "payloads": [h["payload"] for h in enriched],
+                "top_hits": [hit_for_brain(h) for h in enriched[:5]],
+                "summary": analysis.get("summary", ""),
+            }
+        )
+        round_reports.append(
+            {
+                "round": round_num,
+                "payloads_tested": len(round_payloads),
+                "responses": len(enriched),
+                "anomalous_responses": anomalous_count,
+                "baseline_like_responses": baseline_like_count,
+                "hits_sent_to_brain": len(brain_hits),
+                "signals": [
+                    {"payload": h["payload"], "signals": h["signals"], "status": h["status"]}
+                    for h in enriched
+                    if h["signals"]
+                ],
+                "summary": analysis.get("summary", ""),
+                "analysis_skipped": analysis_skipped,
+                "findings_count": round_findings_added,
+                "leads_count": round_leads_added,
+                "deterministic_promotions": deterministic_added,
+                "feedback_items": len(round_feedback),
+                "feedback_mutations": sum(1 for p in round_payloads if p.get("mutation") == "feedback_guided"),
+                "analysis_derived_payloads": sum(1 for p in round_payloads if p.get("mutation") == "analysis_feedback"),
+                "anomaly_assessment": {
+                    "score": assessment.get("score"),
+                    "level": assessment.get("level"),
+                    "reasons": assessment.get("reasons"),
+                    "unexplained_anomalies": assessment.get("unexplained_anomalies"),
+                    "explained_by_findings": assessment.get("explained_by_findings"),
+                },
+                "reasoning_tier": analysis_tier,
+                "deep_escalation": deep_escalated,
+                "derived_from_analysis_round": round_num - 1 if pending_source.startswith("analysis") else None,
+                "ffuf_seconds": round(ffuf_seconds, 3),
+                "enrich_seconds": round(enrich_seconds, 3),
+                "brain_seconds": round(brain_seconds, 3),
+            }
+        )
+
+        if round_num < args.rounds:
+            next_payloads = analysis.get("next_payloads") or []
+            next_payloads = [p for p in next_payloads if p["payload"] not in seen]
+            for p in next_payloads:
+                p.setdefault("mutation", "analysis_feedback")
+                p.setdefault(
+                    "rationale",
+                    f"feedback-guided mutation from round {round_num} analysis",
+                )
+            # Deterministic feedback-guided mutations (filter evasion / signal
+            # confirmations) complement and fall back for model proposals.
+            fb_mutations = generate_feedback_mutations(
+                round_feedback,
+                count=max(1, args.count),
+                avoid=list(seen_ai) + [p["payload"] for p in next_payloads],
+                url_position=tmpl.fuzz_in_url(),
+            )
+            strong_feedback = any(
+                fb.get("filter_behavior") in ("rejected", "encoded", "error_echo", "reflected")
+                or fb.get("signals")
+                or fb.get("reflected")
+                or fb.get("time_based_candidate")
+                for fb in round_feedback
+            )
+            if strong_feedback and next_payloads and len(next_payloads) >= args.count and fb_mutations:
+                # Reserve a small slice of the next round for deterministic
+                # mutations derived directly from observed feedback.
+                reserve = min(2, max(1, args.count // 8))
+                next_payloads = next_payloads[: max(0, args.count - reserve)] + fb_mutations[:reserve]
+            elif len(next_payloads) < args.count:
+                next_payloads = next_payloads + fb_mutations[: max(0, args.count - len(next_payloads))]
+            if novelty_scorer is not None and next_payloads:
+                next_payloads, expl = ensure_exploration_budget(
+                    next_payloads,
+                    novelty_scorer,
+                    budget=float(getattr(args, "exploration_budget", 0.25) or 0.0),
+                    url_position=tmpl.fuzz_in_url(),
+                )
+                exploration_summaries.append({"phase": f"round{round_num}_mutation", **expl})
+            for p in next_payloads:
+                if p.get("parent_payload") or p.get("mutation") in ("feedback_guided", "exploration_budget"):
+                    mutation_lineage.append(
+                        {
+                            "from_round": round_num,
+                            "to_round": round_num + 1,
+                            "payload": p.get("payload"),
+                            "parent_payload": p.get("parent_payload"),
+                            "mutation": p.get("mutation"),
+                            "mutation_reason": p.get("mutation_reason") or p.get("rationale"),
+                            "category": p.get("category"),
+                        }
+                    )
+            if len(next_payloads) < min(args.count, 5):
+                follow_focus = (
+                    f"Follow up on round {round_num}. Summary: {analysis.get('summary', '')[:300]}. "
+                    f"Prioritize feedback-guided confirmations and filter-evasion bypasses for observed leads."
+                )
+                try:
+                    extra, _ = brain.generate_payloads(
+                        analysis_ctx,
+                        count=args.count,
+                        focus=follow_focus,
+                        avoid=list(seen_ai) + [p["payload"] for p in next_payloads],
+                        extra_rules=effective_prompt_extra,
+                    )
+                    if novelty_scorer is not None and extra:
+                        extra = annotate_payloads(extra, novelty_scorer)
+                    merged = next_payloads + [p for p in extra if p["payload"] not in seen]
+                except BrainError as exc:
+                    warnings.append(f"follow-up generation round {round_num}: {exc}")
+                    merged = next_payloads
+                dedup = {}
+                for p in merged:
+                    dedup[p["payload"]] = p
+                pending = list(dedup.values())[: args.count]
+                pending_source = f"analysis_round{round_num}+generated"
+            else:
+                pending = next_payloads[: args.count]
+                pending_source = f"analysis_round{round_num}"
+
+    # ------------------------------------------------------------------
+    # Authorization differential phase
+    # ------------------------------------------------------------------
+    print(":: Stage  : 4/6 post-fuzzing checks (authorization/framework)", file=sys.stderr)
+    args._framework_selection = selection
+    authz_report: Optional[Dict[str, Any]] = None
+    if args.authz and not baseline_failed:
+        if not (primary.authenticated or (secondary and secondary.authenticated)):
+            print(
+                "[authz] No authenticated identity available; skipping differential authorization phase. "
+                "Supply --user/--password, raw auth, or --register.",
+                file=sys.stderr,
+            )
+            authz_report = {"skipped": True, "reason": "no authenticated identity"}
+        else:
+            authz_report = run_authz_phase(
+                args,
+                tmpl,
+                base_cookie,
+                primary,
+                secondary,
+                brain,
+                context,
+                findings,
+                seen,
+                dirs,
+                timings,
+                all_metas,
+                errors,
+            )
+
+    # ------------------------------------------------------------------
+    # Framework deep-scan deterministic checks (only when -owasp/-apisec/-webapi)
+    # ------------------------------------------------------------------
+    observations_final = list(baseline.get("observations") or [])
+    framework_scan: Optional[Dict[str, Any]] = None
+    pflags: Dict[str, bool] = {}
+    if framework_mode and not baseline_failed:
+        passive_findings, extra_notes, pflags = run_framework_passive_checks(
+            args, tmpl, base_cookie, primary, baseline, selection
+        )
+        findings = merge_findings(findings, passive_findings)
+        for note in extra_notes:
+            if note not in observations_final:
+                observations_final.append(note)
+
+    # ------------------------------------------------------------------
+    # SSRF OAST phase (explicit --ssrf or API7 selection; skipped on dry-run/baseline failure)
+    # ------------------------------------------------------------------
+    ssrf_oast_results: Optional[Dict[str, Any]] = None
+    if ssrf_enabled:
+        print(":: Stage  : 5/6 SSRF OAST probe phase", file=sys.stderr)
+        ssrf_oast_results = run_ssrf_oast_phase(
+            args,
+            tmpl,
+            primary,
+            base_cookie,
+            args.output,
+            findings,
+            observations_final,
+            all_metas,
+            timings,
+            errors,
+            baseline_failed=baseline_failed,
+        )
+
+    # ------------------------------------------------------------------
+    # Verification oracles beyond SSRF (timing / XSS DOM / optional race & second-order)
+    # ------------------------------------------------------------------
+    if not baseline_failed:
+        print(":: Stage  : 5b/6 verification oracles (timing / DOM-XSS / optional race & second-order)", file=sys.stderr)
+        oracle_results = run_oracle_phase(
+            args,
+            tmpl,
+            primary,
+            base_cookie,
+            all_enriched,
+            findings,
+            leads,
+            observed_hits,
+            dirs,
+            timings,
+            verify_tls,
+        )
+
+    # Canonicalize/dedupe observed hits and promote high-precision content signals before reporting.
+    print(":: Stage  : 6/6 canonicalizing evidence and writing report/artifacts", file=sys.stderr)
+    observed_hits[:] = dedupe_observed_hits(observed_hits)
+    before_final_promotion = len(findings)
+    findings[:] = promote_deterministic_findings(observed_hits, findings, tmpl.url)
+    if len(findings) != before_final_promotion:
+        print(
+            f"[findings] final deterministic promotion added {len(findings) - before_final_promotion} finding(s)",
+            file=sys.stderr,
+        )
+    # Build the stateful session graph from endpoints, identities, resources,
+    # feedback observations and authz/fixed-URL probe sequences.
+    state_graph = build_state_graph(
+        tmpl.url,
+        tmpl.keyword,
+        pub_ids,
+        baseline,
+        all_enriched,
+        findings,
+        authz_report,
+        all_feedback,
+        round_reports,
+    )
+    state_graph_path = os.path.join(dirs["hits"], "state_graph.json")
+    save_state_graph(state_graph_path, state_graph)
+    sg_summary = state_graph.get("summary") or {}
+    print(
+        f"[state] graph nodes={sg_summary.get('nodes', 0)} edges={sg_summary.get('edges', 0)} "
+        f"resources={sg_summary.get('resources', 0)} sequences={sg_summary.get('sequences', 0)} "
+        f"-> {state_graph_path}",
+        file=sys.stderr,
+    )
+    if framework_mode and not baseline_failed:
+        authz_ran = bool(
+            authz_report
+            and not authz_report.get("skipped")
+            and not authz_report.get("error")
+            and int(authz_report.get("comparisons_count") or 0) > 0
+        )
+        check_flags = {
+            "authz_ran": authz_ran,
+            "auth_configured": bool(primary.authenticated),
+            "anonymous_compared": authz_ran,
+            "canary_ran": bool(round_reports),
+            "passive_ran": bool(pflags.get("passive_ran")),
+            "sensitive_check_ran": bool(pflags.get("sensitive_check_ran")),
+            "inventory_probe_ran": bool(pflags.get("inventory_probe_ran")),
+        }
+        framework_scan = evaluate_framework_scan(selection, all_metas, findings, check_flags)
+
+    # ------------------------------------------------------------------
+    # Write report
+    # ------------------------------------------------------------------
+    finished = dt.datetime.now(dt.timezone.utc).isoformat()
+    report_formats = resolve_report_formats(getattr(args, "report_formats", None))
+    usage = brain.usage_summary()
+    authz_ran = bool(
+        authz_report
+        and not authz_report.get("skipped")
+        and not authz_report.get("error")
+        and int(authz_report.get("comparisons_count") or 0) > 0
+    )
+    authz_completed = bool(authz_report and not authz_report.get("skipped") and not authz_report.get("error"))
+    ffuf_executed = bool(round_reports or authz_ran)
+    exit_code = 3 if baseline_failed else (4 if errors else 0)
+    total_payloads = sum(r["payloads_tested"] for r in round_reports)
+    if authz_report and not authz_report.get("skipped"):
+        total_payloads += int(authz_report.get("payload_count") or 0) * max(
+            1, len(authz_report.get("identities") or [])
+        )
+        fu_info = authz_report.get("followup") or {}
+        total_payloads += int(fu_info.get("executed") or 0) * max(
+            1, len(authz_report.get("identities") or [])
+        )
+    oast_preview: Optional[Dict[str, Any]] = None
+    if ssrf_oast_results is not None:
+        oast_preview = dict(ssrf_oast_results)
+        if oast_preview.get("status") in ("completed", "no_callbacks"):
+            total_payloads += int(oast_preview.get("probes_count") or 0)
+    elapsed = round(time.monotonic() - run_started, 3)
+    categories_tested = sorted({m.get("category", "generic") for m in all_metas if m.get("category")})
+    techniques_count = len({m.get("technique") for m in all_metas if m.get("technique")})
+    max_prompt_chars = max([c.get("prompt_chars", 0) for c in usage.get("by_call", [])] or [0])
+    tokens_per_finding = round(usage["total_tokens"] / len(findings), 1) if findings else None
+    novelty_report = novelty_summary(
+        all_metas,
+        novelty_scorer,
+        budget=float(getattr(args, "exploration_budget", 0.25) or 0.0),
+        extra={
+            "enabled": bool(novelty_scorer),
+            "threshold": NOVELTY_HIGH_THRESHOLD,
+            "exploration": exploration_summaries,
+        },
+    )
+    if novelty_scorer is None:
+        novelty_report["enabled"] = False
+        novelty_report["budget_met"] = True
+    executed_feedback_mutations = sum(int(r.get("feedback_mutations") or 0) for r in round_reports)
+    executed_analysis_mutations = sum(int(r.get("analysis_derived_payloads") or 0) for r in round_reports)
+    mutation_loop_report = {
+        "feedback_items_total": len(all_feedback),
+        "rounds_with_feedback": [r for r, items in sorted(feedbacks_by_round.items()) if items],
+        "linked_rounds": chained_rounds,
+        "feedback_guided_rounds": sum(
+            1 for r in round_reports
+            if r.get("derived_from_analysis_round") and int(r.get("feedback_items") or 0) > 0
+        ),
+        "deterministic_mutations_executed": executed_feedback_mutations,
+        "analysis_derived_payloads_executed": executed_analysis_mutations,
+        "lineage": mutation_lineage[:24],
+        "rounds": [
+            {
+                "round": r.get("round"),
+                "feedback_items": r.get("feedback_items", 0),
+                "feedback_mutations": r.get("feedback_mutations", 0),
+                "analysis_derived_payloads": r.get("analysis_derived_payloads", 0),
+                "reasoning_tier": r.get("reasoning_tier"),
+                "deep_escalation": r.get("deep_escalation"),
+            }
+            for r in round_reports
+        ],
+    }
+    reasoning_report = {
+        "mode": str(getattr(args, "reasoning_tier", "auto") or "auto"),
+        "policy": "cheap default; deep escalation only for ambiguous/unexplained anomalies with no confirmation",
+        "escalations": escalation_events,
+        "tier_counts": usage.get("tier_counts") or {},
+        "tier_tokens": usage.get("tier_tokens") or {},
+    }
+    oracle_report: Optional[Dict[str, Any]] = None
+    if oracle_results is not None:
+        oracle_report = dict(oracle_results)
+        oracle_report["artifact"] = os.path.relpath(oracle_results.get("artifact", ""), args.output) if oracle_results.get("artifact") else None
+    stages = ["authenticate" if (primary.authenticated or primary.cookies) else "anonymous-baseline"]
+    if initial_generation_ok:
+        stages.append("ai-payload-generation")
+    if round_reports:
+        stages.append("ffuf-fuzzing")
+    if analysis_ok_rounds:
+        stages.append("brain-analysis")
+    if chained_rounds:
+        stages.append("adaptive-refinement")
+    if args.authz and authz_completed:
+        stages.append("authorization-differential")
+    if ssrf_oast_results and ssrf_oast_results.get("status") in ("completed", "no_callbacks"):
+        stages.append("ssrf-oast")
+    if oracle_results and oracle_results.get("status") == "completed":
+        stages.append("verification-oracles")
+    stages.append("state-graph")
+    stages.append("reporting")
+
+    leads_json = os.path.join(dirs["findings"], "leads.json")
+    observations_json = os.path.join(dirs["hits"], "observations.json")
+    with open(os.path.join(dirs["findings"], "findings.json"), "w", encoding="utf-8") as fh:
+        json.dump(findings, fh, ensure_ascii=False, indent=2)
+    with open(leads_json, "w", encoding="utf-8") as fh:
+        json.dump(leads, fh, ensure_ascii=False, indent=2)
+    with open(observations_json, "w", encoding="utf-8") as fh:
+        json.dump(observed_hits, fh, ensure_ascii=False, indent=2)
+    usage_json_path = os.path.join(dirs["brain"], "usage.json")
+    with open(usage_json_path, "w", encoding="utf-8") as fh:
+        json.dump(usage, fh, ensure_ascii=False, indent=2)
+
+    observed_hits_report = [
+        {
+            "source": h.get("source", ""),
+            "round": h.get("round"),
+            "payload": str(h.get("payload") or "")[:160],
+            "category": str(h.get("category") or "")[:60],
+            "status": h.get("status"),
+            "length": h.get("length"),
+            "delta_length": h.get("delta_length"),
+            "signals": (h.get("signals") or [])[:5],
+            "signal_markers": dict(h.get("signal_markers") or {}),
+            "body_snippet": str(redact_sensitive_text(str(h.get("body_snippet") or "")))[:220],
+        }
+        for h in observed_hits[:50]
+    ]
+
+    report_errors = [sanitize_error_message(e) for e in errors]
+    report = {
+        "tool": "zipia",
+        "tool_alias": "ffuf-ai",
+        "version": TOOL_VERSION,
+        "model": args.model,
+        "model_display": MODEL_DISPLAY_NAME,
+        "provider": {
+            "backend": brain.backend,
+            "model": args.model,
+            "resolved_model": brain.model,
+            "auto_free": bool(getattr(brain, "auto_free", False)),
+            "model_switches": int(getattr(brain, "model_switches", 0) or 0),
+            "api_model": brain.api_model if brain.api_base else None,
+            "api_base": brain.api_base or None,
+        },
+        "target": tmpl.url,
+        "method": tmpl.method,
+        "user_prompt": user_prompt,
+        "fuzz_locations": context["fuzz_locations"],
+        "finished_utc": finished,
+        "authorized_use_only": True,
+        "elapsed_seconds": elapsed,
+        "exit_code": exit_code,
+        "partial": exit_code != 0,
+        "brain_usage": usage,
+        "authentication": {
+            "primary": primary.public(),
+            "secondary": secondary.public() if secondary else None,
+            "anonymous_used": True,
+        },
+        "baseline": {**baseline_public(baseline), "norm_hash": baseline.get("norm_hash")},
+        "observations": observations_final,
+        "framework_scan": framework_scan,
+        "wordlists": {
+            "loaded": len(wordlist_queue),
+            "custom": c_info,
+            "seclists": sl_info,
+            "warnings": wordlist_data.get("warnings") or [],
+            "scheduled_by_round": {str(k): len(v) for k, v in wordlist_chunks.items()},
+        },
+        "rounds": round_reports,
+        "authz": authz_report,
+        "ssrf_oast": oast_preview,
+        "novelty": novelty_report,
+        "mutation_loop": mutation_loop_report,
+        "reasoning": reasoning_report,
+        "oracles": oracle_report,
+        "state_graph": {
+            "summary": sg_summary,
+            "artifact": "hits/state_graph.json",
+        },
+        "findings": findings,
+        "leads": leads,
+        "observed_hits": observed_hits_report,
+        "counts": {
+            "observed": len(observed_hits),
+            "leads": len(leads),
+            "findings": len(findings),
+        },
+        "telemetry": {
+            "elapsed_seconds": elapsed,
+            "brain_seconds": usage.get("wall_seconds", 0),
+            "auth_seconds": round(timings["auth"], 3),
+            "ffuf_seconds": round(timings["ffuf"], 3),
+            "enrich_seconds": round(timings["enrich"], 3),
+            "oast_seconds": round(timings.get("oast", 0.0), 3),
+            "total_payloads_tested": total_payloads,
+            "payloads_per_second": round(total_payloads / elapsed, 2) if elapsed else 0,
+            "brain_calls": usage.get("calls", 0),
+            "brain_attempts": usage.get("attempts", usage.get("calls", 0)),
+            "brain_successful_calls": usage.get("successful_calls", 0),
+            "brain_failed_attempts": usage.get("failed_attempts", 0),
+            "brain_retries": usage.get("retries", 0),
+            "brain_max_retries": brain.max_retries,
+            "total_tokens": usage.get("total_tokens", 0),
+            "input_tokens": usage.get("input_tokens", 0),
+            "output_tokens": usage.get("output_tokens", 0),
+            "reasoning_tokens": usage.get("reasoning_tokens", 0),
+            "tokens_per_call": usage.get("avg_tokens_per_call", 0),
+            "tokens_per_finding": tokens_per_finding,
+            "avg_brain_call_seconds": round(usage.get("wall_seconds", 0) / usage["calls"], 2) if usage.get("calls") else 0,
+            "input_provider": getattr(args, "input_provider", "fast"),
+            "reasoning_escalations": len(escalation_events),
+            "reasoning_tier_counts": usage.get("tier_counts") or {},
+            "oracle_seconds": round(timings.get("oracles", 0.0), 3),
+            "oracle_checks": int((oracle_results or {}).get("checks_count") or 0),
+            "oracle_confirmed": int((oracle_results or {}).get("confirmed_count") or 0),
+            "feedback_items": len(all_feedback),
+            "feedback_mutations_executed": executed_feedback_mutations,
+            "novelty_mean": novelty_report.get("mean_score"),
+            "novelty_high_ratio": novelty_report.get("high_novelty_ratio"),
+            "state_graph_nodes": sg_summary.get("nodes", 0),
+            "state_graph_edges": sg_summary.get("edges", 0),
+            "state_graph_sequences": sg_summary.get("sequences", 0),
+        },
+        "coverage": {
+            "categories_tested": categories_tested,
+            "categories_count": len(categories_tested),
+            "techniques_count": techniques_count,
+            "capabilities": {
+                "ffuf_input_cmd_integration": ffuf_executed,
+                "ai_payload_generation": bool(all_metas),
+                "baseline_noise_filtering": bool(round_reports or authz_ran),
+                "adaptive_chaining": chained_rounds > 0,
+                "auto_authentication": bool(primary.authenticated),
+                "auto_registration": bool(
+                    (primary.generated and primary.authenticated)
+                    or (secondary and secondary.generated and secondary.authenticated)
+                ),
+                "authorization_differential": authz_ran,
+                "fixed_url_cross_user_check": bool(authz_report and authz_report.get("fixed_url_checks")),
+                "ssrf_interactsh_oast": bool(
+                    ssrf_oast_results
+                    and ssrf_oast_results.get("status") in ("completed", "no_callbacks")
+                    and ssrf_oast_results.get("registered")
+                ),
+                "silent_mode": bool(getattr(args, "silent", False)),
+                "organized_artifacts": True,
+                "owasp_mapping": bool(framework_scan or any(f.get("owasp_refs") for f in findings)),
+                "framework_deep_scan": bool(framework_scan),
+                "seclists_wordlists": bool((sl_info or {}).get("added")),
+                "custom_wordlists": bool((c_info or {}).get("entries")),
+                "context_budget_guard": bool(usage.get("calls", 0) > 0),
+                "novelty_exploration": bool(novelty_report.get("budget_met")),
+                "feedback_guided_mutation": bool(chained_rounds > 0 and mutation_loop_report.get("feedback_items_total", 0) > 0),
+                "stateful_session_graph": bool(sg_summary.get("sequences", 0) > 0 and sg_summary.get("edges", 0) > 0),
+                "verification_oracles": bool(oracle_results and oracle_results.get("status") == "completed"),
+            },
+        },
+        "chaining": {
+            "stages_completed": stages,
+            "rounds_executed": len(round_reports),
+            "adaptive_rounds_linked": chained_rounds,
+            "feedback_guided_rounds": mutation_loop_report.get("feedback_guided_rounds", 0),
+            "state_graph_nodes": sg_summary.get("nodes", 0),
+            "state_graph_edges": sg_summary.get("edges", 0),
+            "state_graph_sequences": sg_summary.get("sequences", 0),
+            "authz_after_fuzz": bool(args.authz),
+            "ssrf_oast_after_fuzz": bool(
+                ssrf_oast_results
+                and ssrf_oast_results.get("status") in ("completed", "no_callbacks")
+            ),
+        },
+        "context_budget": {
+            "max_prompt_chars": MAX_PROMPT_CHARS,
+            "observed_max_prompt_chars": max_prompt_chars,
+            "max_response_chars": max([c.get("response_chars", 0) for c in usage.get("by_call", [])] or [0]),
+            "overflow_guard": True,
+            "clipped_fields": ["body_snippet", "avoid_list", "hits", "comparisons", "baseline_snippet"],
+        },
+        "errors": report_errors,
+        "warnings": [sanitize_error_message(w) for w in warnings],
+        "references": OWASP_REFERENCE_SOURCES,
+        "report_formats": report_formats,
+        "artifacts": {
+            "run_dir": args.output,
+            **{
+                f"report_{fmt}": os.path.join(args.output, f"report.{fmt}")
+                for fmt in report_formats
+            },
+            "auth_state": auth_state_path,
+            "auth_summary": os.path.join(dirs["auth"], "summary.json"),
+            "plans_dir": dirs["plans"],
+            "raw_dir": dirs["raw"],
+            "hits_dir": dirs["hits"],
+            "brain_dir": dirs["brain"],
+            "authz_dir": dirs["authz"],
+            "identity_matrix": os.path.join(dirs["authz"], "identity_matrix.json"),
+            "findings_dir": dirs["findings"],
+            "leads_json": leads_json,
+            "observations_json": observations_json,
+            "oracles_dir": dirs.get("oracles"),
+            "oracle_results": os.path.join(dirs["oracles"], "oracles_results.json") if dirs.get("oracles") else None,
+            "state_graph": state_graph_path,
+            "oast_dir": (oast_preview or {}).get("artifacts", {}).get("dir") if oast_preview else None,
+            "oast_results": (oast_preview or {}).get("artifacts", {}).get("results") if oast_preview else None,
+            "oast_interactions": (oast_preview or {}).get("artifacts", {}).get("interactions_raw") if oast_preview else None,
+            "oast_stdout": (oast_preview or {}).get("artifacts", {}).get("stdout") if oast_preview else None,
+            "oast_stderr": (oast_preview or {}).get("artifacts", {}).get("stderr") if oast_preview else None,
+        },
+    }
+    report["chaining"]["adaptive_chain_ok"] = chained_rounds > 0 or args.rounds <= 1
+    if isinstance(report.get("authz"), dict) and report["authz"].get("error"):
+        report["authz"]["error"] = sanitize_error_message(report["authz"]["error"])
+    report_json = os.path.join(args.output, "report.json")
+    with open(os.path.join(args.output, "telemetry.json"), "w", encoding="utf-8") as fh:
+        json.dump(report["telemetry"], fh, ensure_ascii=False, indent=2)
+    written_reports = write_report_formats(args.output, report, report_formats)
+    if not written_reports:
+        written_reports = [report_json]
+    for path in (
+        *written_reports,
+        os.path.join(args.output, "telemetry.json"),
+        usage_json_path,
+        os.path.join(dirs["findings"], "findings.json"),
+        leads_json,
+        observations_json,
+    ):
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    print(f":: Formats  : {', '.join(report_formats)} -> {args.output}/report.{{{','.join(report_formats)}}}", file=sys.stderr)
+
+    sev_counts: Dict[str, int] = {}
+    for f in findings:
+        sev_counts[f.get("severity", "info")] = sev_counts.get(f.get("severity", "info"), 0) + 1
+    sev_txt = " ".join(f"{k}={sev_counts[k]}" for k in ("critical", "high", "medium", "low", "info") if sev_counts.get(k))
+    print(f"\n:: Findings : {len(findings)}" + (f" ({sev_txt})" if sev_txt else ""), file=sys.stderr)
+    for i, f in enumerate(findings, 1):
+        refs = ",".join((f.get("owasp_refs") or [])[:3])
+        print(
+            f"  [{f['severity'].upper()}] {f['title']} | payload={f['payload'][:70]!r} | conf={f['confidence']:.2f} | refs={refs}",
+            file=sys.stderr,
+        )
+    if ssrf_enabled:
+        oast_final = ssrf_oast_results or {}
+        print(
+            f":: OAST     : {oast_final.get('status', 'skipped')} | "
+            f"{int(oast_final.get('probes_count') or 0)} probes | "
+            f"{int(oast_final.get('callbacks_count') or 0)} callbacks",
+            file=sys.stderr,
+        )
+    print(f":: Tokens   : {_token_summary_line(usage)}", file=sys.stderr)
+    print(
+        f":: Timing   : {elapsed}s total | ffuf={report['telemetry']['ffuf_seconds']}s "
+        f"enrich={report['telemetry']['enrich_seconds']}s brain={report['telemetry']['brain_seconds']}s | "
+        f"{report['telemetry']['payloads_per_second']} payloads/s",
+        file=sys.stderr,
+    )
+    if wordlist_queue:
+        print(
+            f":: Wordlists : {len(wordlist_queue)} payloads "
+            f"(custom={c_info.get('entries', 0)}, SecLists={sl_info.get('added', 0)})",
+            file=sys.stderr,
+        )
+    if framework_scan:
+        cats = framework_scan.get("categories") or {}
+        covered = sum(1 for x in cats.values() if str(x.get("status", "")).startswith("covered"))
+        print(f":: OWASP/API: {covered}/{len(cats)} selected categories covered ({framework_scan.get('banner', '')})", file=sys.stderr)
+    if args.verbose:
+        print(
+            f":: Evidence : observed={len(observed_hits)} leads={len(leads)} findings={len(findings)} "
+            f"| prompts_max={max_prompt_chars} chars",
+            file=sys.stderr,
+        )
+    md_path = os.path.join(args.output, "report.md")
+    print(
+        f":: Report   : {md_path if 'md' in report_formats else written_reports[0]}",
+        file=sys.stderr,
+    )
+    print(
+        f":: Formats  : " + ", ".join(os.path.join(args.output, f"report.{f}") for f in report_formats),
+        file=sys.stderr,
+    )
+    if exit_code:
+        print(
+            f":: Status   : incomplete (exit {exit_code}); {len(errors)} error(s); see report Errors section",
+            file=sys.stderr,
+        )
+    if not findings and not args.silent and not errors:
+        print(
+            "[hint] No findings yet. Try increasing --rounds/--count, adding --authz for access-control testing, "
+            "or use --register/--user for authenticated areas.",
+            file=sys.stderr,
+        )
+    return exit_code
+
+
+def decode_jwt_claims(identity: Optional[Identity]) -> Dict[str, Any]:
+    if not identity:
+        return {}
+    auth = identity.headers.get("Authorization", "")
+    if not auth.lower().startswith("bearer "):
+        return {}
+    token = auth.split(None, 1)[1].strip()
+    parts = token.split(".")
+    if len(parts) < 2:
+        return {}
+    try:
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        data = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8", "replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def identity_owner_markers(identity: Optional[Identity]) -> Tuple[List[str], List[str]]:
+    """Return (string_markers, numeric_markers) that identify the primary user's data."""
+    strings: List[str] = []
+    numbers: List[str] = []
+    if identity:
+        if identity.username:
+            strings.append(identity.username.lower())
+        claims = decode_jwt_claims(identity)
+        stack = [claims]
+        while stack:
+            obj = stack.pop()
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    kl = str(k).lower()
+                    if kl in ("email", "username", "name", "sub") and isinstance(v, str) and len(v) >= 3:
+                        strings.append(v.lower())
+                    elif kl in ("id", "userid", "user_id", "uid", "account_id") and isinstance(v, (int, str)) and str(v).isdigit():
+                        numbers.append(str(v))
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(obj, list):
+                stack.extend(obj)
+    return sorted(set(strings))[:8], sorted(set(numbers))[:4]
+
+
+def body_contains_owner_marker(body: str, identity: Optional[Identity]) -> bool:
+    if not body or not identity:
+        return False
+    low = body.lower()
+    strings, numbers = identity_owner_markers(identity)
+    for s in strings:
+        if len(s) >= 4 and s in low:
+            return True
+    for n in numbers:
+        if re.search(rf'"(?:user_?id|owner(?:_?id)?|uid|account_?id|sub)"\s*:\s*"?{re.escape(n)}"?', low):
+            return True
+    return False
+
+
+def _matrix_response_bucket(
+    response: Dict[str, Any],
+    secrets: List[str],
+    payload: Optional[str] = None,
+) -> Dict[str, Any]:
+    payloads = [payload] if payload else None
+    snippet = response.get("body_snippet")
+    if snippet is None:
+        snippet = response.get("snippet", "")
+    hash_val = response.get("body_hash")
+    if not hash_val:
+        hash_val = body_hash(canonicalize_body(str(snippet or ""), payloads))
+    out: Dict[str, Any] = {
+        "status": response.get("status"),
+        "length": response.get("length"),
+        "denied": response.get("denied"),
+        "body_hash": hash_val,
+        "snippet": redact_secret_values(str(snippet or "")[:240], secrets),
+    }
+    if "similarity_to_primary" in response:
+        out["similarity_to_primary"] = response.get("similarity_to_primary")
+    if response.get("signals"):
+        out["signals"] = response.get("signals")
+    return out
+
+
+def build_identity_matrix_document(
+    pub_ids: List[Dict[str, Any]],
+    comparisons: List[Dict[str, Any]],
+    fixed_url_checks: List[Dict[str, Any]],
+    followup_comparisons: List[Dict[str, Any]],
+    followup_info: Dict[str, Any],
+    deterministic_findings: List[Dict[str, Any]],
+    primary: Identity,
+    secondary: Optional[Identity],
+) -> Dict[str, Any]:
+    secrets = collect_identity_secret_values(primary, secondary)
+    identities: List[Dict[str, Any]] = []
+    for item in pub_ids:
+        name = item.get("name", "")
+        mode = item.get("auth_mode")
+        if not mode:
+            if name == "anonymous":
+                mode = "anonymous"
+            elif name == "primary":
+                mode = primary.public().get("auth_mode", "anonymous")
+            elif name == "secondary" and secondary is not None:
+                mode = secondary.public().get("auth_mode", "anonymous")
+            else:
+                mode = "credential" if item.get("authenticated") else "anonymous"
+        fp = item.get("credential_fingerprint")
+        if not fp:
+            if name == "primary":
+                fp = identity_credential_fingerprint(primary)
+            elif name == "secondary":
+                fp = identity_credential_fingerprint(secondary)
+            else:
+                fp = ""
+        identities.append(
+            {
+                "name": name,
+                "username": item.get("username"),
+                "auth_mode": mode,
+                "credential_fingerprint": fp,
+                "verified": bool(item.get("verified")),
+                "authenticated": bool(item.get("authenticated")),
+            }
+        )
+
+    def matrix_comparison(comp: Dict[str, Any]) -> Dict[str, Any]:
+        payload = str(comp.get("payload") or "")
+        responses: Dict[str, Any] = {}
+        for name, resp in (comp.get("responses") or {}).items():
+            if not isinstance(resp, dict):
+                responses[name] = None
+                continue
+            responses[name] = _matrix_response_bucket(resp, secrets, payload=payload)
+        item: Dict[str, Any] = {
+            "payload": payload,
+            "category": comp.get("category", ""),
+            "technique": comp.get("technique", ""),
+            "responses": responses,
+        }
+        if comp.get("followup"):
+            item["followup"] = True
+        return item
+
+    matrix_comparisons = [matrix_comparison(c) for c in comparisons]
+    matrix_followups = [matrix_comparison(c) for c in followup_comparisons]
+    matrix_fixed: List[Dict[str, Any]] = []
+    proof_details: List[Dict[str, Any]] = []
+    for chk in fixed_url_checks:
+        item = {
+            "url": chk.get("url"),
+            "ownership_proof": bool(chk.get("ownership_proof")),
+            "ownership_label": chk.get("ownership_label")
+            or ("proven" if chk.get("ownership_proof") else "unverified"),
+        }
+        for key in ("primary", "secondary", "anonymous"):
+            bucket = chk.get(key)
+            if not isinstance(bucket, dict):
+                item[key] = None
+                continue
+            item[key] = _matrix_response_bucket(bucket, secrets)
+        matrix_fixed.append(item)
+        sec = chk.get("secondary") if isinstance(chk.get("secondary"), dict) else {}
+        proof_details.append(
+            {
+                "url": chk.get("url"),
+                "ownership_proof": bool(chk.get("ownership_proof")),
+                "ownership_label": item["ownership_label"],
+                "primary_status": (chk.get("primary") or {}).get("status"),
+                "secondary_status": sec.get("status"),
+                "similarity_to_primary": sec.get("similarity_to_primary"),
+            }
+        )
+    matrix_det: List[Dict[str, Any]] = []
+    for f in deterministic_findings:
+        matrix_det.append(
+            {
+                "title": redact_secret_values(str(f.get("title") or ""), secrets),
+                "severity": f.get("severity"),
+                "category": f.get("category"),
+                "payload": redact_secret_values(str(f.get("payload") or ""), secrets),
+                "ownership_proof": bool(f.get("ownership_proof")),
+                "ownership_label": f.get("ownership_label")
+                or ("proven" if f.get("ownership_proof") else "unverified"),
+                "followup": bool(f.get("followup")),
+                "evidence": redact_secret_values(str(f.get("evidence") or "")[:500], secrets),
+            }
+        )
+    return {
+        "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "identities": identities,
+        "comparisons": matrix_comparisons,
+        "followup_comparisons": matrix_followups,
+        "fixed_url_checks": matrix_fixed,
+        "ownership_proof_details": proof_details,
+        "deterministic_findings": matrix_det,
+        "followup": followup_info,
+        "secret_redaction": True,
+    }
+
+
+def run_authz_phase(
+    args: argparse.Namespace,
+    tmpl: RequestTemplate,
+    base_cookie: str,
+    primary: Identity,
+    secondary: Optional[Identity],
+    brain: Brain,
+    base_context: Dict[str, Any],
+    findings: List[Dict[str, Any]],
+    seen: set,
+    dirs: Dict[str, str],
+    timings: Dict[str, float],
+    all_metas: List[Dict[str, Any]],
+    errors: List[str],
+) -> Dict[str, Any]:
+    verify_tls = not args.insecure
+    pub_ids = identities_public(primary, secondary)
+    deterministic_findings: List[Dict[str, Any]] = []
+    fixed_url_checks: List[Dict[str, Any]] = []
+    hard_rule = ""
+    if getattr(args, "try_harder", False):
+        hard_rule = (
+            " TRY HARDER: maximize coverage with polyglots, nested/mixed encodings, WAF/parser differentials, "
+            "boundary values and authz hypotheses; confirm suspected findings with independent payloads and chain follow-ups."
+        )
+    effective_prompt_extra = ((args.prompt_extra or "") + hard_rule).strip()
+
+    # 1) Fixed-URL cross-user check: exact same URL under primary/secondary/anonymous.
+    for url in getattr(args, "authz_url", None) or []:
+        p_res = fetch_url_with_identity(url, primary, base_cookie, args.timeout, verify_tls)
+        s_res = fetch_url_with_identity(url, secondary, base_cookie, args.timeout, verify_tls) if secondary else None
+        a_res = fetch_url_with_identity(url, None, "", args.timeout, verify_tls)
+        p_norm = canonicalize_body(p_res["body"])
+        s_norm = canonicalize_body(s_res["body"]) if s_res else ""
+        a_norm = canonicalize_body(a_res["body"])
+        p_ok = not response_is_denied(p_res["status"], p_res["body"])
+        s_ok = bool(s_res and not response_is_denied(s_res["status"], s_res["body"]))
+        a_ok = not response_is_denied(a_res["status"], a_res["body"])
+        sim_sp = token_jaccard(s_norm, p_norm) if s_res else 0.0
+        sim_ap = token_jaccard(a_norm, p_norm)
+        ownership_proof = bool(
+            s_res
+            and (
+                body_contains_owner_marker(s_res["body"], primary)
+                or body_contains_owner_marker(p_res["body"], primary)
+            )
+        )
+        ownership_label = "proven" if ownership_proof else ("unverified" if s_res else "not_applicable")
+        check = {
+            "url": url,
+            "primary": {
+                "status": p_res["status"],
+                "length": p_res["length"],
+                "denied": not p_ok,
+                "body_hash": body_hash(p_norm),
+                "snippet": clean_body_snippet(p_res["body"], 220),
+            },
+            "secondary": (
+                {
+                    "status": s_res["status"],
+                    "length": s_res["length"],
+                    "denied": not s_ok,
+                    "body_hash": body_hash(s_norm),
+                    "snippet": clean_body_snippet(s_res["body"], 220),
+                    "similarity_to_primary": round(sim_sp, 3),
+                }
+                if s_res
+                else None
+            ),
+            "anonymous": {
+                "status": a_res["status"],
+                "length": a_res["length"],
+                "denied": not a_ok,
+                "body_hash": body_hash(a_norm),
+                "similarity_to_primary": round(sim_ap, 3),
+            },
+            "ownership_proof": ownership_proof,
+            "ownership_label": ownership_label,
+        }
+        fixed_url_checks.append(check)
+        path = urlparse(url).path or "/"
+        if p_ok and s_ok and s_res and sim_sp >= 0.9 and (not a_ok or sim_ap < 0.5):
+            if ownership_proof:
+                title = f"BOLA/IDOR: secondary reads primary-owned resource {path}"
+                severity = "critical"
+                confidence = 0.97
+                ownership_evidence = (
+                    "Ownership proven: the resource body contains a primary identity marker "
+                    "(username/JWT-derived owner id) confirming primary ownership."
+                )
+            else:
+                title = f"Cross-user object access on {path} (ownership unverified)"
+                severity = "high"
+                confidence = 0.84
+                ownership_evidence = (
+                    "Ownership not proven: no primary identity marker was found in the responses; "
+                    "this is reported as cross-user access, not as a primary-owned object."
+                )
+            deterministic_findings.append(
+                {
+                    "title": title,
+                    "severity": severity,
+                    "confidence": confidence,
+                    "category": "bola",
+                    "payload": url,
+                    "identity": "secondary",
+                    "evidence": (
+                        f"Primary HTTP {p_res['status']} and secondary HTTP {s_res['status']} received matching "
+                        f"content (similarity {sim_sp:.2f}) at {url}; anonymous received HTTP {a_res['status']} "
+                        f"(similarity {sim_ap:.2f}). {ownership_evidence} "
+                        f"Secondary response: {clean_body_snippet(s_res['body'], 220)!r}"
+                    ),
+                    "recommendation": "Enforce object ownership checks on every request using the authenticated identity, not just authentication.",
+                    "owasp_refs": ["WSTG-v42-ATHZ-04", "API1:2023", "OWASP-Top10-2025-A01", "CWE-639"],
+                    "deterministic": True,
+                    "ownership_proof": ownership_proof,
+                    "ownership_label": ownership_label,
+                }
+            )
+        if p_ok and a_ok and sim_ap >= 0.9:
+            deterministic_findings.append(
+                {
+                    "title": f"Broken access control: unauthenticated access to {path}",
+                    "severity": "high",
+                    "confidence": 0.95,
+                    "category": "broken-access-control",
+                    "payload": url,
+                    "identity": "anonymous",
+                    "evidence": f"Anonymous request returned HTTP {a_res['status']} with content matching the authenticated response (similarity {sim_ap:.2f}).",
+                    "recommendation": "Require authentication and authorization before returning this resource.",
+                    "owasp_refs": ["API1:2023", "API2:2023", "OWASP-Top10-2025-A01", "CWE-306"],
+                    "deterministic": True,
+                }
+            )
+
+    authz_context = dict(base_context)
+    authz_context["identities"] = pub_ids
+    authz_context["authorization_testing"] = True
+    user_prompt = str(getattr(args, "user_prompt", None) or "").strip()[:600]
+    if user_prompt:
+        authz_context["user_instruction"] = user_prompt
+        effective_prompt_extra = (
+            effective_prompt_extra
+            + f" USER INSTRUCTION (follow it; if it says avoid/do not test something, comply): {user_prompt}"
+        ).strip()
+    if fixed_url_checks:
+        authz_context["fixed_url_checks"] = fixed_url_checks[:10]
+    if deterministic_findings:
+        authz_context["deterministic_signals"] = [
+            {
+                "title": f["title"],
+                "severity": f["severity"],
+                "category": f["category"],
+                "payload": f["payload"],
+                "ownership_proof": bool(f.get("ownership_proof")),
+                "evidence": f["evidence"][:260],
+            }
+            for f in deterministic_findings
+        ]
+    focus = (
+        "authorization differential testing: IDOR/BOLA object IDs, user/account/order IDs, "
+        "role/admin values, privilege escalation, forced browsing, access-control bypasses, "
+        "JWT/role/header/parameter tricks. Include small numeric IDs (1..5) and plausible "
+        "object identifiers so cross-identity access can be compared."
+    )
+    fw_sel = getattr(args, "_framework_selection", None) or {}
+    if fw_sel and selection_active(fw_sel):
+        authz_focus = build_focus_for_authz(fw_sel)
+        if authz_focus:
+            focus += " FRAMEWORK FOCUS: " + authz_focus
+    try:
+        model_payloads, _ = brain.generate_payloads(
+            authz_context,
+            count=args.authz_count,
+            focus=focus,
+            avoid=[],
+            extra_rules=effective_prompt_extra,
+        )
+    except BrainError as exc:
+        print(f"[!] Brain error generating authz payloads: {sanitize_error_message(exc)}", file=sys.stderr)
+        errors.append(f"authz payload generation: {exc}")
+        return {"error": str(exc), "fixed_url_checks": fixed_url_checks}
+
+    authz_payloads: List[Dict[str, str]] = []
+    for seed in ("1", "2", "3", "4", "5"):
+        authz_payloads.append(
+            {
+                "payload": seed,
+                "category": "authz-id-seed",
+                "technique": "numeric object id enumeration seed",
+                "rationale": "Compare same object id across identities",
+            }
+        )
+    authz_payloads.extend(model_payloads)
+    dedup: Dict[str, Dict[str, str]] = {}
+    for p in authz_payloads:
+        dedup.setdefault(p["payload"], p)
+    authz_payloads = list(dedup.values())[: max(args.authz_count, 5) + 5]
+    all_metas.extend(authz_payloads)
+
+    identity_runs: List[Tuple[str, Optional[Identity], str]] = [("primary", primary, base_cookie)]
+    if secondary is not None:
+        identity_runs.append(("secondary", secondary, base_cookie))
+    if primary.authenticated or secondary is not None:
+        identity_runs.append(("anonymous", None, ""))
+
+    print(
+        f"[*] Authorization phase: testing {len(authz_payloads)} payloads across "
+        f"{', '.join(name for name, _, _ in identity_runs)}",
+        file=sys.stderr,
+    )
+    results_by_identity: Dict[str, Dict[str, Any]] = {}
+    baselines: Dict[str, Dict[str, Any]] = {}
+    baselines_full: Dict[str, Dict[str, Any]] = {}
+    for name, ident, cookie_base in identity_runs:
+        baseline = probe_baseline(tmpl, ident, cookie_base, args.timeout, verify_tls)
+        baselines[name] = baseline_public(baseline)
+        baselines_full[name] = baseline
+        label = f"authz_{name}"
+        raw, ffuf_seconds = run_ffuf_once(
+            args, tmpl, ident, cookie_base, args.output, label, authz_payloads
+        )
+        timings["ffuf"] += ffuf_seconds
+        t_enrich = time.monotonic()
+        enriched = enrich_ffuf_results(args, tmpl, ident, cookie_base, baseline, raw)
+        timings["enrich"] += time.monotonic() - t_enrich
+        by_payload = {h["payload"]: h for h in enriched}
+        results_by_identity[name] = by_payload
+        with open(os.path.join(dirs["hits"], f"hits_{label}.json"), "w", encoding="utf-8") as fh:
+            json.dump(enriched, fh, ensure_ascii=False, indent=2)
+        observed = getattr(args, "_observed_hits", None)
+        if not isinstance(observed, list):
+            observed = []
+            setattr(args, "_observed_hits", observed)
+        observed.extend(collect_observed_hits(enriched, source=label))
+
+    comparisons: List[Dict[str, Any]] = []
+    for p in authz_payloads:
+        payload = p["payload"]
+        responses: Dict[str, Any] = {}
+        any_entry = False
+        normalized: Dict[str, str] = {}
+        for name, _, _ in identity_runs:
+            h = results_by_identity[name].get(payload)
+            if h is None:
+                responses[name] = None
+                continue
+            any_entry = True
+            body_text = h.get("body_snippet", "")
+            normalized[name] = canonicalize_body(body_text, [payload])
+            responses[name] = {
+                "status": h["status"],
+                "length": h["length"],
+                "signals": h["signals"],
+                "body_snippet": body_text[:240],
+                "body_hash": body_hash(normalized[name]),
+                "baseline_status": h["baseline_status"],
+                "baseline_length": h["baseline_length"],
+                "denied": response_is_denied(h["status"], body_text),
+            }
+        if not any_entry:
+            continue
+        # Deterministic cross-identity signal for confirmed owner-data exposure.
+        if "secondary" in responses and responses["secondary"] is not None and "primary" in responses and responses["primary"] is not None:
+            sec = responses["secondary"]
+            pri = responses["primary"]
+            sim = token_jaccard(normalized.get("secondary", ""), normalized.get("primary", ""))
+            anon_resp = responses.get("anonymous")
+            anon_ok = bool(anon_resp and not anon_resp.get("denied"))
+            owner_marker = body_contains_owner_marker(sec.get("body_snippet", ""), primary)
+            if (
+                not pri.get("denied")
+                and not sec.get("denied")
+                and sim >= 0.9
+                and not anon_ok
+                and owner_marker
+            ):
+                deterministic_findings.append(
+                    {
+                        "title": f"BOLA/IDOR: secondary reads primary-owned resource for payload {payload}",
+                        "severity": "critical",
+                        "confidence": 0.93,
+                        "category": "bola",
+                        "payload": payload,
+                        "identity": "secondary",
+                        "evidence": (
+                            f"Secondary received the same resource as primary (similarity {sim:.2f}) for payload {payload}; "
+                            f"response includes primary-owned data marker: {sec.get('body_snippet', '')[:180]!r}"
+                        ),
+                        "recommendation": "Enforce object-level ownership checks server-side for each authenticated identity.",
+                        "owasp_refs": ["WSTG-v42-ATHZ-04", "API1:2023", "OWASP-Top10-2025-A01", "CWE-639"],
+                        "deterministic": True,
+                        "ownership_proof": True,
+                        "ownership_label": "proven",
+                    }
+                )
+            elif (
+                not pri.get("denied")
+                and not sec.get("denied")
+                and sim >= 0.95
+                and not anon_ok
+                and not owner_marker
+            ):
+                # Keep as a lead for the model, not a standalone finding (avoid shared-endpoint FPs).
+                pass
+        comparisons.append(
+            {
+                "payload": payload,
+                "category": p.get("category", ""),
+                "technique": p.get("technique", ""),
+                "responses": responses,
+            }
+        )
+
+    def comp_score(c: Dict[str, Any]) -> float:
+        statuses = {k: v["status"] for k, v in c["responses"].items() if isinstance(v, dict)}
+        score = 0.0
+        if len(set(statuses.values())) > 1:
+            score += 20
+        if "primary" in statuses and "secondary" in statuses and statuses["primary"] != statuses["secondary"]:
+            score += 10
+        anon = statuses.get("anonymous")
+        if anon and 200 <= anon < 400:
+            score += 10
+        for v in c["responses"].values():
+            if isinstance(v, dict) and v.get("signals"):
+                score += 5
+        return score
+
+    if len(comparisons) > 30:
+        prioritized = sorted(comparisons, key=comp_score, reverse=True)[:30]
+        keep = {id(c) for c in prioritized}
+        comparisons = [c for c in comparisons if id(c) in keep]
+
+    child_ctx = dict(authz_context)
+    child_ctx["baselines_by_identity"] = baselines
+    try:
+        analysis, _ = brain.analyze_authz(
+            child_ctx,
+            pub_ids,
+            comparisons,
+            next_count=args.authz_count,
+            avoid=list(seen),
+        )
+    except BrainError as exc:
+        print(f"[!] Brain authz analysis error: {sanitize_error_message(exc)}", file=sys.stderr)
+        errors.append(f"authz analysis: {exc}")
+        analysis = {"summary": "", "findings": [], "next_payloads": []}
+    # Post-process model access-control findings: never keep unsupported ownership claims.
+    raw_model_findings = analysis.get("findings") if isinstance(analysis.get("findings"), list) else []
+    analysis["findings"] = [
+        sanitize_ownership_claims(f) if isinstance(f, dict) else f for f in raw_model_findings
+    ]
+
+    # 2) Execute bounded authz follow-up payloads from the single model analysis.
+    next_payloads_raw = [
+        p for p in (analysis.get("next_payloads") or []) if isinstance(p, dict) and p.get("payload")
+    ]
+    followup_limit = 5
+    already_payloads = {p["payload"] for p in authz_payloads}
+    followup_selected: List[Dict[str, Any]] = []
+    for p in next_payloads_raw:
+        if p["payload"] in already_payloads:
+            continue
+        already_payloads.add(p["payload"])
+        followup_selected.append(p)
+        if len(followup_selected) >= followup_limit:
+            break
+    followup_enabled = not bool(getattr(args, "no_authz_followup", False))
+    followup_info: Dict[str, Any] = {
+        "enabled": followup_enabled,
+        "available": len(next_payloads_raw),
+        "limit": followup_limit,
+        "planned": len(followup_selected),
+        "executed": 0,
+        "payloads": [p["payload"] for p in followup_selected],
+        "status": (
+            "disabled"
+            if (followup_selected and not followup_enabled)
+            else ("no_payloads" if not followup_selected else "pending")
+        ),
+    }
+    followup_comparisons: List[Dict[str, Any]] = []
+    followup_det_findings: List[Dict[str, Any]] = []
+    if followup_selected and followup_enabled:
+        all_metas.extend(followup_selected)
+        print(
+            f"[*] Authorization follow-up: executing {len(followup_selected)} payload(s) across "
+            f"{', '.join(name for name, _, _ in identity_runs)}",
+            file=sys.stderr,
+        )
+        fu_results: Dict[str, Dict[str, Any]] = {}
+        for name, ident, cookie_base in identity_runs:
+            baseline = baselines_full.get(name)
+            if baseline is None:
+                baseline = probe_baseline(tmpl, ident, cookie_base, args.timeout, verify_tls)
+                baselines_full[name] = baseline
+            label = f"authz_followup_{name}"
+            try:
+                raw, ffuf_seconds = run_ffuf_once(
+                    args, tmpl, ident, cookie_base, args.output, label, followup_selected
+                )
+            except Exception as exc:
+                errors.append(f"authz follow-up ffuf ({name}): {exc}")
+                continue
+            timings["ffuf"] += ffuf_seconds
+            t_enrich = time.monotonic()
+            enriched = enrich_ffuf_results(args, tmpl, ident, cookie_base, baseline, raw)
+            timings["enrich"] += time.monotonic() - t_enrich
+            fu_results[name] = {h["payload"]: h for h in enriched}
+            with open(os.path.join(dirs["hits"], f"hits_{label}.json"), "w", encoding="utf-8") as fh:
+                json.dump(enriched, fh, ensure_ascii=False, indent=2)
+            observed = getattr(args, "_observed_hits", None)
+            if not isinstance(observed, list):
+                observed = []
+                setattr(args, "_observed_hits", observed)
+            observed.extend(collect_observed_hits(enriched, source=label))
+        if fu_results:
+            followup_info["executed"] = len(followup_selected)
+            followup_info["status"] = "executed"
+            followup_info["identity_runs_completed"] = len(fu_results)
+            for p in followup_selected:
+                payload = p["payload"]
+                responses: Dict[str, Any] = {}
+                normalized: Dict[str, str] = {}
+                any_entry = False
+                for name, _, _ in identity_runs:
+                    h = (fu_results.get(name) or {}).get(payload)
+                    if h is None:
+                        responses[name] = None
+                        continue
+                    any_entry = True
+                    body_text = h.get("body_snippet", "")
+                    normalized[name] = canonicalize_body(body_text, [payload])
+                    responses[name] = {
+                        "status": h["status"],
+                        "length": h["length"],
+                        "signals": h["signals"],
+                        "body_snippet": body_text[:240],
+                        "body_hash": body_hash(normalized[name]),
+                        "baseline_status": h["baseline_status"],
+                        "baseline_length": h["baseline_length"],
+                        "denied": response_is_denied(h["status"], body_text),
+                    }
+                if not any_entry:
+                    continue
+                if responses.get("secondary") is not None and responses.get("primary") is not None:
+                    sec = responses["secondary"]
+                    pri = responses["primary"]
+                    sim = token_jaccard(
+                        normalized.get("secondary", ""), normalized.get("primary", "")
+                    )
+                    anon_resp = responses.get("anonymous")
+                    anon_ok = bool(anon_resp and not anon_resp.get("denied"))
+                    owner_marker = body_contains_owner_marker(sec.get("body_snippet", ""), primary)
+                    if (
+                        not pri.get("denied")
+                        and not sec.get("denied")
+                        and sim >= 0.9
+                        and not anon_ok
+                        and owner_marker
+                    ):
+                        finding = {
+                            "title": f"BOLA/IDOR: secondary reads primary-owned resource for follow-up payload {payload}",
+                            "severity": "critical",
+                            "confidence": 0.94,
+                            "category": "bola",
+                            "payload": payload,
+                            "identity": "secondary",
+                            "evidence": (
+                                f"Follow-up authz confirmation: secondary received the same resource as primary "
+                                f"(similarity {sim:.2f}) for payload {payload}; response includes primary-owned data "
+                                f"marker: {sec.get('body_snippet', '')[:180]!r}"
+                            ),
+                            "recommendation": "Enforce object-level ownership checks server-side for each authenticated identity.",
+                            "owasp_refs": ["WSTG-v42-ATHZ-04", "API1:2023", "OWASP-Top10-2025-A01", "CWE-639"],
+                            "deterministic": True,
+                            "ownership_proof": True,
+                            "ownership_label": "proven",
+                            "followup": True,
+                        }
+                        deterministic_findings.append(finding)
+                        followup_det_findings.append(finding)
+                followup_comparisons.append(
+                    {
+                        "payload": payload,
+                        "category": p.get("category", ""),
+                        "technique": p.get("technique", ""),
+                        "responses": responses,
+                        "followup": True,
+                    }
+                )
+        else:
+            followup_info["status"] = "failed"
+    elif followup_selected and not followup_enabled:
+        print(
+            f"[*] Authorization follow-up disabled (--no-authz-followup): "
+            f"{len(followup_selected)} planned payload(s) not executed.",
+            file=sys.stderr,
+        )
+
+    authz_results = {
+        "payloads": authz_payloads,
+        "baselines": baselines,
+        "comparisons": comparisons,
+        "fixed_url_checks": fixed_url_checks,
+        "deterministic_findings": deterministic_findings,
+        "followup": followup_info,
+        "followup_comparisons": followup_comparisons,
+        "deterministic_signals_count": len(deterministic_findings),
+        "followup_deterministic_signals_count": len(followup_det_findings),
+    }
+    with open(os.path.join(dirs["authz"], "authz_results.json"), "w", encoding="utf-8") as fh:
+        json.dump(authz_results, fh, ensure_ascii=False, indent=2)
+    identity_matrix = build_identity_matrix_document(
+        pub_ids,
+        comparisons,
+        fixed_url_checks,
+        followup_comparisons,
+        followup_info,
+        deterministic_findings,
+        primary,
+        secondary,
+    )
+    identity_matrix_path = os.path.join(dirs["authz"], "identity_matrix.json")
+    with open(identity_matrix_path, "w", encoding="utf-8") as fh:
+        json.dump(identity_matrix, fh, ensure_ascii=False, indent=2)
+    try:
+        os.chmod(identity_matrix_path, 0o600)
+    except OSError:
+        pass
+
+    # Deduped deterministic evidence first, then confirmed model findings.
+    confirmed_raw, lead_items = split_model_findings(analysis.get("findings") or [])
+    findings_before = len(findings)
+    findings[:] = merge_findings(findings, deterministic_findings)
+    findings_after_det = len(findings)
+    findings[:] = merge_findings(findings, confirmed_raw)
+    leads = getattr(args, "_leads", None)
+    if not isinstance(leads, list):
+        leads = []
+        setattr(args, "_leads", leads)
+    leads_before = len(leads)
+    leads[:] = merge_findings(leads, lead_items)
+    det_added = findings_after_det - findings_before
+    model_added = len(findings) - findings_after_det
+    findings_added_total = len(findings) - findings_before
+    leads_added = len(leads) - leads_before
+    with open(os.path.join(dirs["authz"], "authz_analysis.json"), "w", encoding="utf-8") as fh:
+        json.dump(analysis, fh, ensure_ascii=False, indent=2)
+    print(
+        f"[*] Authorization phase complete: {det_added} deterministic, "
+        f"{model_added} model finding(s) (deduped total added: {findings_added_total}); "
+        f"follow-up planned={followup_info['planned']} executed={followup_info['executed']}",
+        file=sys.stderr,
+    )
+    return {
+        "identities": pub_ids,
+        "payload_count": len(authz_payloads),
+        "comparisons_count": len(comparisons),
+        "fixed_url_checks": fixed_url_checks,
+        "deterministic_findings_count": det_added,
+        "deterministic_signals_count": len(deterministic_findings),
+        "summary": analysis.get("summary", ""),
+        "findings_count": model_added,
+        "findings_added_total": findings_added_total,
+        "leads_count": leads_added,
+        "next_payloads": analysis.get("next_payloads") or [],
+        "followup": followup_info,
+        "followup_comparisons_count": len(followup_comparisons),
+        "identity_matrix": "authz/identity_matrix.json",
+        "artifacts": [
+            "authz/authz_results.json",
+            "authz/authz_analysis.json",
+            "authz/identity_matrix.json",
+        ],
+    }
+
+
+def write_markdown_report(path: str, report: Dict[str, Any]) -> None:
+    lines: List[str] = []
+    findings = report.get("findings") or []
+    tel = report.get("telemetry") or {}
+    cov = report.get("coverage") or {}
+    chain = report.get("chaining") or {}
+    ctx = report.get("context_budget") or {}
+    lines.append("# Zipia Smart Fuzzing Report")
+    lines.append("")
+    lines.append("> Authorized testing only. Use only against systems you are explicitly permitted to test.")
+    lines.append("")
+    lines.append("## Overview")
+    lines.append("")
+    lines.append(f"- **Target**: `{report['method']} {report['target']}`")
+    if report.get("user_prompt"):
+        lines.append(f"- **Custom AI instruction (-prompt)**: {str(report.get('user_prompt'))[:500]}")
+    lines.append(f"- **Brain**: {report['model_display']} (`{report['model']}` via OpenCode Go)")
+    lines.append(f"- **Completed (UTC)**: {report.get('finished_utc', '')}")
+    lines.append(f"- **Fuzz locations**: {', '.join(report.get('fuzz_locations') or [])}")
+    lines.append(f"- **Findings**: {len(findings)}")
+    leads_list = report.get("leads") or []
+    observed_list = report.get("observed_hits") or []
+    report_counts = report.get("counts") or {}
+    if leads_list:
+        lines.append(f"- **Unconfirmed leads**: {report_counts.get('leads', len(leads_list))}")
+    if observed_list:
+        lines.append(
+            f"- **Observed signals (not promoted)**: "
+            f"{report_counts.get('observed', len(observed_list))}"
+        )
+    if tel:
+        lines.append(
+            f"- **Speed**: {tel.get('elapsed_seconds')}s total, {tel.get('payloads_per_second')} payloads/s, "
+            f"{tel.get('total_payloads_tested')} payloads tested"
+        )
+        lines.append(
+            f"- **Token usage**: {tel.get('total_tokens')} tokens across {tel.get('brain_calls')} calls "
+            f"(in={tel.get('input_tokens')}, out={tel.get('output_tokens')}, reasoning={tel.get('reasoning_tokens')}); "
+            f"tokens/finding={tel.get('tokens_per_finding')}"
+        )
+    lines.append("")
+    if findings:
+        lines.append("### Executive Summary")
+        lines.append("")
+        counts: Dict[str, int] = {}
+        for f in findings:
+            counts[f.get("severity", "info")] = counts.get(f.get("severity", "info"), 0) + 1
+        lines.append(
+            "Severity mix: "
+            + ", ".join(f"{k}={counts.get(k, 0)}" for k in ("critical", "high", "medium", "low", "info"))
+        )
+        lines.append("")
+        for f in findings[:5]:
+            mark = " (deterministic)" if f.get("deterministic") else ""
+            lines.append(f"- **[{f['severity'].upper()}]** {f['title']}{mark}")
+        lines.append("")
+
+    lines.append("## Authentication & Scope")
+    lines.append("")
+    for label in ("primary", "secondary"):
+        ident = report["authentication"].get(label)
+        if not ident:
+            continue
+        lines.append(
+            f"- **{label}**: user=`{ident.get('username')}` mode={ident.get('auth_mode')} "
+            f"fp={ident.get('credential_fingerprint') or '-'} authenticated={ident.get('authenticated')} "
+            f"verified={ident.get('verified')} cookie_names={ident.get('cookie_names')} "
+            f"header_names={ident.get('header_names')}"
+        )
+    lines.append("- **anonymous**: compared for access-control checks")
+    lines.append("")
+
+    lines.append("## Telemetry")
+    lines.append("")
+    if tel:
+        lines.append("| Metric | Value |")
+        lines.append("| --- | --- |")
+        lines.append(f"| Wall time | {tel.get('elapsed_seconds')} s |")
+        lines.append(f"| Brain time | {tel.get('brain_seconds')} s |")
+        lines.append(f"| ffuf time | {tel.get('ffuf_seconds')} s |")
+        lines.append(f"| Enrichment time | {tel.get('enrich_seconds')} s |")
+        lines.append(f"| Payloads tested | {tel.get('total_payloads_tested')} |")
+        lines.append(f"| Throughput | {tel.get('payloads_per_second')} payloads/s |")
+        lines.append(f"| Brain calls | {tel.get('brain_calls')} |")
+        lines.append(f"| Tokens (total / in / out / reasoning) | {tel.get('total_tokens')} / {tel.get('input_tokens')} / {tel.get('output_tokens')} / {tel.get('reasoning_tokens')} |")
+        lines.append(f"| Tokens per finding | {tel.get('tokens_per_finding')} |")
+        lines.append(f"| Input provider | {tel.get('input_provider')} |")
+        lines.append("")
+    if ctx:
+        lines.append(
+            f"- **Context budget**: max prompt {ctx.get('max_prompt_chars')} chars; "
+            f"observed max {ctx.get('observed_max_prompt_chars')} chars; overflow guard={ctx.get('overflow_guard')}"
+        )
+        lines.append("")
+
+    wl = report.get("wordlists") or {}
+    if wl and (wl.get("loaded") or wl.get("seclists") or wl.get("custom")):
+        lines.append("## Wordlists (SecLists + custom)")
+        lines.append("")
+        sl = wl.get("seclists") or {}
+        cu = wl.get("custom") or {}
+        lines.append(f"- **Loaded payloads**: {wl.get('loaded', 0)}")
+        lines.append(
+            f"- **SecLists**: added={sl.get('added', 0)} dir=`{sl.get('dir')}` "
+            f"categories={', '.join(sl.get('categories') or []) or 'n/a'}"
+        )
+        if sl.get("files"):
+            lines.append(f"- **SecLists files**: {', '.join(sl.get('files') or [])}")
+        if cu.get("sources"):
+            lines.append(
+                "- **Custom wordlists**: "
+                + ", ".join(f"{os.path.basename(str(x.get('path')))} (+{x.get('added')})" for x in cu.get("sources") or [])
+            )
+        if wl.get("scheduled_by_round"):
+            lines.append(f"- **Scheduled by round**: {wl.get('scheduled_by_round')}")
+        for w in wl.get("warnings") or []:
+            lines.append(f"- Warning: {w}")
+        lines.append("")
+
+    lines.append("## Coverage & Chaining")
+    lines.append("")
+    if cov:
+        lines.append(
+            f"- **Payload categories tested ({cov.get('categories_count', 0)})**: "
+            + (", ".join(cov.get("categories_tested") or []) or "n/a")
+        )
+        lines.append(f"- **Unique techniques**: {cov.get('techniques_count', 0)}")
+        caps = cov.get("capabilities") or {}
+        if caps:
+            lines.append("- **Capabilities exercised**: " + ", ".join(f"{k}={v}" for k, v in caps.items()))
+    if chain:
+        lines.append(f"- **Stages completed**: {' → '.join(chain.get('stages_completed') or [])}")
+        lines.append(
+            f"- **Adaptive chaining**: {chain.get('adaptive_rounds_linked', 0)} linked follow-up round(s) "
+            f"across {chain.get('rounds_executed', 0)} round(s)"
+        )
+    lines.append("")
+
+    nov = report.get("novelty") or {}
+    mut = report.get("mutation_loop") or {}
+    reas = report.get("reasoning") or {}
+    ora = report.get("oracles") or {}
+    sg = report.get("state_graph") or {}
+    if nov or mut or ora or sg:
+        lines.append("## Deep Discovery (Novelty · Feedback · State · Oracles)")
+        lines.append("")
+        if nov:
+            lines.append(
+                f"- **Novelty**: mean={nov.get('mean_score', 'n/a')} "
+                f"high-novelty ratio={nov.get('high_novelty_ratio', 'n/a')} "
+                f"(budget={nov.get('exploration_budget')}, met={nov.get('budget_met')}); "
+                f"known-corpus payloads={nov.get('in_known_corpus', 0)}/{nov.get('payloads_scored', 0)} "
+                f"across corpus={nov.get('corpus_size', 0)}"
+            )
+            expl = nov.get("exploration") or []
+            if expl:
+                replaced = sum(int(str((e or {}).get("replaced") or 0)) for e in expl if isinstance(e, dict))
+                lines.append(f"- **Exploration budget**: {len(expl)} scoring pass(es), {replaced} low-novelty swap(s)")
+        if mut:
+            lines.append(
+                f"- **Feedback-guided mutation**: {mut.get('feedback_items_total', 0)} feedback item(s); "
+                f"{mut.get('feedback_guided_rounds', 0)} linked feedback round(s); "
+                f"{mut.get('deterministic_mutations_executed', 0)} deterministic mutation(s), "
+                f"{mut.get('analysis_derived_payloads_executed', 0)} analysis-derived payload(s) executed"
+            )
+            lineage = (mut.get("lineage") or [])[:4]
+            for item in lineage:
+                lines.append(
+                    f"  - round {item.get('from_round')}→{item.get('to_round')}: "
+                    f"parent `{str(item.get('parent_payload') or '')[:70]}` → "
+                    f"`{str(item.get('payload') or '')[:90]}` ({item.get('mutation')}: {str(item.get('mutation_reason') or '')[:80]})"
+                )
+        if reas:
+            counts = reas.get("tier_counts") or {}
+            lines.append(
+                f"- **Two-tier reasoning**: mode={reas.get('mode')}; tier calls={counts or 'n/a'}; "
+                f"deep escalations={len(reas.get('escalations') or [])}"
+            )
+            for ev in (reas.get("escalations") or [])[:3]:
+                lines.append(
+                    f"  - round {ev.get('round')}: {ev.get('reason')} (anomaly score {ev.get('anomaly_score')}, "
+                    f"findings added {ev.get('findings_added')})"
+                )
+        if sg:
+            s = sg.get("summary") or {}
+            lines.append(
+                f"- **Stateful session graph**: nodes={s.get('nodes', 0)} edges={s.get('edges', 0)} "
+                f"resources={s.get('resources', 0)} sequences={s.get('sequences', 0)} "
+                f"(executed={s.get('sequences_executed', 0)}); artifact `{sg.get('artifact', 'hits/state_graph.json')}`"
+            )
+        if ora:
+            lines.append(
+                f"- **Verification oracles**: status={ora.get('status')}; checks={ora.get('checks_count', 0)}; "
+                f"confirmed={ora.get('confirmed_count', 0)}; by_type={ora.get('by_type') or {}}"
+            )
+            for chk in (ora.get("checks") or [])[:6]:
+                lines.append(
+                    f"  - {chk.get('type')}: confirmed={chk.get('confirmed')} "
+                    f"payload=`{str(chk.get('payload') or '')[:70]}` - {str(chk.get('evidence') or '')[:160]}"
+                )
+        lines.append("")
+
+    if report.get("framework_scan"):
+        fw = report["framework_scan"]
+        lines.append("## OWASP / API Security Deep Scan")
+        lines.append("")
+        lines.append(f"- **Modes**: {', '.join(fw.get('modes') or [])}")
+        lines.append(f"- **Selected**: {fw.get('banner') or ''}")
+        lines.append("")
+        lines.append("| Category | Name | Status | Matched classes | Deterministic checks | Findings |")
+        lines.append("| --- | --- | --- | --- | --- | ---: |")
+        for cid, item in (fw.get("categories") or {}).items():
+            checks = "; ".join(item.get("deterministic_checks") or []) or ("policy: " + item.get("policy_note", "") if item.get("policy_note") else "-")
+            classes = ", ".join(item.get("matched_classes") or []) or "-"
+            lines.append(
+                f"| {cid} | {item.get('name', '')} | {item.get('status', '')} | {classes} | {checks} | {item.get('finding_count', 0)} |"
+            )
+        lines.append("")
+
+    lines.append("## Fuzzing Rounds")
+    lines.append("")
+    if not report.get("rounds"):
+        lines.append("No fuzzing rounds were executed.")
+    for rd in report.get("rounds") or []:
+        lines.append(
+            f"### Round {rd['round']}\n\n"
+            f"- Payloads tested: {rd['payloads_tested']}\n"
+            f"- Responses: {rd['responses']} "
+            f"(anomalous={rd.get('anomalous_responses', 'n/a')}, baseline-like={rd.get('baseline_like_responses', 'n/a')})\n"
+            f"- Hits sent to brain: {rd.get('hits_sent_to_brain', 'n/a')}\n"
+            f"- Canary signals: {len(rd.get('signals') or [])}\n"
+            f"- Timing: ffuf={rd.get('ffuf_seconds', 'n/a')}s, enrich={rd.get('enrich_seconds', 'n/a')}s, brain={rd.get('brain_seconds', 'n/a')}s"
+        )
+        if rd.get("derived_from_analysis_round"):
+            lines.append(f"- Chained from analysis of round {rd['derived_from_analysis_round']}")
+        if rd.get("summary"):
+            lines.append(f"- Summary: {rd['summary'][:700]}")
+        lines.append("")
+    if report.get("authz"):
+        lines.append("## Authorization Differential Testing")
+        lines.append("")
+        az = report["authz"]
+        if az.get("skipped"):
+            lines.append(f"Skipped: {az.get('reason')}")
+        elif az.get("error"):
+            lines.append(f"Error: {az.get('error')}")
+        else:
+            lines.append(
+                f"- Tested {az.get('payload_count')} payloads across identities; "
+                f"{az.get('comparisons_count')} comparisons analyzed; "
+                f"{az.get('deterministic_findings_count', 0)} deterministic signal(s)."
+            )
+            if az.get("fixed_url_checks"):
+                lines.append(f"- Fixed-URL cross-identity checks: {len(az['fixed_url_checks'])}")
+            fu = az.get("followup") or {}
+            if fu:
+                lines.append(
+                    f"- Authz follow-up payloads: planned={fu.get('planned', 0)} "
+                    f"executed={fu.get('executed', 0)} status={fu.get('status', 'n/a')} "
+                    f"(disabled={not fu.get('enabled', True)})"
+                )
+            if az.get("identity_matrix"):
+                lines.append(f"- Identity evidence matrix: `{az['identity_matrix']}`")
+            if az.get("summary"):
+                lines.append(f"- Summary: {az['summary'][:800]}")
+        lines.append("")
+
+    oast = report.get("ssrf_oast")
+    if oast:
+        lines.append("## SSRF OAST (interactsh-client)")
+        lines.append("")
+        oast_status = str(oast.get("status") or "unknown")
+        lines.append(f"- **Status**: `{oast_status}`")
+        lines.append(f"- **Binary**: `{oast.get('binary', 'interactsh-client')}`")
+        if oast.get("servers"):
+            lines.append(f"- **Servers**: {', '.join(oast.get('servers') or [])}")
+        if oast.get("error"):
+            lines.append(f"- **Note**: {oast.get('error')}")
+        if oast_status == "unavailable":
+            lines.append("- SSRF OAST testing unavailable: interactsh-client was not available; no SSRF claim was made.")
+        elif oast_status == "failed":
+            lines.append("- SSRF OAST phase failed before completing; no SSRF claim was made.")
+        elif oast_status == "skipped":
+            lines.append("- SSRF OAST phase was skipped (dry-run or target baseline unreachable).")
+        lines.append("")
+        lines.append("| Metric | Value |")
+        lines.append("| --- | --- |")
+        lines.append(f"| Status | {oast_status} |")
+        lines.append(f"| Probes sent | {int(oast.get('probes_count') or 0)} |")
+        lines.append(f"| Callbacks matched | {int(oast.get('callbacks_count') or 0)} |")
+        lines.append(f"| Callback timeout | {oast.get('timeout')} s |")
+        lines.append(f"| Poll interval | {oast.get('poll_interval')} s |")
+        lines.append(f"| ffuf probe time | {oast.get('ffuf_seconds', 0)} s |")
+        lines.append("")
+        oast_probes = oast.get("probes") or []
+        if oast_probes:
+            lines.append("### OAST Probes")
+            lines.append("")
+            lines.append("| Nonce | Payload | Host |")
+            lines.append("| --- | --- | --- |")
+            for p in oast_probes:
+                lines.append(f"| `{p.get('nonce', '')}` | `{p.get('payload', '')}` | `{p.get('host', '')}` |")
+            lines.append("")
+        oast_cbs = oast.get("interactions") or []
+        if oast_cbs:
+            lines.append("### OAST Callback Evidence")
+            lines.append("")
+            for cb in oast_cbs:
+                proto = str(cb.get("protocol") or "unknown").upper()
+                lines.append(
+                    f"- **{proto}** nonce=`{cb.get('nonce', '')}` unique_id=`{cb.get('unique_id', '')}` "
+                    f"full_id=`{cb.get('full_id', '')}` remote_address=`{cb.get('remote_address', '')}` "
+                    f"timestamp=`{cb.get('timestamp', '')}`"
+                )
+                lines.append(f"  - probe payload: `{cb.get('probe_payload', '')}`")
+                lines.append(f"  - raw: `{str(cb.get('raw_snippet') or '')[:300]}`")
+            lines.append("")
+        elif oast_status == "no_callbacks":
+            lines.append("No OAST callbacks matched the probe nonces within timeout (SSRF not confirmed).")
+            lines.append("")
+
+    lines.append("## Findings")
+    lines.append("")
+    if not findings:
+        lines.append("No findings were identified.")
+    for i, f in enumerate(findings, 1):
+        det = " · deterministic" if f.get("deterministic") else ""
+        lines.append(f"### {i}. [{f['severity'].upper()}] {f['title']}")
+        lines.append("")
+        lines.append(f"- **Category**: {f['category']}{det}")
+        lines.append(f"- **Confidence**: {f['confidence']:.2f}")
+        if f.get("identity"):
+            lines.append(f"- **Identity**: {f['identity']}")
+        lines.append(f"- **OWASP/CWE refs**: {', '.join(f.get('owasp_refs') or [])}")
+        lines.append(f"- **Payload**: `{f['payload']}`")
+        lines.append(f"- **Evidence**: {redact_sensitive_text(f['evidence'])}")
+        occs = f.get("occurrences") or []
+        if len(occs) > 1:
+            lines.append(f"- **Occurrences ({len(occs)})**:")
+            for occ in occs[:8]:
+                lines.append(
+                    f"  - payload `{str(occ.get('payload') or '')[:140]}` | "
+                    f"identity={occ.get('identity') or '-'} | conf={occ.get('confidence', '')} | "
+                    f"{(str(occ.get('evidence') or '')[:160])}"
+                )
+        lines.append(f"- **Recommendation**: {f['recommendation']}")
+        lines.append("")
+
+    if leads_list:
+        lines.append("## Unconfirmed Leads")
+        lines.append("")
+        lines.append("Signals that were not promoted to confirmed findings (not counted in finding totals).")
+        lines.append("")
+        for i, lead in enumerate(leads_list, 1):
+            lines.append(
+                f"### Lead {i}. [{str(lead.get('severity', 'info')).upper()}] {lead.get('title', '')}"
+            )
+            lines.append("")
+            lines.append(f"- **Category**: {lead.get('category', '')}")
+            lines.append(f"- **Confidence**: {float(lead.get('confidence', 0.0)):.2f}")
+            if lead.get("lead_reason"):
+                lines.append(f"- **Why unconfirmed**: {lead.get('lead_reason')}")
+            if lead.get("payload"):
+                lines.append(f"- **Payload**: `{lead.get('payload', '')}`")
+            if lead.get("evidence"):
+                lines.append(f"- **Evidence**: {lead.get('evidence', '')}")
+            lines.append("")
+
+    if observed_list:
+        lines.append("## Observed Signals (not promoted)")
+        lines.append("")
+        for h in observed_list[:10]:
+            sig = ", ".join(h.get("signals") or []) or (
+                f"status={h.get('status')} baseline={h.get('baseline_status')} "
+                f"delta={h.get('delta_length')}B"
+            )
+            snippet = str(redact_sensitive_text(str(h.get("body_snippet") or ""))).replace("\n", " ")[:160]
+            lines.append(
+                f"- **HTTP {h.get('status')}** | {h.get('length')}B | source={h.get('source', '')} | "
+                f"payload `{str(h.get('payload') or '')[:90]}` | signals: {sig} | `{snippet}`"
+            )
+        lines.append("")
+
+    obs = report.get("observations") or []
+    if obs:
+        lines.append("## Passive Observations")
+        lines.append("")
+        for o in obs:
+            lines.append(f"- {o}")
+        lines.append("")
+
+    if report.get("warnings"):
+        lines.append("## Warnings")
+        lines.append("")
+        for w in report["warnings"]:
+            lines.append(f"- {sanitize_error_message(w)}")
+        lines.append("")
+
+    if report.get("errors"):
+        lines.append("## Errors")
+        lines.append("")
+        for e in report["errors"]:
+            lines.append(f"- {sanitize_error_message(e)}")
+        lines.append("")
+
+    lines.append("## Artifacts")
+    lines.append("")
+    art = report.get("artifacts") or {}
+    lines.append(f"- Run directory: `{art.get('run_dir', report.get('target'))}`")
+    lines.append("- Top level: `report.md`, `report.json`, `telemetry.json`")
+    lines.append("- `auth/` - session state (sensitive, chmod 600) and public summary")
+    lines.append("- `plans/` - per-round AI payload plans and fast input payload files")
+    lines.append("- `raw/` - raw ffuf JSONL results, stderr logs, redacted ffuf command")
+    lines.append("- `hits/` - enriched responses with noise normalization flags; `observations.json` ledger")
+    lines.append("- `brain/` - model analyses and token usage")
+    lines.append("- `authz/` - differential authorization comparisons, `identity_matrix.json` evidence matrix")
+    if report.get("ssrf_oast"):
+        lines.append("- `oast/` - interactsh probes, raw interactions, redacted client logs, `oast_results.json`")
+    lines.append("- `oracles/` - verification oracle checks and results (`oracles_results.json`)")
+    lines.append("- `hits/state_graph.json` - stateful endpoint/identity/resource/sequence graph and `feedback_round*.json`")
+    lines.append("- `findings/` - confirmed `findings.json` and unconfirmed `leads.json`")
+    lines.append("")
+    refs = report.get("references") or []
+    if refs:
+        lines.append("## Validation References")
+        lines.append("")
+        for r in refs:
+            lines.append(f"- {r.get('name')} - {r.get('url')}")
+        lines.append("")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+_REPORT_FORMAT_NAMES = ("md", "json", "html", "csv", "txt", "pdf")
+
+
+def resolve_report_formats(value: Any) -> List[str]:
+    """Parse --formats ('all' or comma-separated md,json,html,csv,txt,pdf)."""
+    if value is None:
+        return list(_REPORT_FORMAT_NAMES)
+    raw = str(value).strip().lower()
+    if not raw or raw == "all":
+        return list(_REPORT_FORMAT_NAMES)
+    picked = []
+    for token in raw.replace(" ", ",").split(","):
+        name = token.strip().lstrip(".")
+        if name in ("markdown",):
+            name = "md"
+        if name == "htm":
+            name = "html"
+        if name in _REPORT_FORMAT_NAMES and name not in picked:
+            picked.append(name)
+    return picked or list(_REPORT_FORMAT_NAMES)
+
+
+def _finding_rows(report: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Canonical findings, one row per confirmed vulnerability root cause."""
+    rows: List[Dict[str, Any]] = []
+    for idx, f in enumerate(report.get("findings") or [], 1):
+        occ = f.get("occurrences") or []
+        rows.append(
+            {
+                "index": idx,
+                "title": redact_sensitive_text(str(f.get("title") or "")),
+                "severity": str(f.get("severity") or "info"),
+                "category": str(f.get("category") or ""),
+                "confidence": float(f.get("confidence") or 0.0),
+                "identity": str(f.get("identity") or ""),
+                "payload": str(f.get("payload") or "")[:500],
+                "evidence": redact_sensitive_text(str(f.get("evidence") or ""))[:1200],
+                "recommendation": redact_sensitive_text(str(f.get("recommendation") or ""))[:600],
+                "owasp_refs": ", ".join(f.get("owasp_refs") or []),
+                "occurrences": len(occ) if occ else 1,
+                "occurrence_details": occ,
+                "deterministic": bool(f.get("deterministic", False)),
+                "oracle": str(f.get("oracle") or ""),
+            }
+        )
+    return rows
+
+
+def build_csv_report(report: Dict[str, Any]) -> str:
+    import csv
+    import io
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "index",
+            "title",
+            "severity",
+            "category",
+            "confidence",
+            "identity",
+            "payload",
+            "evidence",
+            "recommendation",
+            "owasp_refs",
+            "occurrences",
+            "deterministic",
+            "oracle",
+        ]
+    )
+    for row in _finding_rows(report):
+        writer.writerow(
+            [
+                row["index"],
+                row["title"],
+                row["severity"],
+                row["category"],
+                f"{row['confidence']:.2f}",
+                row["identity"],
+                row["payload"],
+                row["evidence"],
+                row["recommendation"],
+                row["owasp_refs"],
+                row["occurrences"],
+                "yes" if row["deterministic"] else "no",
+                row["oracle"],
+            ]
+        )
+    return buf.getvalue()
+
+
+def build_txt_report(report: Dict[str, Any]) -> str:
+    tel = report.get("telemetry") or {}
+    rows = _finding_rows(report)
+    lines: List[str] = []
+    lines.append("Zipia Smart Fuzzing Report")
+    lines.append("=" * 72)
+    lines.append(f"Target      : {report.get('method', 'GET')} {report.get('target', '')}")
+    lines.append(f"Completed   : {report.get('finished_utc', '')}")
+    lines.append(f"Brain       : {report.get('model_display', '')} ({report.get('model', '')})")
+    if report.get("user_prompt"):
+        lines.append(f"AI prompt   : {str(report.get('user_prompt'))[:500]}")
+    lines.append(
+        f"Summary     : {len(rows)} confirmed finding(s), {len(report.get('leads') or [])} lead(s), "
+        f"{len(report.get('observed_hits') or [])} observation(s)"
+    )
+    if tel:
+        lines.append(
+            f"Telemetry   : {tel.get('elapsed_seconds')}s, {tel.get('total_payloads_tested')} payloads, "
+            f"{tel.get('total_tokens')} tokens across {tel.get('brain_calls')} brain call(s)"
+        )
+    lines.append("")
+    lines.append("CONFIRMED FINDINGS (one section per vulnerability / root cause)")
+    lines.append("-" * 72)
+    if not rows:
+        lines.append("No confirmed findings.")
+    for row in rows:
+        lines.append("")
+        lines.append(
+            f"[{row['index']}] [{row['severity'].upper()}] {row['title']} "
+            f"({row['category']}, confidence={row['confidence']:.2f}, occurrences={row['occurrences']})"
+        )
+        if row["identity"]:
+            lines.append(f"  Identity       : {row['identity']}")
+        if row["owasp_refs"]:
+            lines.append(f"  OWASP/CWE      : {row['owasp_refs']}")
+        lines.append(f"  Payload        : {row['payload']}")
+        lines.append(f"  Evidence       : {row['evidence']}")
+        lines.append(f"  Recommendation : {row['recommendation']}")
+        if row["occurrence_details"]:
+            lines.append("  Occurrences    :")
+            for occ in row["occurrence_details"][:8]:
+                lines.append(
+                    f"    - payload={str(occ.get('payload') or '')[:120]} "
+                    f"identity={occ.get('identity') or '-'} evidence={str(occ.get('evidence') or '')[:160]}"
+                )
+    leads = report.get("leads") or []
+    if leads:
+        lines.append("")
+        lines.append("UNCONFIRMED LEADS (not counted as findings)")
+        lines.append("-" * 72)
+        for i, lead in enumerate(leads, 1):
+            lines.append(
+                f"{i}. [{str(lead.get('severity', 'info')).upper()}] {lead.get('title', '')} "
+                f"- {lead.get('lead_reason', '')}"
+            )
+    lines.append("")
+    lines.append("Report formats: md, json, html, csv, txt, pdf (selected via --formats).")
+    lines.append("Use only against systems you are authorized to test.")
+    return "\n".join(lines) + "\n"
+
+
+def build_html_report(report: Dict[str, Any]) -> str:
+    e = html_lib.escape
+    tel = report.get("telemetry") or {}
+    rows = _finding_rows(report)
+    finding_cards = []
+    for row in rows:
+        occ_html = ""
+        if row["occurrence_details"]:
+            items = "".join(
+                f"<li><code>{e(str(o.get('payload') or '')[:160])}</code> - {e(str(o.get('evidence') or '')[:220])}</li>"
+                for o in row["occurrence_details"][:8]
+            )
+            occ_html = f"<p class='muted'>Occurrences ({row['occurrences']}):</p><ul>{items}</ul>"
+        finding_cards.append(
+            f"""<article class="card sev-{e(row['severity'])}">
+  <h3>{row['index']}. <span class="badge">{e(row['severity'].upper())}</span> {e(row['title'])}</h3>
+  <p class="meta"><strong>Category:</strong> {e(row['category'])} · <strong>Confidence:</strong> {row['confidence']:.2f} · <strong>Occurrences:</strong> {row['occurrences']}{' · deterministic' if row['deterministic'] else ''}</p>
+  <p><strong>OWASP/CWE:</strong> {e(row['owasp_refs'] or '-')}</p>
+  <p><strong>Payload:</strong> <code>{e(row['payload'])}</code></p>
+  <p><strong>Evidence:</strong> {e(row['evidence'])}</p>
+  <p><strong>Recommendation:</strong> {e(row['recommendation'])}</p>
+  {occ_html}
+</article>"""
+        )
+    if not finding_cards:
+        finding_cards.append("<p>No confirmed findings.</p>")
+    leads_html = "".join(
+        f"<li><strong>[{e(str(l.get('severity', 'info')).upper())}] {e(str(l.get('title') or ''))}</strong> - {e(str(l.get('lead_reason') or ''))}</li>"
+        for l in (report.get("leads") or [])[:20]
+    )
+    obs_html = "".join(
+        f"<li><code>{e(str(h.get('payload') or '')[:120])}</code> - HTTP {e(str(h.get('status')))} {e(str(h.get('length')))}B {e(', '.join(h.get('signals') or []))}</li>"
+        for h in (report.get("observed_hits") or [])[:20]
+    )
+    refs_html = "".join(
+        f"<li><a href=\"{e(str(r.get('url') or ''))}\">{e(str(r.get('name') or ''))}</a></li>"
+        for r in (report.get("references") or [])
+    )
+    prompt_line = (
+        f"<p class='meta'><strong>Custom AI instruction (-prompt):</strong> {e(str(report.get('user_prompt'))[:500])}</p>"
+        if report.get("user_prompt")
+        else ""
+    )
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Zipia report - {e(str(report.get('target') or ''))}</title>
+<style>
+:root{{--ink:#111827;--muted:#6b7280;--line:#e5e7eb;--bg:#f6f7f9;--accent:#2563eb;--bad:#b91c1c;--warn:#b45309;--ok:#047857}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif}}
+.wrap{{max-width:1000px;margin:0 auto;padding:32px 22px 56px}}h1{{margin:0 0 8px;font-size:28px}}h2{{margin-top:32px;font-size:20px}}h3{{margin:0 0 8px;font-size:16px}}
+.meta,.muted{{color:var(--muted);font-size:13.5px}}.card{{background:#fff;border:1px solid var(--line);border-left:5px solid var(--accent);border-radius:10px;padding:16px 18px;margin:14px 0}}
+.sev-critical{{border-left-color:#7f1d1d}}.sev-high{{border-left-color:var(--bad)}}.sev-medium{{border-left-color:var(--warn)}}.sev-low{{border-left-color:var(--ok)}}
+.badge{{display:inline-block;background:#111827;color:#fff;border-radius:999px;padding:1px 8px;font-size:11px;vertical-align:middle}}
+code{{background:#f3f4f6;border-radius:4px;padding:1px 5px;word-break:break-all;font-size:12.5px}}
+table{{width:100%;border-collapse:collapse;background:#fff}}td,th{{border:1px solid var(--line);padding:7px 9px;text-align:left;font-size:13px}}th{{background:#fafafa}}
+a{{color:var(--accent)}}ul{{padding-left:20px}}footer{{margin-top:36px;color:var(--muted);font-size:12.5px}}
+</style></head><body><div class="wrap">
+<h1>Zipia Smart Fuzzing Report</h1>
+<p class="meta"><strong>Target:</strong> <code>{e(str(report.get('method') or 'GET'))} {e(str(report.get('target') or ''))}</code> · <strong>Completed:</strong> {e(str(report.get('finished_utc') or ''))} · <strong>Version:</strong> {e(str(report.get('version') or ''))}</p>
+<p class="meta"><strong>Brain:</strong> {e(str(report.get('model_display') or ''))} ({e(str(report.get('model') or ''))})</p>
+{prompt_line}
+<h2>Summary</h2>
+<table><tr><th>Confirmed findings (per vulnerability)</th><td>{len(rows)}</td><th>Unconfirmed leads</th><td>{len(report.get('leads') or [])}</td></tr>
+<tr><th>Observed responses</th><td>{len(report.get('observed_hits') or [])}</td><th>Payloads tested</th><td>{e(str(tel.get('total_payloads_tested', '-')))}</td></tr>
+<tr><th>Total tokens</th><td>{e(str(tel.get('total_tokens', '-')))}</td><th>Brain calls</th><td>{e(str(tel.get('brain_calls', '-')))}</td></tr>
+<tr><th>Elapsed seconds</th><td>{e(str(tel.get('elapsed_seconds', '-')))}</td><th>Tokens / finding</th><td>{e(str(tel.get('tokens_per_finding', '-')))}</td></tr></table>
+<h2>Confirmed Findings (one card per vulnerability)</h2>
+{''.join(finding_cards)}
+{'<h2>Unconfirmed Leads</h2><ul>' + leads_html + '</ul>' if leads_html else ''}
+{'<h2>Observed Signals (not promoted)</h2><ul>' + obs_html + '</ul>' if obs_html else ''}
+<h2>Artifacts</h2>
+<ul>{''.join(f'<li><code>{e(str(v))}</code></li>' for k, v in (report.get('artifacts') or {}).items() if v)}</ul>
+<h2>Validation References</h2><ul>{refs_html}</ul>
+<footer>Authorized testing only. Generated by Zipia (ffuf-ai alias); available formats: md, json, html, csv, txt, pdf.</footer>
+</div></body></html>
+"""
+
+
+def _pdf_escape(text: str) -> str:
+    s = str(text)
+    s = s.encode("latin-1", "replace").decode("latin-1")
+    s = "".join(ch for ch in s if ch == "\t" or ord(ch) >= 32)
+    return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _pdf_wrap(text: str, width: int = 92) -> List[str]:
+    import textwrap
+
+    out: List[str] = []
+    for raw in str(text or "").splitlines() or [""]:
+        parts = textwrap.wrap(raw, width=width, break_long_words=True, replace_whitespace=False) or [""]
+        out.extend(parts)
+    return out
+
+
+def build_pdf_report(report: Dict[str, Any]) -> bytes:
+    """Minimal dependency-free multi-page PDF report (one section per finding)."""
+    tel = report.get("telemetry") or {}
+    rows = _finding_rows(report)
+    # Each entry: (text, font_size, bold, extra_blank_lines_after)
+    doc: List[Tuple[str, int, bool]] = []
+
+    def add(text: str, size: int = 10, bold: bool = False, width: int = 92) -> None:
+        for ln in _pdf_wrap(text, width=width if size <= 10 else max(40, int(width * 10 / size))):
+            doc.append((ln, size, bold))
+
+    add("Zipia Smart Fuzzing Report", 18, True, width=55)
+    add(f"Target: {report.get('method', 'GET')} {report.get('target', '')}", 10)
+    add(f"Completed: {report.get('finished_utc', '')} | Version: {report.get('version', '')}", 10)
+    add(f"Brain: {report.get('model_display', '')} ({report.get('model', '')})", 10)
+    if report.get("user_prompt"):
+        add(f"Custom AI instruction: {str(report.get('user_prompt'))[:400]}", 10)
+    add(
+        f"Summary: {len(rows)} confirmed finding(s) (one section per vulnerability), "
+        f"{len(report.get('leads') or [])} lead(s), {len(report.get('observed_hits') or [])} observation(s)",
+        10,
+    )
+    add(
+        f"Telemetry: {tel.get('elapsed_seconds')}s | {tel.get('total_payloads_tested')} payloads | "
+        f"{tel.get('total_tokens')} tokens | {tel.get('brain_calls')} brain call(s)",
+        10,
+    )
+    add("", 6)
+    add("CONFIRMED FINDINGS (one section per vulnerability / root cause)", 13, True)
+    if not rows:
+        add("No confirmed findings.", 10)
+    for row in rows:
+        add("", 5)
+        add(
+            f"[{row['index']}] [{row['severity'].upper()}] {row['title']} "
+            f"(category={row['category']}, confidence={row['confidence']:.2f}, occurrences={row['occurrences']})",
+            12,
+            True,
+            width=80,
+        )
+        if row["identity"]:
+            add(f"Identity: {row['identity']}", 10)
+        if row["owasp_refs"]:
+            add(f"OWASP/CWE: {row['owasp_refs']}", 10)
+        add(f"Payload: {row['payload']}", 10)
+        add(f"Evidence: {row['evidence']}", 10)
+        add(f"Recommendation: {row['recommendation']}", 10)
+        if row["deterministic"]:
+            add("Detection: deterministic", 10)
+        if row["oracle"]:
+            add(f"Oracle: {row['oracle']}", 10)
+        if row["occurrence_details"]:
+            add(f"Occurrences ({row['occurrences']}):", 10, True)
+            for occ in row["occurrence_details"][:6]:
+                add(
+                    f"- payload={str(occ.get('payload') or '')[:100]} | identity={occ.get('identity') or '-'} | "
+                    f"evidence={str(occ.get('evidence') or '')[:180]}",
+                    9,
+                )
+    leads = report.get("leads") or []
+    if leads:
+        add("", 6)
+        add("UNCONFIRMED LEADS (not counted as findings)", 13, True)
+        for i, lead in enumerate(leads, 1):
+            add(f"{i}. [{str(lead.get('severity', 'info')).upper()}] {lead.get('title', '')} - {lead.get('lead_reason', '')}", 10)
+    add("", 6)
+    add("Authorized testing only. Available formats: md, json, html, csv, txt, pdf.", 9)
+
+    # Paginate: A4-like 595x842pt, margins 50pt, start y=790.
+    pages: List[List[Tuple[str, int, bool]]] = [[]]
+    y = 790.0
+    for text, size, bold in doc:
+        line_h = max(11.0, size * 1.45)
+        if y - line_h < 42.0:
+            pages.append([])
+            y = 790.0
+        pages[-1].append((text, size, bold))
+        y -= line_h
+
+    page_contents: List[bytes] = []
+    for page in pages:
+        cmd: List[str] = ["BT"]
+        y = 790.0
+        for text, size, bold in page:
+            line_h = max(11.0, size * 1.45)
+            y -= line_h
+            font = "/F2" if bold else "/F1"
+            cmd.append(f"{font} {size} Tf")
+            cmd.append(f"1 0 0 1 50 {y:.1f} Tm")
+            cmd.append(f"({_pdf_escape(text)}) Tj")
+        cmd.append("ET")
+        page_contents.append(("\n".join(cmd) + "\n").encode("latin-1", "replace"))
+
+    # Build PDF objects.
+    objects: List[bytes] = []
+    objects.append(b"<< /Type /Catalog /Pages 2 0 R >>")
+    kids = " ".join(f"{5 + 2 * i} 0 R" for i in range(len(pages)))
+    objects.append(f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode("latin-1"))
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
+    for i, content in enumerate(page_contents):
+        page_num = 5 + 2 * i
+        content_num = page_num + 1
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_num} 0 R >>".encode("latin-1")
+        )
+        objects.append(b"<< /Length " + str(len(content)).encode("ascii") + b" >>\nstream\n" + content + b"endstream")
+
+    out = bytearray()
+    out.extend(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = [0]
+    for obj_num, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out.extend(f"{obj_num} 0 obj\n".encode("ascii"))
+        out.extend(body)
+        out.extend(b"\nendobj\n")
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    out.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(out)
+
+
+def write_report_formats(output_dir: str, report: Dict[str, Any], formats: Iterable[str]) -> List[str]:
+    """Write report.md/json/html/csv/txt/pdf in the requested formats."""
+    selected = [f for f in _REPORT_FORMAT_NAMES if f in set(formats or [])]
+    written: List[str] = []
+    for fmt in selected:
+        path = os.path.join(output_dir, f"report.{fmt}")
+        if fmt == "json":
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(report, fh, ensure_ascii=False, indent=2)
+        elif fmt == "md":
+            write_markdown_report(path, report)
+        elif fmt == "html":
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(build_html_report(report))
+        elif fmt == "csv":
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(build_csv_report(report))
+        elif fmt == "txt":
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(build_txt_report(report))
+        elif fmt == "pdf":
+            with open(path, "wb") as fh:
+                fh.write(build_pdf_report(report))
+        written.append(path)
+    return written
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+class _StoreAuthAlias(argparse.Action):
+    """Store an auth option value and mirror it to a legacy alias attribute."""
+
+    def __init__(self, option_strings, dest, extra_dest=None, **kwargs):
+        self.extra_dest = extra_dest
+        super().__init__(option_strings, dest, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        if self.extra_dest:
+            setattr(namespace, self.extra_dest, values)
+
+
+def add_auth_options(ap: argparse.ArgumentParser) -> None:
+    g = ap.add_argument_group("authentication / authorization")
+    g.add_argument("--user", "--username", "--login-user", dest="user", help="primary account username/email for auto login")
+    g.add_argument("--password", "--pass", "--login-pass", dest="password", help="primary account password")
+    g.add_argument("--login-url", help="explicit login page/API URL (auto-discovered if omitted)")
+    g.add_argument("--user2", "--second-user", dest="user2", help="secondary account username for authz differential testing")
+    g.add_argument("--password2", "--pass2", "--second-pass", dest="password2", help="secondary account password")
+    g.add_argument("--login-url2", help="secondary login URL (defaults to --login-url/auto)")
+    g.add_argument("--register", action="store_true", help="auto-register an account if no credentials/session supplied")
+    g.add_argument("--register-url", help="explicit registration URL")
+    g.add_argument(
+        "--cookie", "-b", "--user1-cookie", "--cookie1",
+        dest="cookie", action=_StoreAuthAlias, extra_dest="user1_cookie",
+        help="raw Cookie header value for primary/user1 identity (literal, @file, env:VAR or $VAR)",
+    )
+    g.add_argument(
+        "--bearer", "--user1-bearer", "--bearer1",
+        dest="bearer", action=_StoreAuthAlias, extra_dest="user1_bearer",
+        help="Bearer token for primary/user1 identity (literal, @file, env:VAR or $VAR)",
+    )
+    g.add_argument(
+        "--user2-bearer", "--bearer2",
+        dest="user2_bearer", action=_StoreAuthAlias, extra_dest="bearer2",
+        help="Bearer token for secondary/user2 identity (literal, @file, env:VAR or $VAR); no login needed",
+    )
+    g.add_argument(
+        "--user2-cookie", "--cookie2",
+        dest="user2_cookie", action=_StoreAuthAlias, extra_dest="cookie2",
+        help="raw Cookie header value for secondary/user2 identity (literal, @file, env:VAR or $VAR); no login needed",
+    )
+    g.add_argument("--api-key", help="API key (X-API-Key, or 'Header-Name: value')")
+    g.add_argument("--basic-auth", help="HTTP Basic auth credentials user:pass for primary identity")
+    g.add_argument("--authz", action="store_true", help="run differential authorization testing (IDOR/BOLA/BAC)")
+    g.add_argument("--authz-only", action="store_true", help="skip fuzz rounds and run only authorization differential testing (requires two distinct verified identities)")
+    g.add_argument("--authz-count", type=int, default=12, help="AI authz payloads (default: 12)")
+    g.add_argument("--authz-url", action="append", help="fixed resource URL for exact same-URL cross-identity BOLA/BAC check (repeatable)")
+    g.add_argument("--no-authz-followup", action="store_true", help="do not auto-execute authz follow-up payloads proposed by the model analysis (default: execute up to 5)")
+    g.add_argument("--insecure", action="store_true", help="disable TLS verification")
+
+
+def add_scan_options(ap: argparse.ArgumentParser) -> None:
+    g = ap.add_argument_group("target")
+    g.add_argument("-u", "--url", help="target URL containing FUZZ")
+    g.add_argument("-X", "--method", help="HTTP method (default GET)")
+    g.add_argument("-d", "--data", help="request body containing FUZZ")
+    g.add_argument("-H", "--header", action="append", help="request header (repeatable), value may contain FUZZ")
+    g.add_argument("--request", help="raw HTTP request file")
+    g.add_argument("--request-proto", default="https", help="scheme for --request (default https)")
+
+    g = ap.add_argument_group("AI brain / ffuf")
+    g.add_argument(
+        "--model",
+        default=os.environ.get("FFUF_AI_MODEL", DEFAULT_MODEL),
+        help=f"OpenCode model provider/model#variant, or API model name. Aliases: free, opencode (OpenCode default provider), opencode-go (OpenCode Go free first). Default {DEFAULT_MODEL}; env FFUF_AI_MODEL",
+    )
+    g.add_argument("--free", "--free-model", dest="free", action="store_true", help="use any available free OpenCode/OpenCode Go model (auto-failover, env FFUF_AI_FREE=1)")
+    g.add_argument("--api-base", help="custom OpenAI-compatible API base URL (overrides OpenCode CLI backend; env FFUF_AI_API_BASE)")
+    g.add_argument("--llm-api-key", "--provider-api-key", dest="llm_api_key", help="API key for --api-base (env FFUF_AI_API_KEY)")
+    g.add_argument("--api-model", help="model name for --api-base (env FFUF_AI_API_MODEL)")
+    g.add_argument("--rounds", type=int, default=None, help="adaptive AI rounds (default: 2; explicit value overrides deep-mode expansion)")
+    g.add_argument("--count", type=int, default=12, help="AI payloads per round (default: 12)")
+    g.add_argument("--techniques", help="focus hint for the AI payload generator")
+    g.add_argument("--context", help="extra target context for the brain")
+    g.add_argument(
+        "-prompt", "--prompt", dest="user_prompt", default=None,
+        help="custom instruction for the AI to follow or avoid, e.g. -prompt 'focus on IDOR; avoid logout/admin writes'",
+    )
+    g.add_argument("--prompt-extra", help="extra instruction appended to payload prompts")
+    g.add_argument("--max-analyze-hits", type=int, default=12, help="max responses sent to brain per round")
+    g.add_argument("--threads", type=int, default=20, help="ffuf threads (default: 20)")
+    g.add_argument("--rate", type=int, default=0, help="ffuf rate limit requests/sec (default: 0 unlimited)")
+    g.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default: 10)")
+    g.add_argument("--brain-timeout", type=int, default=240, help="model call timeout seconds")
+    g.add_argument("--model-retries", type=int, default=3, help="retries for failed/empty/timed-out model calls (default: 3)")
+    g.add_argument("--input-provider", choices=["fast", "python"], default="fast", help="ffuf -input-cmd provider (default: fast bash builtin)")
+    g.add_argument("--output", default=None, help="output directory (default: ./runs/<timestamp>)")
+    g.add_argument(
+        "-formats", "--formats", "--report-formats", dest="report_formats", default="all",
+        help="report formats: all (default) or comma list of md,json,html,csv,txt,pdf",
+    )
+    g.add_argument("--ffuf-arg", action="append", help="extra raw ffuf argument(s), repeatable")
+    g.add_argument("--dry-run", action="store_true", help="only generate and print round-1 AI payloads")
+    g.add_argument("--try-harder", "--hard", dest="try_harder", action="store_true", help="deeper adaptive run: more rounds/payloads and harder payload chaining")
+    g.add_argument("-q", "--silent", action="store_true", help="suppress progress output (reports are still written)")
+    g.add_argument("-v", "--verbose", action="store_true")
+
+    g = ap.add_argument_group("adaptive depth & verification (automatic by default; optional tuning)")
+    g.add_argument(
+        "--reasoning-tier",
+        choices=["auto", "cheap", "deep"],
+        default="auto",
+        help="two-tier reasoning: cheap default, deep pass only on ambiguous anomalies (default: auto)",
+    )
+    g.add_argument("--escalation-model", default=None, help="optional model override for deep reasoning calls (default: same model without #low)")
+    g.add_argument("--exploration-budget", type=float, default=0.25, help="minimum share of high-novelty payloads per round (default: 0.25; 0 disables)")
+    g.add_argument("--no-novelty", action="store_true", help="disable known-corpus novelty scoring and exploration-budget swaps")
+    g.add_argument("--no-oracles", action="store_true", help="disable deterministic verification oracles (timing/DOM/second-order)")
+    g.add_argument("--race-oracle", action="store_true", help="opt-in concurrent state/race oracle on the current target request")
+    g.add_argument("--browser-oracle", action="store_true", help="opt-in headless-browser XSS confirmation (requires Playwright/Chromium)")
+    g.add_argument("--second-order-url", action="append", help="follow-up URL to re-check for stored payload markers (repeatable)")
+    g.add_argument("--second-order-marker", default="ffufai-stored-canary", help="marker to look for in second-order observations")
+    g.add_argument("--second-order-delay", type=float, default=0.0, help="seconds to wait before second-order re-check (default: 0)")
+
+    g = ap.add_argument_group("wordlists (SecLists + custom)")
+    g.add_argument("-w", "--wordlist", action="append", help="custom wordlist path/glob (repeatable; FUZZ:path accepted)")
+    g.add_argument("--wordlist-limit", type=int, default=100, help="max custom wordlist entries sampled per scan (default: 100; 0=up to safety cap)")
+    g.add_argument("--seclists", action="store_true", help="use SecLists wordlists (auto-enabled when SecLists is installed)")
+    g.add_argument("--no-seclists", action="store_true", help="disable automatic SecLists wordlist sampling")
+    g.add_argument("--seclists-dir", help="path to SecLists root (auto-detected: /usr/share/seclists etc.)")
+    g.add_argument("--seclists-category", action="append", help="SecLists alias/file/dir (e.g. injection,sqli,xss,lfi,auth,api,discovery,ssrf,all)")
+    g.add_argument("--seclists-count", type=int, default=24, help="max SecLists entries sampled per scan (default: 24; 0=up to cap)")
+
+    g = ap.add_argument_group("OWASP / API Security deep scan modes")
+    g.add_argument("-owasp", "--owasp", dest="owasp_full", action="store_true", help="full OWASP Top 10 2025 deep scan (all categories)")
+    g.add_argument("-apisec", "--apisec", dest="apisec_full", action="store_true", help="full OWASP API Security Top 10 2023 deep scan (all categories)")
+    g.add_argument("-webapi", "--webapi", dest="webapi_full", action="store_true", help="both OWASP Top 10 2025 and API Security Top 10 2023")
+    g.add_argument("--owasp-cat", "--owasp-top", dest="owasp_cat", action="append", help="OWASP Top 10 2025 category/categories, e.g. A01,A05")
+    g.add_argument("--apisec-cat", "--api-top", dest="apisec_cat", action="append", help="API Security Top 10 2023 category/categories, e.g. API1,API7")
+    for _i in range(1, 11):
+        _cid = f"A{_i:02d}"
+        g.add_argument(f"-owasp-a{_i:02d}", f"--owasp-a{_i:02d}", dest="owasp_flags", action="append_const", const=_cid, help=f"OWASP Top 10 2025 {_cid} only")
+    for _i in range(1, 11):
+        _cid = f"API{_i}"
+        g.add_argument(f"-apisec-api{_i}", f"--apisec-api{_i}", dest="apisec_flags", action="append_const", const=_cid, help=f"API Security Top 10 2023 {_cid} only")
+
+    g = ap.add_argument_group("SSRF OAST testing (interactsh-client)")
+    g.add_argument(
+        "--ssrf",
+        action="store_true",
+        help="enable deterministic SSRF testing with out-of-band interactsh callbacks (also auto-enabled when API7 is selected via -apisec/-webapi/--apisec-cat API7/-apisec-api7)",
+    )
+    g.add_argument(
+        "--oast",
+        choices=["interactsh"],
+        default="interactsh",
+        help="OAST provider (default: interactsh)",
+    )
+    g.add_argument(
+        "--interactsh-client",
+        dest="interactsh_client",
+        default="interactsh-client",
+        help="interactsh-client binary path/name (default: interactsh-client)",
+    )
+    g.add_argument(
+        "--oast-server",
+        "--interactsh-server",
+        dest="oast_server",
+        default=None,
+        help="optional custom interactsh server list (passed as -s; e.g. oast.pro,oast.live)",
+    )
+    g.add_argument(
+        "--oast-token",
+        "--interactsh-token",
+        dest="oast_token",
+        default=None,
+        help="optional interactsh auth token; supports literal, @file, env:VAR or $VAR; token is redacted from logs/reports/commands",
+    )
+    g.add_argument(
+        "--oast-timeout",
+        dest="oast_timeout",
+        type=float,
+        default=12.0,
+        help="seconds to wait for OAST callbacks after probes are sent (default: 12)",
+    )
+    g.add_argument(
+        "--oast-poll-interval",
+        dest="oast_poll_interval",
+        type=int,
+        default=1,
+        help="interactsh-client poll interval in seconds passed to -pi (default: 1)",
+    )
+    g.add_argument(
+        "--oast-probes",
+        dest="oast_probes",
+        type=int,
+        default=4,
+        help="number of unique OAST callback probes to send through ffuf (default: 4)",
+    )
+
+
+def run_self_tests() -> None:
+    """Unit-style regression checks for canary gating, dedupe and static taxonomy."""
+    xss_payload = "{{7*7}}<svg/onload=alert(1)>"
+    xss_body = f"<html><body><div>{xss_payload}</div></body></html>"
+    sigs = canary_signals(xss_payload, xss_body)
+    assert "possible_unescaped_xss_reflection" in sigs, sigs
+    assert not any(s.startswith("possible_template_math_eval") for s in sigs), sigs
+
+    eval_sigs = canary_signals("{{7*7}}", "<div>{{7*7}} evaluated to 49</div>")
+    assert "possible_template_math_eval_49" in eval_sigs, eval_sigs
+    assert "possible_ssti_49" not in eval_sigs, eval_sigs
+
+    literal_49 = "{{7*7}} confirm(49)"
+    literal_sigs = canary_signals(literal_49, f"<div>{literal_49}</div>")
+    assert not any(s.startswith("possible_template_math_eval") for s in literal_sigs), literal_sigs
+    assert "possible_ssti_49" not in literal_sigs, literal_sigs
+
+    benign_html = '<html><head><script src="/app.js"></script></head><body>ok</body></html>'
+    escaped_html = (
+        '<html><head><script src="/app.js"></script></head>'
+        "<body>&lt;script&gt;alert(1)&lt;/script&gt;</body></html>"
+    )
+    for page in (benign_html, escaped_html):
+        page_sigs = canary_signals("<script>alert(1)</script>", page)
+        assert "possible_unescaped_xss_reflection" not in page_sigs, page_sigs
+    raw_script_html = (
+        '<html><head><script src="/app.js"></script></head>'
+        "<body><script>alert(1)</script></body></html>"
+    )
+    assert "possible_unescaped_xss_reflection" in canary_signals(
+        "<script>alert(1)</script>", raw_script_html
+    )
+
+    sqli_a = {
+        "title": "SQL injection in q",
+        "severity": "high",
+        "confidence": 0.9,
+        "category": "sqli",
+        "payload": "' OR 1=1--",
+        "evidence": "SQL syntax error near q on /search?q=",
+        "deterministic": True,
+    }
+    sqli_b = {
+        "title": "SQL injection login bypass",
+        "severity": "critical",
+        "confidence": 0.85,
+        "category": "sqli",
+        "payload": "admin'--",
+        "evidence": "SQL syntax error near q on /search?q=",
+        "deterministic": True,
+    }
+    merged = merge_findings([], [sqli_a, sqli_b])
+    assert len(merged) == 1, merged
+    assert len(merged[0]["occurrences"]) == 2, merged[0]["occurrences"]
+
+    ac_a = {
+        "title": "Broken Object Level Authorization (BOLA/IDOR) on /api/items/1",
+        "severity": "critical",
+        "confidence": 0.97,
+        "category": "bola",
+        "payload": "https://target.example/api/items/1",
+        "identity": "secondary",
+        "evidence": "same resource across identities",
+        "deterministic": True,
+    }
+    ac_b = dict(ac_a, title="Broken Object Level Authorization (BOLA/IDOR) on /api/items/2",
+                payload="https://target.example/api/items/2")
+    ac_same = dict(ac_a, payload="https://target.example/api/items/1", evidence="duplicate same endpoint")
+    ac_merged = merge_findings([], [ac_a, ac_b, ac_same])
+    assert len(ac_merged) == 2, ac_merged
+    assert any(len(f.get("occurrences") or []) == 2 for f in ac_merged), ac_merged
+
+    info = normalize_finding(
+        {
+            "title": "Information exposure via verbose error",
+            "severity": "low",
+            "confidence": 0.8,
+            "category": "info_disclosure",
+            "owasp_refs": ["CWE-601", "WSTG-v42-INPV-99"],
+            "evidence": "stack trace returned",
+        }
+    )
+    assert info and "CWE-209" in info["owasp_refs"], info
+    assert "CWE-601" not in info["owasp_refs"] and "WSTG-v42-INPV-99" not in info["owasp_refs"], info
+
+    assert is_speculative_finding({"title": "Possible SQL injection", "confidence": 0.9})
+    assert is_speculative_finding({"title": "SQL injection", "confidence": 0.4})
+    assert is_speculative_finding(
+        {"title": "Prototype pollution", "confidence": 0.9, "evidence": "__proto__ accepted"}
+    )
+    assert not is_speculative_finding(
+        {
+            "title": "Prototype pollution",
+            "confidence": 0.9,
+            "evidence": "differential response observed; admin flag changed",
+        }
+    )
+    assert not is_speculative_finding({"title": "SQL injection", "confidence": 0.9, "deterministic": True})
+    confirmed, lead_items = split_model_findings(
+        [
+            {"title": "Possible XSS", "confidence": 0.8},
+            {"title": "SQL injection", "confidence": 0.9, "deterministic": True},
+            {
+                "title": "Anonymous access properly denied on basket endpoint",
+                "confidence": 0.95,
+                "category": "auth-bypass",
+                "evidence": "anonymous GET -> 401; no auth bypass observed",
+            },
+        ]
+    )
+    assert len(confirmed) == 1 and len(lead_items) == 1, (confirmed, lead_items)
+    assert not any("properly denied" in str(x.get("title", "")) for x in confirmed + lead_items)
+
+    # Credential fingerprint + public redaction + ownership-claim sanitization.
+    fp = credential_fingerprint("bearer:TOKENVALUE123")
+    assert len(fp) == 16 and fp == credential_fingerprint("bearer:TOKENVALUE123")
+    ident = Identity(
+        name="primary",
+        auth_mode="bearer",
+        headers={"Authorization": "Bearer TOKENVALUE123"},
+    )
+    pub = ident.public()
+    assert pub["auth_mode"] == "bearer"
+    assert pub["credential_fingerprint"] == fp
+    assert "TOKENVALUE123" not in json.dumps(pub)
+    sanitized = sanitize_ownership_claims(
+        {
+            "title": "BOLA: primary-owned object",
+            "category": "bola",
+            "evidence": "user1-owned data, owned by primary",
+            "deterministic": False,
+        }
+    )
+    assert "primary-owned" not in sanitized["title"].lower(), sanitized
+    assert "cross-user accessible" in sanitized["title"].lower(), sanitized
+    assert "user1-owned" not in sanitized["evidence"].lower(), sanitized
+    proven = sanitize_ownership_claims(
+        {
+            "title": "BOLA: primary-owned object",
+            "category": "bola",
+            "evidence": "ownership proof marker",
+            "deterministic": True,
+            "ownership_proof": True,
+        }
+    )
+    assert proven["title"] == "BOLA: primary-owned object", proven
+    assert "TOKENVALUE123" not in redact_secret_values(
+        "Authorization: Bearer TOKENVALUE123", ["TOKENVALUE123"]
+    )
+
+    # Deterministic content signals: directory listing, private key, env creds.
+    listing = (
+        '<html><head><title>Index of /backup/</title></head><body>'
+        '<h1>Index of /backup/</h1><a href="../">Parent Directory</a>'
+        '<a href="db.sql">db.sql</a></body></html>'
+    )
+    assert "directory_listing_detected" in canary_signals("backup/", listing)
+    listing_hit = {
+        "payload": "backup/",
+        "status": 200,
+        "length": len(listing),
+        "signals": ["directory_listing_detected"],
+        "signal_markers": extract_signal_markers(listing),
+        "baseline_like": False,
+        "body_snippet": clean_body_snippet(listing, 320),
+    }
+    dir_findings = promote_deterministic_findings([listing_hit], [], "http://target/")
+    assert len(dir_findings) == 1, dir_findings
+    df = dir_findings[0]
+    assert df["severity"] == "medium" and df["category"] == "directory_listing", df
+    assert df["confidence"] == 0.9 and df["deterministic"] is True, df
+    assert "WSTG-v42-CONF-07" in df["owasp_refs"] and "CWE-200" in df["owasp_refs"], df
+    assert "Index of /backup/" in df["title"] or "Index of /backup/" in df["evidence"], df
+    assert len(promote_deterministic_findings([listing_hit], dir_findings, "http://target/")) == 1
+
+    spa = (
+        '<html><head><title>My App</title></head><body><div id="root">Index of / docs</div>'
+        '<script src="/app.js"></script></body></html>'
+    )
+    assert "directory_listing_detected" not in canary_signals("x", spa)
+    spa_hit = {
+        "payload": "x",
+        "status": 200,
+        "length": len(spa),
+        "signals": ["directory_listing_detected"],
+        "signal_markers": {},
+        "baseline_like": True,
+        "body_snippet": clean_body_snippet(spa, 320),
+    }
+    assert promote_deterministic_findings([spa_hit], [], "http://target/") == []
+
+    priv_body = (
+        "<pre>-----BEGIN RSA PRIVATE KEY-----\n"
+        "MIIEowIBAAKCAQEAsecretkeybytes12345\n"
+        "-----END RSA PRIVATE KEY-----</pre>"
+    )
+    priv_sigs = canary_signals("key", priv_body)
+    assert "private_key_material" in priv_sigs, priv_sigs
+    priv_red = redact_sensitive_text(priv_body)
+    assert "-----BEGIN RSA PRIVATE KEY-----" in priv_red, priv_red
+    assert "MIIEowIBAAKCAQEAsecretkeybytes12345" not in priv_red, priv_red
+    priv_hit = {
+        "payload": "key",
+        "status": 200,
+        "length": len(priv_body),
+        "signals": priv_sigs,
+        "signal_markers": extract_signal_markers(priv_body),
+        "baseline_like": False,
+        "body_snippet": clean_body_snippet(priv_body, 320),
+    }
+    priv_findings = promote_deterministic_findings([priv_hit], [], "http://target/")
+    assert len(priv_findings) == 1, priv_findings
+    pf = priv_findings[0]
+    assert pf["severity"] == "high" and pf["category"] == "sensitive_data_exposure", pf
+    assert pf["deterministic"] is True, pf
+    assert "MIIEowIBAAKCAQEAsecretkeybytes12345" not in json.dumps(pf), pf
+    assert "CWE-538" in pf["owasp_refs"] and "API8:2023" in pf["owasp_refs"], pf
+
+    env_body = (
+        "<pre>AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n"
+        "DB_PASSWORD=supersecret123\n</pre>"
+    )
+    env_sigs = canary_signals("env", env_body)
+    assert "sensitive_credential_material" in env_sigs, env_sigs
+    env_snip = clean_body_snippet(env_body, 320)
+    assert "wJalr" not in env_snip and "supersecret123" not in env_snip, env_snip
+    env_hit = {
+        "payload": ".env",
+        "status": 200,
+        "length": len(env_body),
+        "signals": env_sigs,
+        "signal_markers": extract_signal_markers(env_body),
+        "baseline_like": False,
+        "body_snippet": env_snip,
+    }
+    env_findings = promote_deterministic_findings([env_hit], [], "http://target/.env")
+    assert len(env_findings) == 1, env_findings
+    ef = env_findings[0]
+    assert ef["severity"] == "high" and ef["category"] == "sensitive_data_exposure", ef
+    assert "AWS_SECRET_ACCESS_KEY=" in ef["evidence"], ef
+    assert "supersecret123" not in json.dumps(ef) and "wJalr" not in json.dumps(ef), ef
+    assert "CWE-200" in ef["owasp_refs"] and "OWASP-Top10-2025-A02" in ef["owasp_refs"], ef
+
+    json_cred = '{"apiKey": "sk-live-abc1234567890", "items": []}'
+    assert "sensitive_credential_material" in canary_signals("x", json_cred)
+    assert "sk-live-abc1234567890" not in redact_sensitive_text(json_cred)
+    normal_api = '{"token": "abc123", "items": [], "secret": ""}'
+    assert "sensitive_credential_material" not in canary_signals("x", normal_api)
+    assert "secret_key" not in normal_api
+
+    # Snippet hygiene and report error sanitization.
+    css_snip = clean_body_snippet(
+        "<html><head><style>body{color:red}</style></head><body><h1>Hello</h1></body></html>"
+    )
+    assert "color:red" not in css_snip and "Hello" in css_snip, css_snip
+    raw_err = (
+        'opencode run exited 1: {"type":"error","error":{"message":"upstream boom"}}\n'
+        "Authorization: Bearer SUPERSECRETTOKEN123\n"
+        "Cookie: session=abcdef123456\n" + ("x" * 900)
+    )
+    safe_err = sanitize_error_message(raw_err)
+    assert len(safe_err) <= 400, len(safe_err)
+    assert "SUPERSECRETTOKEN123" not in safe_err and "abcdef123456" not in safe_err, safe_err
+    assert '"type":"error"' not in safe_err, safe_err
+    ndjson = '{"type":"step_start","part":{}}\n{"type":"text","text":"leak"}\nmodel failed'
+    safe_nd = sanitize_error_message(ndjson)
+    assert "step_start" not in safe_nd and "model failed" in safe_nd, safe_nd
+    assert len(
+        dedupe_observed_hits(
+            [
+                {"payload": "a", "status": 200, "length": 1, "signals": [], "body_snippet": "x"},
+                {"payload": "a", "status": 200, "length": 1, "signals": [], "body_snippet": "x"},
+            ]
+        )
+    ) == 1
+
+    # v4: separate root causes (SQLi vs verbose SQL error disclosure) and
+    # deterministic promotion of injection canaries.
+    info_sql = {
+        "title": "Verbose SQLite error disclosure on malformed search input",
+        "severity": "medium",
+        "confidence": 0.9,
+        "category": "info-disclosure",
+        "payload": "' OR 1=1-- ",
+        "evidence": "HTTP 500 SQLITE_ERROR incomplete input with Express banner",
+        "deterministic": False,
+    }
+    merged_roots = merge_findings([], [sqli_a, info_sql])
+    assert len(merged_roots) == 2, merged_roots
+    assert {finding_family(f) for f in merged_roots} == {"sqli", "info"}, merged_roots
+    sqli_dup = dict(sqli_a, title="SQL injection in product search (SQLite)", payload="' OR '1'='1")
+    merged_sqli = merge_findings([], [sqli_a, sqli_dup])
+    assert len(merged_sqli) == 1 and len(merged_sqli[0]["occurrences"]) == 2, merged_sqli
+
+    sql_body = "Error: SQLITE_ERROR: incomplete input OWASP Juice Shop (Express ^4.22.1) 500"
+    sql_hit = {
+        "payload": "' OR 1=1--",
+        "status": 500,
+        "length": 942,
+        "signals": ["sql_error_signature:SQLITE_ERROR"],
+        "signal_markers": {},
+        "baseline_like": False,
+        "body_snippet": sql_body,
+    }
+    det = promote_deterministic_findings([sql_hit], [], "http://127.0.0.1:3000/rest/products/search?q=FUZZ")
+    assert len(det) == 2, det
+    assert {finding_family(f) for f in det} == {"sqli", "info"}, det
+    assert all(f["deterministic"] is True for f in det), det
+    assert any("SQL injection" in f["title"] for f in det), det
+    assert any("error disclosure" in f["title"].lower() for f in det), det
+    again = promote_deterministic_findings([sql_hit], det, "http://127.0.0.1:3000/rest/products/search?q=FUZZ")
+    assert len(again) == 2, again
+    baseline_sql_hit = dict(sql_hit, baseline_like=True)
+    assert promote_deterministic_findings([baseline_sql_hit], [], "http://target/") == []
+    non_sql_payload_hit = dict(sql_hit, payload="hello")
+    assert promote_deterministic_findings([non_sql_payload_hit], [], "http://target/") == []
+
+    ssti_hit = {
+        "payload": "{{7*7}}",
+        "status": 200,
+        "length": 49,
+        "signals": ["possible_template_math_eval_49"],
+        "signal_markers": {},
+        "baseline_like": False,
+        "body_snippet": "<div>evaluated 49</div>",
+    }
+    lfi_hit = {
+        "payload": "../../../../etc/passwd",
+        "status": 200,
+        "length": 80,
+        "signals": ["possible_lfi_file_content"],
+        "signal_markers": {},
+        "baseline_like": False,
+        "body_snippet": "root:x:0:0:root:/root:/bin/bash",
+    }
+    ssti_det = promote_deterministic_findings([ssti_hit], [], "http://target/")
+    lfi_det = promote_deterministic_findings([lfi_hit], [], "http://target/")
+    assert len(ssti_det) == 1 and finding_family(ssti_det[0]) == "ssti", ssti_det
+    assert len(lfi_det) == 1 and finding_family(lfi_det[0]) == "lfi", lfi_det
+
+    # v4: same JSON schema soft diffs collapse to the highest-scoring representative.
+    shape = response_shape_signature('{"status":"success","data":[{"id":1}]}', "application/json")
+    assert shape.startswith("json:"), shape
+    assert shape == response_shape_signature('{"status":"success","data":[{"id":2}]}', "application/json")
+    signal_hit = {
+        "payload": "x' OR 1=1--",
+        "category": "sqli",
+        "technique": "tautology",
+        "status": 500,
+        "length": 942,
+        "baseline_status": 200,
+        "baseline_length": 30,
+        "delta_length": 912,
+        "content_type": "text/html",
+        "signals": ["sql_error_signature:SQLITE_ERROR"],
+        "baseline_like": False,
+        "body_snippet": sql_body,
+        "score": 150.0,
+    }
+    soft_a = {
+        "payload": "0",
+        "category": "sqli",
+        "technique": "probe",
+        "status": 200,
+        "length": 9000,
+        "baseline_status": 200,
+        "baseline_length": 30,
+        "delta_length": 8970,
+        "content_type": "application/json",
+        "signals": [],
+        "baseline_like": False,
+        "body_snippet": '{"status":"success","data":[{"id":1}]}',
+        "norm_hash": "h1",
+        "shape_signature": shape,
+        "score": 55.0,
+    }
+    soft_b = dict(
+        soft_a,
+        payload="!",
+        length=12000,
+        delta_length=11970,
+        body_snippet='{"status":"success","data":[{"id":22}]}',
+        norm_hash="h2",
+        score=60.0,
+    )
+    selected = select_hits_for_brain([soft_a, soft_b, signal_hit], 8)
+    assert len(selected) == 2, [h["payload"] for h in selected]
+    assert selected[0]["payload"].startswith("x'") and selected[1]["payload"] == "!", selected
+    compact = hit_for_brain(signal_hit)
+    assert "baseline_status" in compact and len(compact["body_snippet"]) <= 220, compact
+    equal_base_hit = dict(signal_hit, status=200, length=30)
+    equal_compact = hit_for_brain(equal_base_hit)
+    assert "baseline_status" not in equal_compact, equal_compact
+    assert normalize_payloads([["a", "sqli", "t"]], count=0) == []
+
+    # v5: novelty scoring + exploration budget.
+    scorer = NoveltyScorer()
+    assert scorer.score("' OR 1=1--")["in_known_corpus"] is True
+    assert scorer.score("' OR 1=1--")["score"] <= 0.25
+    novel_rec = scorer.score("%27%09%2F%2A%21OR%2A%2F%209%3D9--")
+    assert novel_rec["score"] > 0.25 and novel_rec["structural_terms"], novel_rec
+    assert scorer.score("plainword")["score"] <= 0.35
+    budgeted, expl = ensure_exploration_budget(
+        [
+            {"payload": "0", "category": "sqli", "technique": "plain"},
+            {"payload": "admin", "category": "sqli", "technique": "plain"},
+            {"payload": "' OR 1=1--", "category": "sqli", "technique": "classic"},
+            {"payload": "undefined", "category": "xss", "technique": "plain"},
+        ],
+        scorer,
+        budget=0.5,
+    )
+    assert len(budgeted) == 4 and expl["high_novelty"] >= 2, (budgeted, expl)
+    assert any(p.get("mutation") == "exploration_budget" for p in budgeted), budgeted
+
+    # v5: anomaly assessment + two-tier escalation policy.
+    anomaly_hits = [
+        dict(signal_hit, score=120.0, baseline_status=200, baseline_length=30),
+        dict(soft_a, score=40.0),
+    ]
+    assessment = assess_anomalies(anomaly_hits, {"status": 200})
+    assert assessment["anomalies"] == 2 and assessment["score"] > 4, assessment
+    assert assessment["promising"] is True, assessment
+    assert decide_escalation(assessment, 0, "auto")["deep_verify"] is True
+    assert decide_escalation(assessment, 1, "auto")["deep_verify"] is False
+    assert decide_escalation(assessment, 0, "cheap")["tier"] == "cheap"
+    assert decide_escalation(assessment, 0, "deep")["tier"] == "deep"
+    explained = assess_anomalies(
+        [dict(signal_hit, score=120.0, baseline_status=200, baseline_length=30)],
+        {"status": 200},
+        findings=[{"category": "sqli"}, {"category": "info"}],
+    )
+    assert explained["unexplained_anomalies"] == 0 and explained["all_explained"], explained
+    assert decide_escalation(explained, 1, "auto")["reason"] == "cheap_pass_confirmed_anomaly"
+
+    # v5: response-diff feedback + feedback-guided deterministic mutations.
+    fb = extract_feedback(
+        [
+            dict(signal_hit, payload="' OR '1'='1", signals=["sql_error_signature:SQLITE_ERROR"], status=500, baseline_status=200),
+            {
+                "payload": "<script>alert(1)</script>",
+                "category": "xss",
+                "status": 403,
+                "baseline_status": 200,
+                "signals": [],
+                "body_snippet": "Request blocked by WAF",
+                "baseline_like": False,
+                "reflected": False,
+            },
+        ],
+        {"status": 200},
+    )
+    behaviors = {f["filter_behavior"] for f in fb}
+    assert "error_echo" in behaviors and "rejected" in behaviors, fb
+    muts = generate_feedback_mutations(fb, count=8, avoid=["' OR 1=1--"], url_position=True)
+    assert muts and all(m.get("parent_payload") and m.get("mutation_reason") for m in muts), muts
+    rejected_muts = generate_feedback_mutations([fb[1]], count=3, avoid=["' OR 1=1--"], url_position=True)
+    assert rejected_muts and any("filter evasion" in m["technique"] for m in rejected_muts), rejected_muts
+
+    # v5: stateful session graph.
+    graph = build_state_graph(
+        "http://target/search?q=FUZZ",
+        "FUZZ",
+        [{"name": "primary", "authenticated": True, "auth_mode": "bearer"}],
+        {"status": 200, "length": 30},
+        [
+            {"payload": "x'", "status": 500, "length": 900, "signals": ["sql_error_signature:SQLITE_ERROR"], "body_snippet": '{"id": 42, "token": "secret"}', "baseline_like": False},
+        ],
+        [{"title": "SQLi", "category": "sqli", "severity": "high", "payload": "x'"}],
+        {"fixed_url_checks": [{"url": "http://target/api/items/42", "primary": {"status": 200, "denied": False}, "secondary": {"status": 200, "denied": False, "similarity_to_primary": 1.0}, "anonymous": {"status": 401, "denied": True}}]},
+        fb,
+        [{"round": 1, "anomalous_responses": 1, "signals": [{"payload": "x'"}], "payloads_tested": 4}, {"round": 2, "derived_from_analysis_round": 1, "feedback_mutations": 1, "payloads_tested": 4}],
+    )
+    assert graph["summary"]["nodes"] >= 5 and graph["summary"]["edges"] >= 5, graph["summary"]
+    assert graph["summary"]["sequences"] >= 2, graph["summary"]
+    assert any(r["kind"] in ("id", "url") for r in graph["resources"]), graph["resources"]
+
+    # v5: oracles (timing statistical, DOM XSS, race, second-order).
+    def slow_if_payload(p: str) -> Dict[str, Any]:
+        if p == "slow":
+            time.sleep(0.12)
+        return {"status": 200, "length": 2, "body": "ok", "error": ""}
+
+    t_yes = timing_oracle(slow_if_payload, "slow", samples=2, min_delta=0.05, min_margin=0.03)
+    assert t_yes["confirmed"] is True, t_yes
+    t_no = timing_oracle(slow_if_payload, "fast", samples=2, min_delta=0.05)
+    assert t_no["confirmed"] is False, t_no
+    xss_yes = dom_xss_oracle("<svg/onload=alert(1)>", "<html><body><svg/onload=alert(1)></svg></body></html>")
+    assert xss_yes["confirmed"] is True, xss_yes
+    xss_no = dom_xss_oracle("<svg/onload=alert(1)>", "<html><body>&lt;svg/onload=alert(1)&gt;</body></html>")
+    assert xss_no["confirmed"] is False, xss_no
+    counter = {"n": 0}
+    lock = threading.Lock()
+
+    def race_probe(p: str) -> Dict[str, Any]:
+        with lock:
+            counter["n"] += 1
+            n = counter["n"]
+        return {"status": 200, "length": n, "body": f"state-{n}", "error": ""}
+
+    race_res = race_oracle(race_probe, "x", concurrency=3)
+    assert race_res["confirmed"] is True and race_res["distinct_states"] >= 2, race_res
+    so_yes = second_order_oracle([lambda: {"status": 200, "length": 10, "body": "stored ffufai-canary here"}], "ffufai-canary")
+    assert so_yes["confirmed"] is True, so_yes
+    so_no = second_order_oracle([lambda: {"status": 200, "length": 2, "body": "no"}], "ffufai-canary")
+    assert so_no["confirmed"] is False, so_no
+
+
+EXAMPLES_TEXT = """zipia examples - copy/paste friendly  (alias: ffuf-ai)
+
+1) Start here (no extra flags needed; deep discovery is ON by default)
+  zipia -u 'http://target/search?q=FUZZ'
+  zipia -u 'http://target/search?q=FUZZ' --try-harder
+  zipia fuzz -u 'http://target/search?q=FUZZ' --rounds 2 --count 8 --silent
+
+2) Tell the AI what to do or avoid (custom instruction)
+  zipia -u 'http://target/FUZZ' -prompt "focus on IDOR and business logic; avoid logout and admin writes"
+  zipia -u 'http://target/api?url=FUZZ' -prompt "only test SSRF and redirects; do not send destructive requests"
+
+3) Login / accounts
+  zipia fuzz -u 'http://target/profile?x=FUZZ' --register --authz
+  zipia fuzz -u 'http://target/api/notes/FUZZ' --user alice --password pass --authz
+  zipia auth -u 'http://target' --user alice --password pass
+
+4) Access-control / IDOR check
+  zipia fuzz -u 'http://target/api/notes/FUZZ' --user alice --password pass \\
+      --user2 bob --password2 bobpass --authz --authz-url 'http://target/api/notes/1'
+
+5) Advanced: token / cookie sessions
+  zipia fuzz -u 'http://target/api/items/FUZZ' \\
+      --user1-bearer @token1.txt --user2-bearer @token2.txt --authz --authz-only
+  zipia fuzz -u 'http://target/api/items/FUZZ' \\
+      --user1-cookie @cookie1.txt --user2-cookie @cookie2.txt --authz --authz-only
+
+6) Advanced: more coverage / models / custom endpoint
+  zipia -u 'http://target/FUZZ' -owasp
+  zipia -u 'http://target/FUZZ' -apisec
+  zipia -u 'http://target/FUZZ' -webapi
+  zipia -u 'http://target/search?q=FUZZ' -w /path/to/wordlist.txt
+  zipia -u 'http://target/FUZZ' --model opencode-go/deepseek-v4.1-flash#low
+  zipia -u 'http://target/FUZZ' --model opencode/deepseek-v4.1-flash-free   # free model when available
+  zipia -u 'http://target/FUZZ' --api-base https://api.example.com/v1 --llm-api-key KEY --api-model my-model
+
+7) Free models / OpenCode default (no paid model needed)
+  zipia models                                                     # list available models + free options
+  zipia -u 'http://target/FUZZ' --free                             # auto-pick free model with failover
+  zipia -u 'http://target/FUZZ' --model opencode                   # OpenCode default provider (free)
+  zipia -u 'http://target/FUZZ' --model opencode-go                # OpenCode Go free models first
+
+8) Advanced: optional verification extras / preview
+  zipia fuzz -u 'http://target/fetch?url=FUZZ' --ssrf --oast interactsh
+  zipia -u 'http://target/FUZZ' --race-oracle --browser-oracle
+  zipia -u 'http://target/FUZZ' --second-order-url 'http://target/profile' --second-order-delay 2
+  zipia -u 'http://target/search?q=FUZZ' --dry-run          # preview payloads without sending
+
+Tips: add -v for detail, --silent for clean automation, run `zipia doctor` to check your setup, and read runs/<timestamp>/report.md when done.
+"""
+
+BEGINNER_EPILOG = """Examples (start here):
+  zipia -u 'http://target/search?q=FUZZ'
+  zipia -u 'http://target/FUZZ' -prompt "focus on IDOR; avoid logout and admin writes"
+  zipia fuzz -u 'http://target/profile?x=FUZZ' --register --authz
+  zipia fuzz -u 'http://target/api/notes/FUZZ' --user alice --password pass --authz
+  zipia fuzz -u 'http://target/search?q=FUZZ' --try-harder
+
+Good to know:
+  - Deep discovery (novelty exploration, feedback-guided mutation, timing/DOM oracles, state graph) is ON by default.
+  - --register creates test accounts; --user/--password uses an existing account.
+  - --try-harder = one-flag deeper run; -prompt "..." = custom AI instruction (follow or avoid).
+  - Reports are saved in runs/<timestamp>/report.md; add --silent for automation.
+  - Check your setup anytime: zipia doctor
+  - Free models: --free / --model opencode / --model opencode-go; list all with: zipia models
+  More examples: zipia examples   (ffuf-ai is an alias)
+"""
+
+
+def run_models() -> int:
+    """List configured OpenCode models and free-model options: `zipia models`."""
+    all_models = list_opencode_models(use_cache=False)
+    # Free/default aliases only use official OpenCode providers (never custom providers).
+    models = [m for m in all_models if m.startswith(("opencode/", "opencode-go/"))]
+    free_candidates = free_model_candidates()
+    print("zipia models - OpenCode model discovery   (ffuf-ai is an alias)")
+    print("")
+    if models:
+        providers: Dict[str, List[str]] = {}
+        for m in models:
+            prov, _, name = m.partition("/")
+            providers.setdefault(prov, []).append(name)
+        print(f"Official OpenCode models ({len(models)}) - custom providers are not used by --free/default:")
+        for prov in sorted(providers):
+            print(f"\n  {prov}/")
+            for name in providers[prov]:
+                mid = f"{prov}/{name}"
+                tag = "  [FREE]" if is_free_model(mid) else ""
+                print(f"    {mid}{tag}")
+    else:
+        print("No models returned by `opencode models` (is opencode installed/logged in?).")
+    print("")
+    print("Free model shortcuts (auto-failover order):")
+    for i, m in enumerate(free_candidates[:12], 1):
+        print(f"  {i:2d}. {m}")
+    print("")
+    print("Usage:")
+    print("  zipia -u 'http://target/search?q=FUZZ' --free                 # auto-pick + failover across free models")
+    print("  zipia -u 'http://target/search?q=FUZZ' --model opencode       # OpenCode default provider (free)")
+    print("  zipia -u 'http://target/search?q=FUZZ' --model opencode-go    # OpenCode Go free models first")
+    print("  zipia -u 'http://target/search?q=FUZZ' --model opencode/deepseek-v4.1-flash-free")
+    print("  zipia -u 'http://target/search?q=FUZZ' --model opencode-go/subq-savant-1.4-free")
+    print("  FFUF_AI_MODEL=free zipia -u 'http://target/search?q=FUZZ'")
+    return 0
+
+
+def run_doctor() -> int:
+    """Friendly environment check: `zipia doctor` / `ffuf-ai doctor`."""
+    import importlib
+
+    rows: List[Tuple[str, str, str]] = []
+    failures = 0
+
+    def add(status: str, name: str, detail: str, hint: str = "") -> None:
+        nonlocal failures
+        rows.append((status, name, detail + (f" - {hint}" if hint else "")))
+        if status == "FAIL":
+            failures += 1
+
+    # Python
+    pyver = ".".join(str(x) for x in sys.version_info[:3])
+    if sys.version_info >= (3, 9):
+        add("OK", "Python", f"{pyver} ({sys.executable})")
+    else:
+        add("FAIL", "Python", f"{pyver} (requires Python 3.9+)", "install Python 3.9+")
+    # Python modules
+    for mod, pkg in (("requests", "requests"), ("bs4", "beautifulsoup4")):
+        try:
+            m = importlib.import_module(mod)
+            ver = getattr(m, "__version__", "")
+            add("OK", f"Python module: {mod}", f"{ver or 'installed'}")
+        except Exception:
+            add("FAIL", f"Python module: {mod}", "missing", f"pip install --user {pkg}")
+    # ffuf
+    ffuf_path = shutil.which("ffuf")
+    if ffuf_path:
+        ver = ""
+        try:
+            out = subprocess.run([ffuf_path, "-V"], capture_output=True, text=True, timeout=5)
+            ver = (out.stdout or out.stderr or "").strip().splitlines()[0][:80]
+        except Exception:
+            pass
+        add("OK", "ffuf engine", f"{ffuf_path}" + (f" ({ver})" if ver else ""))
+    else:
+        add("FAIL", "ffuf engine", "not found in PATH", "sudo apt-get install -y ffuf")
+    # OpenCode / custom provider
+    opencode_path = shutil.which("opencode")
+    api_base = os.environ.get("FFUF_AI_API_BASE") or ""
+    if opencode_path:
+        add("OK", "opencode CLI", opencode_path)
+    elif api_base:
+        add("OK", "OpenCode CLI", "not found, but FFUF_AI_API_BASE is set (custom provider mode)")
+    else:
+        add("WARN", "opencode CLI", "not found", "install OpenCode or use --api-base/--api-model with an OpenAI-compatible provider")
+    # Agent definition
+    agent_path = os.path.expanduser("~/.config/opencode/agents/ffuf-brain.md")
+    if os.path.exists(agent_path):
+        add("OK", "JSON-only agent", agent_path)
+    else:
+        add("WARN", "JSON-only agent", "installed automatically on first model call", "will be created on first run")
+    # Free / default OpenCode models
+    if opencode_path:
+        try:
+            cands = free_model_candidates()
+            if cands:
+                add("OK", "Free OpenCode models", f"{len(cands)} available; default free: {cands[0]}")
+            else:
+                add("WARN", "Free OpenCode models", "none discovered", "run `zipia models` or use --model")
+        except Exception:
+            add("WARN", "Free OpenCode models", "could not list models", "run `zipia models`")
+    # Optional SSRF OAST
+    if shutil.which("interactsh-client"):
+        add("OK", "interactsh-client (SSRF OAST)", shutil.which("interactsh-client") or "")
+    else:
+        add("WARN", "interactsh-client (optional SSRF OAST)", "not found", "go install github.com/projectdiscovery/interactsh/cmd/interactsh-client@latest")
+    # Optional SecLists
+    sl_dir = find_seclists_dir()
+    if sl_dir:
+        add("OK", "SecLists wordlists", sl_dir)
+    else:
+        add("WARN", "SecLists wordlists (optional)", "not found", "sudo apt-get install -y seclists or use -w <wordlist>")
+    # Optional browser (for DOM-XSS oracle)
+    browser = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
+    if browser:
+        add("OK", "Headless browser (optional DOM-XSS oracle)", browser)
+    else:
+        add("WARN", "Headless browser (optional)", "not found", "install chromium if using --browser-oracle")
+    # Output directory writable
+    if os.access(os.getcwd(), os.W_OK):
+        add("OK", "Working directory writable", os.getcwd())
+    else:
+        add("WARN", "Working directory", f"not writable: {os.getcwd()}", "cd to a writable directory or use --output")
+
+    print("zipia doctor - environment check   (ffuf-ai is an alias)")
+    print("")
+    width = max(len(n) for _, n, _ in rows) if rows else 10
+    for status, name, detail in rows:
+        tag = {"OK": "[ OK ]", "WARN": "[WARN]", "FAIL": "[FAIL]"}.get(status, f"[{status}]")
+        print(f"{tag} {name:<{width}}  {detail}")
+    ok_count = sum(1 for s, _, _ in rows if s == "OK")
+    warn_count = sum(1 for s, _, _ in rows if s == "WARN")
+    print("")
+    if failures:
+        print(f"Summary: {ok_count} OK, {warn_count} warnings, {failures} failure(s). Fix failures above and re-run `zipia doctor`.")
+        return 1
+    print(f"Summary: {ok_count} OK, {warn_count} warnings, 0 failures. Ready to fuzz.")
+    print("Try: zipia -u 'http://target/search?q=FUZZ'    or    zipia examples")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if "--self-test" in raw_args:
+        run_self_tests()
+        print("zipia self-tests passed")
+        return 0
+    if raw_args and raw_args[0] in ("examples", "help-examples"):
+        print(EXAMPLES_TEXT)
+        return 0
+    # Beginner-friendly shorthand: `ffuf-ai -u URL` or `ffuf-ai https://site/FUZZ`
+    subcommands = {"fuzz", "auth", "doctor", "models"}
+    if (
+        len(raw_args) > 1
+        and raw_args[0] in ("-v", "--verbose", "-q", "--silent")
+        and raw_args[1] in subcommands
+    ):
+        # Allow global verbosity flags before the subcommand (`ffuf-ai -v auth ...`).
+        raw_args = [raw_args[1], raw_args[0]] + raw_args[2:]
+    if raw_args and raw_args[0] not in subcommands and raw_args[0] not in ("-h", "--help", "--version"):
+        if raw_args[0].startswith(("http://", "https://")) or "FUZZ" in raw_args[0]:
+            raw_args = ["fuzz", "-u", raw_args[0]] + raw_args[1:]
+        else:
+            raw_args = ["fuzz"] + raw_args
+
+    epilog = BEGINNER_EPILOG
+    ap = argparse.ArgumentParser(
+        prog="zipia",
+        description=(
+            "Zipia - beginner-friendly smart fuzzing agent: ffuf + a DeepSeek V4.1 Flash 1214 AI brain. "
+            "Give it a URL with FUZZ and it tests, adapts, logs in when asked, and writes a clear report. "
+            "Deep discovery is on by default; run `zipia examples` for a short guided list."
+        ),
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("--version", action="version", version=f"zipia {TOOL_VERSION} (ffuf-ai alias)")
+    sub = ap.add_subparsers(dest="command")
+
+    sub.add_parser("doctor", help="check installation & dependencies (Python, ffuf, opencode, SecLists, interactsh, browser)")
+    sub.add_parser("models", help="list configured OpenCode models and free-model shortcuts")
+
+    fuzz_p = sub.add_parser("fuzz", help="run smart adaptive fuzzing with authentication/authorization")
+    add_scan_options(fuzz_p)
+    add_auth_options(fuzz_p)
+
+    fuzz_p.epilog = epilog
+    fuzz_p.formatter_class = argparse.RawDescriptionHelpFormatter
+
+    auth_p = sub.add_parser("auth", help="test automatic authentication/registration only")
+    auth_p.add_argument("-u", "--url", required=True, help="target URL containing FUZZ or base URL")
+    auth_p.add_argument("-X", "--method", help="HTTP method (default GET)")
+    auth_p.add_argument("-d", "--data", help="request body")
+    auth_p.add_argument("-H", "--header", action="append", help="request header (repeatable)")
+    auth_p.add_argument("--request", help="raw HTTP request file")
+    auth_p.add_argument("--request-proto", default="https")
+    auth_p.add_argument("--model", default=os.environ.get("FFUF_AI_MODEL", DEFAULT_MODEL), help="OpenCode model/provider#variant or alias: free, opencode, opencode-go")
+    auth_p.add_argument("--free", "--free-model", dest="free", action="store_true", help="use any available free OpenCode/OpenCode Go model")
+    auth_p.add_argument("--api-base", help="custom OpenAI-compatible API base URL")
+    auth_p.add_argument("--llm-api-key", "--provider-api-key", dest="llm_api_key", help="API key for --api-base")
+    auth_p.add_argument("--api-model", help="model name for --api-base")
+    auth_p.add_argument("--timeout", type=int, default=10)
+    auth_p.add_argument("--model-retries", type=int, default=3, help="retries for failed/empty/timed-out model calls (default: 3)")
+    auth_p.add_argument("-q", "--silent", action="store_true")
+    auth_p.add_argument("-v", "--verbose", action="store_true")
+    auth_p.add_argument("--show-credentials", action="store_true", help="show generated account passwords in output (default: redacted)")
+    add_auth_options(auth_p)
+    auth_p.epilog = """Examples:
+  zipia auth -u 'http://target' --user alice --password pass
+  zipia auth -u 'http://target' --register --show-credentials
+  zipia auth -u 'http://target' --user1-bearer @token1.txt --user2-bearer @token2.txt
+  More examples: zipia examples   (ffuf-ai is an alias)
+"""
+    auth_p.formatter_class = argparse.RawDescriptionHelpFormatter
+
+    args = ap.parse_args(raw_args)
+    if not args.command:
+        ap.print_help()
+        return 1
+
+    if args.command == "fuzz":
+        if not args.url and not args.request:
+            fuzz_p.error("either -u/--url or --request is required")
+        if not args.output:
+            stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+            args.output = os.path.join(os.getcwd(), "runs", stamp)
+        orig_stderr = sys.stderr
+        if getattr(args, "silent", False):
+            sys.stderr = open(os.devnull, "w")
+        try:
+            return run_fuzz(args)
+        except KeyboardInterrupt:
+            sys.stderr = orig_stderr
+            print("\n[!] Interrupted", file=sys.stderr)
+            return 130
+        except Exception as exc:
+            sys.stderr = orig_stderr
+            if getattr(args, "silent", False):
+                print(f"[!] Error: {sanitize_error_message(exc)}", file=sys.stderr)
+            else:
+                raise
+            return 2
+        finally:
+            sys.stderr = orig_stderr
+
+    if args.command == "doctor":
+        return run_doctor()
+
+    if args.command == "models":
+        return run_models()
+
+    if args.command == "auth":
+        orig_stderr = sys.stderr
+        if getattr(args, "silent", False):
+            sys.stderr = open(os.devnull, "w")
+        try:
+            tmpl, _ = build_template(args, require_keyword=False)
+            brain = Brain(
+                model=args.model,
+                cwd=None,
+                verbose=args.verbose,
+                api_base=getattr(args, "api_base", None),
+                api_key=getattr(args, "llm_api_key", None),
+                api_model=getattr(args, "api_model", None),
+                max_retries=getattr(args, "model_retries", 3),
+                free_mode=bool(getattr(args, "free", False)),
+            )
+            primary, secondary = setup_identities(args, tmpl, brain)
+            show_creds = bool(getattr(args, "show_credentials", False))
+            generated_credentials: Dict[str, Dict[str, Any]] = {}
+            for name, ident in (("primary", primary), ("secondary", secondary)):
+                if ident is None or not ident.generated:
+                    continue
+                entry: Dict[str, Any] = {"username": ident.username}
+                if show_creds:
+                    entry["password"] = ident.password
+                    entry["password_redacted"] = False
+                else:
+                    entry["password"] = "***REDACTED***"
+                    entry["password_redacted"] = True
+                generated_credentials[name] = entry
+            print(
+                json.dumps(
+                    {
+                        "primary": primary.public(),
+                        "primary_notes": primary.notes,
+                        "secondary": secondary.public() if secondary else None,
+                        "secondary_notes": secondary.notes if secondary else [],
+                        "generated_credentials": generated_credentials,
+                    },
+                    indent=2,
+                )
+            )
+            auth_requested = bool(
+                getattr(args, "user", None)
+                or getattr(args, "password", None)
+                or getattr(args, "register", False)
+                or _primary_bearer_arg(args)
+                or _primary_cookie_arg(args)
+                or getattr(args, "api_key", None)
+                or getattr(args, "basic_auth", None)
+            )
+            if auth_requested and not primary.authenticated:
+                return 4
+            return 0
+        finally:
+            sys.stderr = orig_stderr
+    ap.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
