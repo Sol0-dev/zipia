@@ -8,10 +8,13 @@ instances run concurrently and can search each other's traces.
 from __future__ import annotations
 
 import copy
+import threading
+import time
 from typing import Any, Callable, Dict, List, Optional
 
 from .findings import FLAG_RE, FindingsStore
 from .graph import AssetGraph, ExplorationGraph, TraceStore, utcnow
+from .sleep import clamp_sleep_seconds, run_sleep
 
 
 class Worker:
@@ -26,6 +29,7 @@ class Worker:
         *,
         task_id: Optional[str] = None,
         verbose: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
         self.worker_id = str(worker_id)
         self.graph = graph
@@ -35,9 +39,59 @@ class Worker:
         self.executor = executor
         self.task_id = task_id or graph.task_id
         self.verbose = verbose
+        self.cancel_event = cancel_event
         self.current_intent: Optional[Dict[str, Any]] = None
         self._step = 0
         self._ran = False
+        self.sleeping = False
+        self.sleep_reason = ""
+        self.sleep_started_at = ""
+        self.sleep_until = ""
+        self._last_sleep: Dict[str, Any] = {}
+
+    # ------------------------------------------------------------------
+    # Interruptible sleep (agent `sleep` tool)
+    # ------------------------------------------------------------------
+    def sleep(self, intent_id: Any, seconds: Any = 1, cancel: Any = None, reason: str = "tool") -> str:
+        """Sleep for ``seconds`` (1-3600) unless the worker/task is stopped.
+
+        Records a ``sleep`` activity step and an observable per-worker sleep
+        state while waiting, then clears it. Returns the tool result text:
+        ``slept Ns`` or ``sleep interrupted``.
+        """
+        wait_seconds = clamp_sleep_seconds(seconds)
+        signal = cancel if cancel is not None else self.cancel_event
+        self.sleeping = True
+        self.sleep_reason = str(reason or "tool")[:120]
+        self.sleep_started_at = utcnow()
+        self.sleep_until = time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + wait_seconds)
+        )
+        try:
+            text = run_sleep(wait_seconds, signal)
+        finally:
+            self.sleeping = False
+            self.sleep_reason = ""
+            self.sleep_started_at = ""
+            self.sleep_until = ""
+        interrupted = text == "sleep interrupted"
+        self._last_sleep = {
+            "seconds": wait_seconds,
+            "text": text,
+            "interrupted": interrupted,
+            "reason": str(reason or "tool")[:120],
+        }
+        try:
+            self.activity(
+                str(intent_id) if intent_id is not None else "",
+                "sleep",
+                status="interrupted" if interrupted else "ok",
+                summary=text,
+                extra={"seconds": wait_seconds, "interrupted": interrupted, "reason": str(reason or "tool")[:120]},
+            )
+        except Exception:
+            pass
+        return text
 
     # ------------------------------------------------------------------
     # Trace helpers

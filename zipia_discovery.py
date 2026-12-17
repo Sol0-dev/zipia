@@ -1664,7 +1664,7 @@ def build_graph_html(
   .node-risk.risk-low { color: var(--muted); background: var(--panel-2); border-color: var(--line); }
   .node-risk.risk-med { color: var(--ink); background: var(--panel); border-color: var(--ink); }
   .node-risk.risk-high { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
-  .node-title { font-size: 11.75px; font-weight: 650; line-height: 1.4; color: var(--ink); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; flex: 1 1 auto; min-height: 0; }
+  .node-title { font-size: 11.75px; font-weight: 650; line-height: 1.4; color: var(--ink); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; flex: none; max-height: 2.8em; }
   .node-tags { display: flex; gap: 5px; margin-top: auto; padding-top: 6px; flex: none; min-height: 22px; overflow: hidden; white-space: nowrap; align-items: center; }
   .node-tag { font-size: 9.5px; font-weight: 650; color: var(--ink); background: color-mix(in srgb, var(--c) 14%, var(--panel)); border: 1px solid color-mix(in srgb, var(--c) 35%, var(--line)); border-radius: 999px; padding: 2px 8px; flex: none; line-height: 1.3; }
   .node-tag-more { font-size: 9.5px; font-weight: 700; color: var(--muted); flex: none; }
@@ -1697,6 +1697,33 @@ def build_graph_html(
   .activity-item { display: flex; gap: 10px; padding: 9px 12px; border-bottom: 1px solid var(--line); font-size: 12px; background: var(--panel); }
   .activity-item .when { color: var(--muted); min-width: 76px; font-variant-numeric: tabular-nums; }
   .activity-item .kind { font-size: 10px; text-transform: uppercase; color: var(--accent); min-width: 70px; font-weight: 700; }
+  .fbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
+  .fchip { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 999px; padding: 6px 12px; font-size: 11.5px; font-weight: 650; cursor: pointer; }
+  .fchip.on { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+  .fbtn { border: 1px solid var(--line-strong); background: var(--panel); color: var(--ink); border-radius: 9px; padding: 6px 11px; font-size: 11.5px; font-weight: 650; cursor: pointer; }
+  .fbtn:hover { border-color: var(--ink); }
+  .fbar .fbtn.right { margin-left: auto; }
+  .fcard { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sm); margin-bottom: 12px; overflow: hidden; }
+  .fhead { display: flex; align-items: center; gap: 10px; padding: 12px 14px; cursor: pointer; }
+  .fhead:hover { background: var(--panel-2); }
+  .fhead .ttl { font-size: 13px; font-weight: 700; line-height: 1.35; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .fhead .meta { font-size: 11px; color: var(--muted); white-space: nowrap; }
+  .fhead .chev { color: var(--muted); transition: transform .15s; }
+  .fcard.open .chev { transform: rotate(90deg); }
+  .fbody { display: none; padding: 4px 16px 16px; border-top: 1px solid var(--line); }
+  .fcard.open .fbody { display: block; }
+  .fsec { margin-top: 14px; }
+  .fsec h5 { margin: 0 0 6px; font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); font-weight: 750; display: flex; align-items: center; gap: 8px; }
+  .fsec p { margin: 0; font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .fsec ol { margin: 0; padding-left: 20px; font-size: 12.5px; line-height: 1.7; }
+  .fcode { margin: 0; padding: 12px; border-radius: 9px; background: var(--panel-2); border: 1px solid var(--line); font: 11.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; }
+  .fcopy { margin-left: auto; border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 7px; padding: 2px 8px; font-size: 10px; font-weight: 700; cursor: pointer; text-transform: none; letter-spacing: 0; }
+  .fcopy:hover { color: var(--ink); border-color: var(--ink); }
+  .fgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin-top: 14px; }
+  .fkv { background: var(--panel-2); border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; }
+  .fkv .k { font-size: 9.5px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); font-weight: 700; }
+  .fkv .v { font-size: 12px; margin-top: 2px; overflow-wrap: anywhere; }
+  .factions { display: flex; gap: 8px; margin-top: 16px; }
   .show-panel #canvas, .show-panel .toolbar, .show-panel .hud-hint, .show-panel .minimap, .show-panel .empty-state, .show-panel .inspector { display: none !important; }
   @media (max-width: 900px) {
     .shell { grid-template-columns: minmax(0, 1fr); }
@@ -1811,6 +1838,53 @@ def build_graph_html(
     fuzzed_with: '#8a8a8a', reveals_resource: '#737373', confirmed_finding: '#262626',
     observed_feedback: '#7a7a7a', probe: '#999999'
   };
+  const EXAMPLE_FINDINGS = [
+    {
+      id: 'example-1',
+      title: 'Reflected XSS in search query parameter',
+      severity: 'high',
+      category: 'Cross-Site Scripting (Reflected)',
+      confidence: 0.92,
+      verified: true,
+      cwe: 'CWE-79',
+      cvss: '6.1 (CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N)',
+      method: 'GET',
+      url: 'http://127.0.0.1:3000/search?q=',
+      parameter: 'q',
+      payload: '<script>alert(document.domain)<\/script>',
+      description: 'The q parameter is echoed into the HTML response without output encoding. A crafted link causes attacker-controlled script to run in the victim\'s browser in the context of the application origin.',
+      impact: 'An attacker can run JavaScript in a victim\'s session, read page content, perform actions as the user, or redirect them to a malicious site after the victim opens a crafted link.',
+      steps_to_reproduce: [
+        'Open http://127.0.0.1:3000/search in a browser.',
+        'Replace the q parameter with the payload shown below, URL-encoded.',
+        'Load the resulting URL.',
+        'Observe that the script executes and the alert dialog shows the page origin.'
+      ],
+      poc: 'curl -s -G "http://127.0.0.1:3000/search" \\\n  --data-urlencode "q=<script>alert(document.domain)<\/script>" | grep -n "alert(document.domain)"',
+      request: 'GET /search?q=%3Cscript%3Ealert(document.domain)%3C%2Fscript%3E HTTP/1.1\nHost: 127.0.0.1:3000\nAccept: text/html\nUser-Agent: Zipia/2.5.0',
+      response: 'HTTP/1.1 200 OK\nContent-Type: text/html; charset=utf-8\n\n<h1>Results for <script>alert(document.domain)<\/script></h1>',
+      evidence: 'Payload returned unencoded inside the response body at offset 214. Script execution confirmed in a headless browser (dialog text: 127.0.0.1).',
+      remediation: 'Apply contextual output encoding to all reflected input, prefer a templating engine with auto-escaping, and add a restrictive Content-Security-Policy that disallows inline scripts.',
+      references: ['https://owasp.org/www-community/attacks/xss/', 'https://cwe.mitre.org/data/definitions/79.html']
+    },
+    {
+      id: 'example-2',
+      title: 'Missing security headers on application responses',
+      severity: 'low',
+      category: 'Security Misconfiguration',
+      confidence: 0.99,
+      verified: true,
+      cwe: 'CWE-693',
+      method: 'GET',
+      url: 'http://127.0.0.1:3000/',
+      description: 'Responses do not include Content-Security-Policy, X-Content-Type-Options or Strict-Transport-Security headers, which reduces defense in depth against injection and downgrade attacks.',
+      impact: 'Browser-side protections that limit the damage of other flaws are not enabled.',
+      steps_to_reproduce: ['Request the application root.', 'Inspect the response headers and note the absence of the headers listed above.'],
+      poc: 'curl -sI http://127.0.0.1:3000/',
+      response: 'HTTP/1.1 200 OK\nContent-Type: text/html; charset=UTF-8\nAccess-Control-Allow-Origin: *',
+      remediation: 'Set Content-Security-Policy, X-Content-Type-Options: nosniff, and Strict-Transport-Security (when served over HTTPS) at the web server or middleware layer.'
+    }
+  ];
   const NODE_W = 260, NODE_H = 104, GAP_X = 116, GAP_Y = 30;
   const state = {
     data: initial, hidden: new Set(), search: '', selected: null,
@@ -2122,7 +2196,7 @@ def build_graph_html(
       const p = $('view-' + v);
       if (p) p.classList.toggle('active', v === view);
     });
-    if (view === 'findings') loadFindings();
+    if (view === 'findings') { renderFindings(); loadFindings(); }
     if (view === 'coverage') loadCoverage();
     if (view === 'activity') loadActivity();
     if (view === 'graph') renderGraph();
@@ -2145,17 +2219,107 @@ def build_graph_html(
     try { const next = await apiJson('/api/graph'); if (applyGraph(next) && APP.activeView === 'coverage') loadCoverage(); } catch (e) {}
   }
   function renderFindings(){
-    const items = APP.findings || [];
+    const real = APP.findings || [];
+    const isExample = !real.length;
+    const all = isExample ? EXAMPLE_FINDINGS : real;
     const sub = $('findings-sub');
-    if (sub) sub.textContent = `${items.length} finding(s) from the live backend API`;
-    if (!items.length) { $('findings-list').innerHTML = '<div class="side-card">No findings yet.</div>'; return; }
-    const rows = items.map(f => {
-      const sev = String(f.severity || 'info').toLowerCase();
-      const payload = f.payload ? ' · ' + short(f.payload, 80) : '';
-      return `<tr><td><span class="sev ${esc(sev)}">${esc(sev.toUpperCase())}</span></td><td><strong>${esc(f.title || f.label || f.id)}</strong><div class="sub" style="margin:3px 0 0">${esc(f.category || '')}${esc(payload)}</div></td><td>${esc(f.confidence != null ? f.confidence : '')}</td><td>${esc(f.evidence || f.summary || '')}</td></tr>`;
+    if (sub) sub.textContent = isExample ? 'No live findings yet. Showing 2 example findings so you can see the report format.' : `${all.length} finding(s) from the live backend API`;
+    const host = $('findings-list');
+    const rank = {critical:0, high:1, medium:2, low:3, info:4};
+    const sevOf = f => String(f.severity || 'info').toLowerCase();
+    const first = (f, keys) => { for (const k of keys) { if (f[k] != null && f[k] !== '' && !(Array.isArray(f[k]) && !f[k].length)) return f[k]; } return null; };
+    const str = v => v == null ? '' : (typeof v === 'string' ? v : JSON.stringify(v, null, 2));
+    const filt = APP.sevFilter || 'all';
+    const items = all.map((f, i) => ({f, i})).filter(x => filt === 'all' || sevOf(x.f) === filt)
+      .sort((a, b) => (rank[sevOf(a.f)] ?? 9) - (rank[sevOf(b.f)] ?? 9));
+    APP.copyStore = [];
+    const copyBtn = text => { APP.copyStore.push(text); return `<button class="fcopy" data-copy="${APP.copyStore.length - 1}">Copy</button>`; };
+    const code = (label, v) => { const t = str(v); return t ? `<div class="fsec"><h5>${esc(label)}${copyBtn(t)}</h5><pre class="fcode">${esc(t)}</pre></div>` : ''; };
+    const text = (label, v) => { const t = str(v); return t ? `<div class="fsec"><h5>${esc(label)}</h5><p>${esc(t)}</p></div>` : ''; };
+    const counts = {all: all.length};
+    all.forEach(f => { counts[sevOf(f)] = (counts[sevOf(f)] || 0) + 1; });
+    const chips = ['all','critical','high','medium','low','info'].filter(s => counts[s]).map(s => `<button class="fchip${filt === s ? ' on' : ''}" data-sev="${s}">${s[0].toUpperCase() + s.slice(1)} ${counts[s]}</button>`).join('');
+    const known = new Set(['title','label','name','id','severity','category','type','vuln_type','confidence','url','endpoint','target','path','method','parameter','param','payload','description','summary','details','impact','steps_to_reproduce','steps','reproduction','poc','proof_of_concept','proof','curl','request','http_request','response','http_response','response_snippet','evidence','remediation','fix','recommendation','references','cwe','cvss','verified']);
+    const cards = items.map(({f, i}) => {
+      const sev = sevOf(f);
+      const title = first(f, ['title','label','name','id']) || 'Untitled finding';
+      const cat = first(f, ['category','type','vuln_type']);
+      const where = first(f, ['url','endpoint','target','path']);
+      const method = first(f, ['method']);
+      const param = first(f, ['parameter','param']);
+      const payload = first(f, ['payload']);
+      const conf = first(f, ['confidence']);
+      const cwe = first(f, ['cwe']), cvss = first(f, ['cvss']);
+      const verified = f.verified != null ? (f.verified ? 'Yes' : 'No') : null;
+      const kv = [['Severity', sev.toUpperCase()], ['Category', cat], ['Method', method], ['Endpoint', where], ['Parameter', param], ['Confidence', conf], ['CWE', cwe], ['CVSS', cvss], ['Verified', verified]]
+        .filter(x => x[1] != null && x[1] !== '').map(([k, v]) => `<div class="fkv"><div class="k">${esc(k)}</div><div class="v">${esc(str(v))}</div></div>`).join('');
+      let steps = first(f, ['steps_to_reproduce','steps','reproduction']);
+      if (typeof steps === 'string') steps = steps.split(/\n+/).map(s => s.replace(/^\s*\d+[.)]\s*/, '')).filter(Boolean);
+      const stepsHtml = Array.isArray(steps) ? `<div class="fsec"><h5>Steps to reproduce</h5><ol>${steps.map(s => `<li>${esc(str(s))}</li>`).join('')}</ol></div>` : '';
+      const poc = first(f, ['poc','proof_of_concept','proof','curl']);
+      const req = first(f, ['request','http_request']);
+      const res = first(f, ['response','http_response','response_snippet']);
+      const refs = first(f, ['references']);
+      const refsHtml = Array.isArray(refs) ? `<div class="fsec"><h5>References</h5><ol>${refs.map(r => `<li>${esc(str(r))}</li>`).join('')}</ol></div>` : '';
+      const extra = {}; Object.keys(f).forEach(k => { if (!known.has(k)) extra[k] = f[k]; });
+      const extraHtml = Object.keys(extra).length ? code('Additional data', extra) : '';
+      const body = `<div class="fgrid">${kv}</div>`
+        + text('Description', first(f, ['description','summary','details']))
+        + text('Impact', f.impact)
+        + stepsHtml
+        + code('Proof of concept', poc)
+        + (payload ? code('Payload', payload) : '')
+        + code('Request', req)
+        + code('Response', res)
+        + code('Evidence', f.evidence)
+        + text('Remediation', first(f, ['remediation','fix','recommendation']))
+        + refsHtml + extraHtml
+        + `<div class="factions"><button class="fbtn" data-dl="${i}">Download this report (.md)</button></div>`;
+      const open = APP.openF && APP.openF.has(i) ? ' open' : '';
+      return `<div class="fcard${open}" data-i="${i}"><div class="fhead"><span class="sev ${esc(sev)}">${esc(sev.toUpperCase())}</span><span class="ttl">${esc(title)}</span><span class="meta">${esc(cat || '')}${conf != null ? ' | conf ' + esc(conf) : ''}</span><span class="chev">&#9656;</span></div><div class="fbody">${body}</div></div>`;
     }).join('');
-    $('findings-list').innerHTML = `<table class="data-table"><thead><tr><th>Severity</th><th>Finding</th><th>Confidence</th><th>Evidence</th></tr></thead><tbody>${rows}</tbody></table>`;
+    const banner = isExample ? '<div class="side-card" style="margin-bottom:12px"><strong>Example data.</strong> These are sample findings, not results from your target. Real findings replace them automatically.</div>' : '';
+    host.innerHTML = `${banner}<div class="fbar">${chips}<button class="fbtn right" data-dl="all">Download all (.md)</button></div>${cards || '<div class="side-card">No findings match this filter.</div>'}`;
   }
+  function curList(){ return (APP.findings && APP.findings.length) ? APP.findings : EXAMPLE_FINDINGS; }
+  function findingMarkdown(f){
+    const str = v => v == null ? '' : (typeof v === 'string' ? v : JSON.stringify(v, null, 2));
+    const first = keys => { for (const k of keys) if (f[k] != null && f[k] !== '' && !(Array.isArray(f[k]) && !f[k].length)) return f[k]; return null; };
+    const fence = t => '```\n' + str(t) + '\n```';
+    const out = [`## ${str(first(['title','label','name','id']) || 'Untitled finding')}`, ''];
+    const meta = [['Severity', f.severity], ['Category', first(['category','type','vuln_type'])], ['Endpoint', first(['url','endpoint','target','path'])], ['Method', f.method], ['Parameter', first(['parameter','param'])], ['Confidence', f.confidence], ['CWE', f.cwe], ['CVSS', f.cvss]].filter(x => x[1] != null && x[1] !== '');
+    meta.forEach(([k, v]) => out.push(`- **${k}:** ${str(v)}`));
+    const sec = (t, v, asCode) => { if (v == null || v === '') return; out.push('', `### ${t}`, '', asCode ? fence(v) : (Array.isArray(v) ? v.map((x, i) => `${i + 1}. ${str(x)}`).join('\n') : str(v))); };
+    sec('Description', first(['description','summary','details']));
+    sec('Impact', f.impact);
+    sec('Steps to reproduce', first(['steps_to_reproduce','steps','reproduction']));
+    sec('Proof of concept', first(['poc','proof_of_concept','proof','curl']), true);
+    sec('Payload', f.payload, true);
+    sec('Request', first(['request','http_request']), true);
+    sec('Response', first(['response','http_response','response_snippet']), true);
+    sec('Evidence', f.evidence, true);
+    sec('Remediation', first(['remediation','fix','recommendation']));
+    sec('References', first(['references']));
+    return out.join('\n');
+  }
+  function downloadText(name, text){
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], {type: 'text/markdown'}));
+    a.download = name; document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+  }
+  APP.openF = new Set([0]); APP.sevFilter = 'all'; APP.copyStore = [];
+  document.addEventListener('click', ev => {
+    const t = ev.target;
+    const copy = t.closest && t.closest('[data-copy]');
+    if (copy) { const txt = APP.copyStore[+copy.getAttribute('data-copy')] || ''; (navigator.clipboard ? navigator.clipboard.writeText(txt) : Promise.reject()).catch(() => { const ta = document.createElement('textarea'); ta.value = txt; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); } catch (e) {} ta.remove(); }); copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 1200); return; }
+    const dl = t.closest && t.closest('[data-dl]');
+    if (dl) { const v = dl.getAttribute('data-dl'); if (v === 'all') downloadText('zipia-findings-report.md', '# Zipia findings report\n\n' + curList().map(findingMarkdown).join('\n\n---\n\n') + '\n'); else downloadText('finding-' + v + '.md', findingMarkdown(curList()[+v])); return; }
+    const chip = t.closest && t.closest('[data-sev]');
+    if (chip) { APP.sevFilter = chip.getAttribute('data-sev'); renderFindings(); return; }
+    const head = t.closest && t.closest('.fhead');
+    if (head) { const card = head.parentElement; const i = +card.getAttribute('data-i'); card.classList.toggle('open'); if (card.classList.contains('open')) APP.openF.add(i); else APP.openF.delete(i); }
+  });
   async function loadFindings(){ try { const data = await apiJson('/api/findings'); APP.findings = (data && data.findings) || []; renderFindings(); } catch (e) {} }
   function renderCoverage(){
     const c = APP.coverage || {};

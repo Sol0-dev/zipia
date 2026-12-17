@@ -226,6 +226,9 @@ class TaskRunner:
         )
         self._stop = threading.Event()
         self._operator_interrupt = False
+        self._sleeping = False
+        self._sleep_reason = ""
+        self._last_sleep: Dict[str, Any] = {}
         self._worker_counter = 0
         self._worker_lock = threading.Lock()
         self._worker_results: List[Dict[str, Any]] = []
@@ -256,6 +259,81 @@ class TaskRunner:
             )
         except Exception as exc:
             self._warnings.append(f"seed scope anchor failed: {exc}")
+
+    # ------------------------------------------------------------------
+    # Interruptible task sleep / cooldown
+    # ------------------------------------------------------------------
+    def sleep(
+        self,
+        seconds: float,
+        *,
+        reason: str = "cooldown",
+        wake_on_change: bool = True,
+        deadline: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Sleep up to ``seconds``, interruptible by stop/timeout/graph change.
+
+        The task graph exposes an observable sleep state (``sleeping``,
+        ``sleep_reason``, ``sleep_until``) while waiting. Returns a small status
+        dict; never raises on interruption.
+        """
+        try:
+            duration = max(0.0, float(seconds or 0.0))
+        except (TypeError, ValueError):
+            duration = 0.0
+        started = time.monotonic()
+        wake_at = started + duration
+        self._sleeping = True
+        self._sleep_reason = str(reason or "cooldown")[:160]
+        try:
+            self.exploration_graph.begin_sleep(duration, reason=self._sleep_reason, source="orchestrator")
+        except Exception:
+            pass
+        interrupted = False
+        woke_on_change = False
+        try:
+            while not self._stop.is_set():
+                if self.exploration_graph.status != "running":
+                    interrupted = True
+                    break
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
+                    interrupted = True
+                    break
+                remaining = wake_at - now
+                if remaining <= 0:
+                    break
+                if deadline is not None:
+                    remaining = min(remaining, max(0.0, deadline - now))
+                before = self.exploration_graph.worker_rev
+                self.exploration_graph.wait_for_worker_change(
+                    self.exploration_graph.worker_rev, timeout=min(0.25, remaining)
+                )
+                if wake_on_change and self.exploration_graph.worker_rev != before:
+                    woke_on_change = True
+                    break
+            if self._stop.is_set():
+                interrupted = True
+        finally:
+            self._sleeping = False
+            self._sleep_reason = ""
+            try:
+                self.exploration_graph.end_sleep(
+                    reason="interrupted" if interrupted else ("woke" if woke_on_change else "elapsed"),
+                    source="orchestrator",
+                )
+            except Exception:
+                pass
+        elapsed = round(time.monotonic() - started, 3)
+        result = {
+            "seconds": round(duration, 3),
+            "elapsed": elapsed,
+            "interrupted": interrupted,
+            "woke_on_change": woke_on_change,
+            "reason": str(reason or "cooldown")[:160],
+        }
+        self._last_sleep = dict(result)
+        return result
 
     # ------------------------------------------------------------------
     # Planner loop (event-driven + debounced)
@@ -349,15 +427,12 @@ class TaskRunner:
                             file=sys.stderr,
                             flush=True,
                         )
-                    wait_until = time.monotonic() + delay
-                    while not self._stop.is_set() and graph.status == "running":
-                        remaining = wait_until - time.monotonic()
-                        if remaining <= 0 or time.monotonic() >= deadline:
-                            break
-                        before = graph.worker_rev
-                        graph.wait_for_worker_change(graph.worker_rev, timeout=min(0.25, remaining))
-                        if graph.worker_rev != before:
-                            break
+                    self.sleep(
+                        delay,
+                        reason=f"continuous idle cooldown {delay:.1f}s",
+                        wake_on_change=True,
+                        deadline=deadline,
+                    )
                     if self._stop.is_set() or graph.status != "running" or time.monotonic() >= deadline:
                         break
                     need_plan = True
@@ -386,6 +461,7 @@ class TaskRunner:
                 self.executor,
                 task_id=self.task_id,
                 verbose=self.config.verbose,
+                cancel_event=self._stop,
             )
             result = None
             try:
@@ -418,6 +494,8 @@ class TaskRunner:
         graph = self.exploration_graph
         if graph.status in ("created",):
             graph.set_status("running", reason="task_started", source="orchestrator")
+        if graph.sleeping:
+            graph.end_sleep("resumed", source="orchestrator")
         planner_thread = threading.Thread(
             target=self._planner_loop, args=(deadline,), name="zipia-planner", daemon=True
         )

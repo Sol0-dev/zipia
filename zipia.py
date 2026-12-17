@@ -37,6 +37,7 @@ from urllib.parse import quote, unquote, unquote_plus, urljoin, urlparse
 
 import requests
 
+import zipia_egress
 from zipia_auth import (
     Identity,
     authenticate,
@@ -681,7 +682,7 @@ def perform_request(
     }
     data = tmpl.data.replace(keyword, payload) if tmpl.data is not None else None
     try:
-        resp = requests.request(
+        resp = zipia_egress.request(
             tmpl.method,
             url,
             headers=headers,
@@ -733,7 +734,7 @@ def fetch_url_with_identity(
     if cookie:
         headers["Cookie"] = cookie
     try:
-        resp = requests.request(
+        resp = zipia_egress.request(
             method,
             url,
             headers=headers,
@@ -1309,8 +1310,16 @@ def build_ffuf_cmd(
         "-timeout",
         str(args.timeout),
     ]
-    if args.rate:
-        cmd += ["-rate", str(args.rate)]
+    rate = int(args.rate or 0)
+    try:
+        prof = zipia_egress.current_profile()
+        if prof.rps > 0:
+            cap = max(1, int(round(prof.rps)))
+            rate = min(rate, cap) if rate > 0 else cap
+    except Exception:
+        pass
+    if rate > 0:
+        cmd += ["-rate", str(rate)]
     for k, v in headers:
         cmd += ["-H", f"{k}: {v}"]
     if tmpl.data is not None:
@@ -3734,7 +3743,7 @@ def run_framework_passive_checks(
             cookie = merge_cookie_header(base_cookie, primary)
             if cookie:
                 hdrs["Cookie"] = cookie
-            resp = requests.get(marker_url, headers=hdrs, timeout=args.timeout, allow_redirects=False, verify=verify_tls)
+            resp = zipia_egress.get(marker_url, headers=hdrs, timeout=args.timeout, allow_redirects=False, verify=verify_tls)
             acao = resp.headers.get("access-control-allow-origin", "")
             acac = resp.headers.get("access-control-allow-credentials", "").lower()
             if acao == test_origin and acac == "true":
@@ -3789,7 +3798,7 @@ def run_framework_passive_checks(
         exposed: List[str] = []
         for path in doc_paths:
             try:
-                resp = requests.get(origin + path, timeout=min(args.timeout, 5), allow_redirects=True, verify=verify_tls)
+                resp = zipia_egress.get(origin + path, timeout=min(args.timeout, 5), allow_redirects=True, verify=verify_tls)
                 low = (resp.text or "").lower()
                 if resp.status_code == 200 and any(t in low for t in ("swagger", "openapi", '"paths"', "api-docs")):
                     exposed.append(origin + path)
@@ -7733,6 +7742,12 @@ def add_scan_options(ap: argparse.ArgumentParser, *, require_goal: bool = False)
     )
     g.add_argument("--try-harder", "--hard", dest="try_harder", action="store_true", help="deeper run")
     g.add_argument("--dry-run", action="store_true", help="preview plan without sending requests")
+    g.add_argument(
+        "--noise-profile",
+        choices=("off", "quiet", "balanced", "aggressive"),
+        default=None,
+        help="target request pacing/noise profile (default: env ZIPIA_NOISE_PROFILE or off)",
+    )
     g.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
     g.add_argument("--output", default=None, help="output folder (default ./runs/<timestamp>)")
     g.add_argument("-q", "--silent", action="store_true", help="quiet progress")
@@ -8086,7 +8101,7 @@ class ZipiaTaskEngine:
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         request = {"method": method, "url": url, "headers": dict(headers), "body": body}
         try:
-            r = requests.request(
+            r = zipia_egress.request(
                 method,
                 url,
                 headers=headers,
@@ -8918,7 +8933,7 @@ class ZipiaTaskEngine:
 
             def send(headers: Dict[str, str]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
                 try:
-                    r = requests.request(
+                    r = zipia_egress.request(
                         base_method,
                         url,
                         headers=headers,
@@ -9236,9 +9251,50 @@ class ZipiaTaskEngine:
             pass
         return []
 
+    def _run_sleep(self, intent: Dict[str, Any], worker: Any) -> Dict[str, Any]:
+        data = intent.get("data") or {}
+        raw_seconds = data.get("seconds", data.get("duration", data.get("wait_seconds", 1)))
+        started = time.monotonic()
+        text = worker.sleep(intent.get("id"), raw_seconds, reason=str(data.get("reason") or data.get("focus") or "sleep intent"))
+        elapsed = round(time.monotonic() - started, 3)
+        interrupted = text == "sleep interrupted"
+        slept = 0
+        try:
+            slept = int(str(text).split()[1].rstrip("s")) if str(text).startswith("slept ") else 0
+        except Exception:
+            slept = 0
+        if interrupted:
+            return {
+                "status": "cancelled",
+                "summary": text,
+                "duration_seconds": elapsed,
+                "facts": [],
+                "assets": [],
+            }
+        fact = {
+            "summary": text,
+            "source": "tool_output",
+            "verified": True,
+            "data": {
+                "tool": "sleep",
+                "seconds": slept,
+                "elapsed_seconds": elapsed,
+                "surface_map": False,
+            },
+        }
+        return {
+            "status": "completed",
+            "summary": text,
+            "duration_seconds": elapsed,
+            "facts": [fact],
+            "assets": [],
+        }
+
     def __call__(self, intent: Dict[str, Any], worker: Any) -> Dict[str, Any]:
         data = intent.get("data") or {}
         direction = str(data.get("direction") or "fuzz").lower()
+        if direction == "sleep":
+            return self._run_sleep(intent, worker)
         if direction == "map":
             return self._run_map(intent, worker)
         if direction == "authz":
@@ -10292,6 +10348,7 @@ Key options:
   --goal "..."           Goal / AI instruction (focus or avoid; saved to default task)
   --try-harder           Deeper run (more rounds/payloads)
   --dry-run              Preview plan without sending requests
+  --noise-profile NAME   Request pacing: off, quiet, balanced, aggressive
   --register             Auto-create test account(s)
   --user/--password      Existing account login
   --authz                Test IDOR/BOLA between two accounts
@@ -10326,6 +10383,7 @@ Key options:
   --user2/--password2    Second account for authz checks
   --authz                Verify two-account authorization
   --show-credentials     Show generated passwords
+  --noise-profile NAME   Request pacing: off, quiet, balanced, aggressive
   --timeout N / --insecure   Timeout / skip TLS verification
   -q, --silent           Quiet output (verbose color is default)
 
@@ -10356,6 +10414,7 @@ Key options:
   --task-timeout SEC     Optional wall-clock timeout (default: unlimited until Ctrl+C)
   --once                 Stop after goals are proven instead of running continuously
   --no-retest            Skip retester pass
+  --noise-profile NAME   Request pacing: off, quiet, balanced, aggressive
   --user/--user2, --cookie/--user2-cookie, --bearer/--user2-bearer   Identities
   --free / --model NAME  Use a free model or pick one
   --output DIR           Output folder (default runs/task_<timestamp>)
@@ -10364,6 +10423,7 @@ Key options:
 Good to know:
   - Continuous mode keeps digging (goal proofs renew as milestones) until Ctrl+C; on interrupt it stops and writes the report.
   - Planner wakes on graph changes; workers claim one intent each and write results back.
+  - Agents may use the interruptible sleep tool / direction:'sleep' for delayed effects or cooldown.
   - Findings bind request/response evidence and retest later; reports + graphs are saved.
   - Live graph auto-starts on a free port: :: Graph : live at http://127.0.0.1:<port>/graph.html
   - Fuzz/auth/retest auto-connect to the default task with its goal.
@@ -10633,6 +10693,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     auth_p.add_argument("--free", "--free-model", dest="free", action="store_true", help="auto-pick a free model")
     auth_p.add_argument("--goal", default=None, help="goal / instruction for this auth check")
     auth_p.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
+    auth_p.add_argument(
+        "--noise-profile",
+        choices=("off", "quiet", "balanced", "aggressive"),
+        default=None,
+        help="target request pacing/noise profile (default: env ZIPIA_NOISE_PROFILE or off)",
+    )
     auth_p.add_argument("-q", "--silent", action="store_true")
     auth_p.add_argument("--show-credentials", action="store_true", help="show generated account passwords in output (default: redacted)")
     auth_p.set_defaults(
@@ -10701,6 +10767,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     retest_p.add_argument("--run-dir", required=True, help="task run directory containing findings/findings_workflow.json")
     retest_p.add_argument("--goal", default=None, help="goal to attach/update for this retest run")
     retest_p.add_argument("--insecure", action="store_true", help="disable TLS verification")
+    retest_p.add_argument(
+        "--noise-profile",
+        choices=("off", "quiet", "balanced", "aggressive"),
+        default=None,
+        help="target request pacing/noise profile (default: env ZIPIA_NOISE_PROFILE or off)",
+    )
     retest_p.add_argument("--json", action="store_true", help="print results as JSON")
     retest_p.add_argument("-q", "--silent", action="store_true")
     retest_p.set_defaults(timeout=10.0, delay=0.0, all_findings=False, verbose=True)
@@ -10727,6 +10799,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.command:
         ap.print_help()
         return 1
+    try:
+        zipia_egress.configure(getattr(args, "noise_profile", None))
+    except Exception:
+        pass
 
     if args.command == "fuzz":
         if not args.url and not args.request:

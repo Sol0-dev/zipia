@@ -22,6 +22,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 import requests
+
+import zipia_egress
 from bs4 import BeautifulSoup
 
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) zipia/1.0"
@@ -196,6 +198,10 @@ def new_session(verify: bool = True) -> requests.Session:
     s = requests.Session()
     s.headers.update({"User-Agent": USER_AGENT})
     s.verify = verify
+    try:
+        zipia_egress.govern_session(s, namespace="auth")
+    except Exception:
+        pass
     return s
 
 

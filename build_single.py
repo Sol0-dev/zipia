@@ -26,6 +26,7 @@ FILES = [
     "zipia_mapping.py",
     "zipia_discovery.py",
     "zipia_input.py",
+    "zipia_egress.py",
 ]
 PACKAGES = ["agent"]
 MAIN = "from zipia import main\nraise SystemExit(main())\n"

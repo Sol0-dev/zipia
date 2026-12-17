@@ -12,6 +12,17 @@ from .retester import Retester
 from .planner import Planner
 from .worker import Worker
 from .orchestrator import TaskConfig, TaskRunner, run_task
+from .sleep import (
+    MAX_SLEEP_SECONDS,
+    MIN_SLEEP_SECONDS,
+    SLEEP_TOOL_SCHEMA,
+    SleepTool,
+    clamp_sleep_seconds,
+    new_sleep_tool,
+    run_sleep,
+    sleep_tool_spec,
+    wait_interruptible,
+)
 
 __all__ = [
     "AssetGraph",
@@ -26,4 +37,13 @@ __all__ = [
     "run_task",
     "atomic_write_json",
     "utcnow",
+    "SleepTool",
+    "new_sleep_tool",
+    "run_sleep",
+    "wait_interruptible",
+    "clamp_sleep_seconds",
+    "sleep_tool_spec",
+    "SLEEP_TOOL_SCHEMA",
+    "MIN_SLEEP_SECONDS",
+    "MAX_SLEEP_SECONDS",
 ]

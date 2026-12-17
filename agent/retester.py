@@ -22,6 +22,7 @@ from .findings import (
 def _default_sender(request: Dict[str, Any], timeout: float = 10.0, verify_tls: bool = True) -> Dict[str, Any]:
     try:
         import requests
+        import zipia_egress
     except Exception as exc:  # pragma: no cover
         return {"status": 0, "headers": {}, "body": "", "length": 0, "error": f"requests unavailable: {exc}"}
     method = str(request.get("method") or "GET").upper()
@@ -29,7 +30,7 @@ def _default_sender(request: Dict[str, Any], timeout: float = 10.0, verify_tls: 
     headers = request.get("headers") if isinstance(request.get("headers"), dict) else {}
     body = request.get("body")
     try:
-        resp = requests.request(
+        resp = zipia_egress.request(
             method,
             url,
             headers=headers,

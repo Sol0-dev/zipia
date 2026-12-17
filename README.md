@@ -57,6 +57,26 @@ A full-stack live graph web app starts automatically at run start on a free loca
 
 Open that URL in a browser to watch real-time updates. The page is backed by live API endpoints and a Server-Sent Events stream (graph, findings, coverage, activity, node details) with tabs for **Graph**, **Findings**, **Coverage**, and **Activity**. No JSON file polling is needed while the server runs. A final snapshot is saved as `graph.html` and `graph.json` in the run folder for offline use.
 
+The **Findings** tab renders expandable report cards with severity/category/confidence metadata, description, impact, reproduction steps, proof-of-concept/request/response/evidence blocks, remediation, copy buttons and per-finding or full-list Markdown downloads. Severity filter chips narrow the list. When no live finding exists yet, two clearly labelled example cards show the report format.
+
+## Request pacing / noise profile
+
+Target HTTP requests made by Zipia (mapping, auth, agents, retester) can be paced per host with a token bucket, bounded concurrency, jitter, 429/503 `Retry-After` backoff and short GET caching/coalescing — the same governor model as ARTEX egress. Default is `off` (unchanged behaviour).
+
+```bash
+zipia fuzz -u 'http://target.local/FUZZ' --noise-profile quiet
+zipia task -u 'http://target.local/' --goal "..." --noise-profile balanced
+ZIPIA_NOISE_PROFILE=aggressive zipia -u 'http://target.local/FUZZ'
+```
+
+Profiles: `quiet` (2 req/s per host, burst 4, 1 in flight), `balanced` (5 req/s, burst 10, 2 in flight), `aggressive` (20 req/s, burst 40, 4 in flight). `ZIPIA_TARGET_USER_AGENT` optionally sets a default User-Agent for paced requests when the caller omitted one.
+
+## Interruptible sleep
+
+- **Agent `sleep` tool**: `agent.sleep.SleepTool` / `run_sleep(seconds, cancel)` matches the ARTEX/Norma contract: seconds 1–3600 (clamped), read-only and concurrent, returns `slept Ns` or `sleep interrupted`.
+- **Planner sleep intents**: `direction: "sleep"` with optional `seconds` waits for delayed/time-based effects, callbacks or cooldowns; the wait is interrupted immediately when the task pauses/stops and records a `tool_output` fact on completion.
+- **Task/worker sleep state**: each worker exposes `sleeping`/`sleep_reason`/`sleep_until` while waiting (and records a `sleep` trace step); the task graph exposes a `sleep` state (`active`, `reason`, `started_at`, `until`) during planner idle/cooldown backoff, waking early on graph changes, timeout or Ctrl+C.
+
 ## Endpoint and parameter mapping
 
 Mapping runs automatically before fuzzing. It checks OpenAPI/Swagger documents, same-origin links/forms, JavaScript bundles, robots/sitemap and bounded GET confirmation. The surface map records URLs, endpoints, URL parameters, all parameters (query, path, form, JSON, header, cookie), custom headers, risk tags, relationship hypotheses and a bounded pairwise probe plan.
@@ -165,6 +185,7 @@ Core options only; everything else is automatic with sensible defaults.
 --goal "..."           Goal / AI instruction (focus or avoid; auto-saved to default task)
 --try-harder           Deeper run
 --dry-run              Preview plan without sending requests
+--noise-profile NAME   Target request pacing: off, quiet, balanced, aggressive
 --register             Auto-create test account(s)
 --user/--password      Existing account login
 --user2/--password2    Second account for authz checks

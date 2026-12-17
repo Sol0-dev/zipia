@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 from .findings import FLAG_RE
 from .graph import AssetGraph, ExplorationGraph, TraceStore, utcnow
 
-INTENT_DIRECTIONS = ("map", "fuzz", "probe", "authz", "verify", "exploit", "enumerate")
+INTENT_DIRECTIONS = ("map", "fuzz", "probe", "authz", "verify", "exploit", "enumerate", "sleep")
 DEFAULT_TARGET_HINT = "Map the target, test discovered URLs/endpoints/parameters, verify findings with bound evidence, and chain follow-ups across endpoints."
 CONTINUOUS_PROBE_CATEGORIES = (
     ("sqli", "SQL injection depth probes: error/boolean/time-based, comments, quote/encoding variants, second-order flows"),
@@ -431,7 +431,7 @@ class Planner:
             "or an observed verified fact (source != target_response). A finding whose evidence contains the captured flag "
             "can prove a flag-retrieval goal. Never use an unverified finding or plan todo as proof.\n"
             "2. Dispatch 0..N NEW directions as intents (max %d per wake-up). Each intent is one actionable direction "
-            "with summary, direction (map/fuzz/probe/authz/verify/exploit/enumerate), target URL (use FUZZ placeholder "
+            "with summary, direction (map/fuzz/probe/authz/verify/exploit/enumerate/sleep), target URL (use FUZZ placeholder "
             "for fuzzing a parameter or copy a surface_targets entry into target_spec), optional payloads, focus, "
             "parent_ids from existing node ids, asset_ids from the asset graph, priority 0-10, todo_index. Do not duplicate "
             "queued/running intents or re-dispatch completed directions without new evidence.\n"
@@ -454,6 +454,9 @@ class Planner:
             "is the scope: do not dispatch fuzz/probe intents against other mapped endpoints unless the operator goal/context "
             "explicitly names them (other-endpoint intents will be rejected as outside_seed_scope). Follow-up chains must stay "
             "anchored to the seed endpoint or an explicitly named path. Keep the work non-destructive.\n"
+            "5b. Use direction:'sleep' (optional seconds 1-3600, default 1) only to wait for a delayed/time-based "
+            "effect, callback, rate-limit reset or cooldown; the wait is interruptible on pause/stop and completes "
+            "with a tool-output fact. Do not choose sleep as a substitute for testing.\n"
             + (
                 "6. CONTINUOUS MODE: keep digging nonstop. On every wake-up emit NEW high-value intents even after a "
                 "goal was proven or a finding was verified: untested endpoints/parameters, deeper payload variants and "
@@ -471,7 +474,7 @@ class Planner:
             '"intents":[{"summary":"one sentence direction","direction":"fuzz","target":"url with FUZZ or concrete URL",'
             '"method":"GET","focus":"what to test","payloads":["optional"],"parent_ids":["fact:1"],'
             '"asset_ids":["endpoint:..."],"priority":7,"todo_index":1,"dedupe_key":"optional stable key",'
-            '"target_spec":{...optional surface target spec...}}],'
+            '"seconds":7,"target_spec":{...optional surface target spec...}}],'
             '"prove_goal":[{"goal_id":"goal:1","evidence_id":"finding:1","reason":"why evidence proves goal"}]}\n'
         ) % self.max_intents
         if self.user_instructions:

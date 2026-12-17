@@ -1725,6 +1725,7 @@ def map_target_surface(
 
     try:
         import requests
+        import zipia_egress
     except Exception as exc:  # pragma: no cover - requests is a hard dependency
         return {
             "enabled": True,
@@ -1744,6 +1745,10 @@ def map_target_surface(
     session.headers.update(headers)
     if "Accept" not in session.headers:
         session.headers["Accept"] = "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.5"
+    try:
+        zipia_egress.govern_session(session, namespace="mapping")
+    except Exception:
+        pass
 
     # Register the seed endpoint and its parameters (query/body/header/path).
     seed_ep = store.ensure(

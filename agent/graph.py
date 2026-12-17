@@ -484,6 +484,10 @@ class ExplorationGraph:
         # Continuous mode keeps the task alive across goal-proof cycles until
         # the operator interrupts it; goals are renewed instead of closing.
         self.continuous = False
+        self.sleeping = False
+        self.sleep_reason = ""
+        self.sleep_started_at = ""
+        self.sleep_until = ""
         self._load()
         if goal and not self.goals():
             self.add_goal(goal, source="orchestrator")
@@ -509,6 +513,11 @@ class ExplorationGraph:
         self.created_at = str(data.get("created_at") or self.created_at)
         self.updated_at = str(data.get("updated_at") or self.updated_at)
         self.last_change_reason = str(data.get("last_change_reason") or "")
+        sleep_state = data.get("sleep") if isinstance(data.get("sleep"), dict) else {}
+        self.sleeping = bool(sleep_state.get("active"))
+        self.sleep_reason = str(sleep_state.get("reason") or "")
+        self.sleep_started_at = str(sleep_state.get("started_at") or "")
+        self.sleep_until = str(sleep_state.get("until") or "")
 
     def to_dict(self) -> Dict[str, Any]:
         with self._lock:
@@ -524,6 +533,12 @@ class ExplorationGraph:
                 "revision": self.revision,
                 "worker_rev": self.worker_rev,
                 "last_change_reason": self.last_change_reason,
+                "sleep": {
+                    "active": bool(self.sleeping),
+                    "reason": self.sleep_reason,
+                    "started_at": self.sleep_started_at,
+                    "until": self.sleep_until,
+                },
                 "nodes": copy.deepcopy(self.nodes),
                 "edges": copy.deepcopy(self.edges),
                 "todos": copy.deepcopy(self.todos),
@@ -941,6 +956,39 @@ class ExplorationGraph:
                 self.closed_reason = reason
             self._touch(source, f"status:{status}")
 
+    def begin_sleep(self, seconds: float, reason: str = "cooldown", source: str = "orchestrator") -> None:
+        """Enter an observable interruptible sleep/cooldown state."""
+        with self._lock:
+            self.sleeping = True
+            self.sleep_reason = str(reason or "cooldown")[:160]
+            self.sleep_started_at = utcnow()
+            try:
+                until_ts = time.time() + max(0.0, float(seconds or 0.0))
+            except (TypeError, ValueError):
+                until_ts = time.time()
+            self.sleep_until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until_ts))
+            self._touch(source, "sleep_started")
+
+    def end_sleep(self, reason: str = "woke", source: str = "orchestrator") -> None:
+        """Leave the sleep/cooldown state (idempotent)."""
+        with self._lock:
+            if not self.sleeping and not self.sleep_reason:
+                return
+            self.sleeping = False
+            self.sleep_reason = ""
+            self.sleep_started_at = ""
+            self.sleep_until = ""
+            self._touch(source, f"sleep_ended:{str(reason or 'woke')[:80]}")
+
+    def sleep_state(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "active": bool(self.sleeping),
+                "reason": self.sleep_reason,
+                "started_at": self.sleep_started_at,
+                "until": self.sleep_until,
+            }
+
     def wait_for_change(self, since_rev: int, timeout: Optional[float] = None) -> int:
         with self._cond:
             if self.revision != since_rev:
@@ -1037,6 +1085,7 @@ class ExplorationGraph:
                 "task_id": self.task_id,
                 "status": self.status,
                 "closed_reason": self.closed_reason,
+                "sleep": {"active": bool(self.sleeping), "reason": self.sleep_reason, "started_at": self.sleep_started_at, "until": self.sleep_until},
                 "goals": [
                     {
                         "id": g["id"],
