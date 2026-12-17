@@ -12684,11 +12684,14 @@ def run_retest_command(args: argparse.Namespace) -> int:
             base_report = json.load(open(report_path, "r", encoding="utf-8"))
         except Exception:
             base_report = None
+    retest_bearer = _resolve_bearer(_primary_bearer_arg(args), "--bearer")
+    retest_auth_headers = {"Authorization": f"Bearer {retest_bearer}"} if retest_bearer else None
     retester = Retester(
         store,
         timeout=float(args.timeout),
         verify_tls=not bool(args.insecure),
         delay=max(0.0, float(args.delay or 0.0)),
+        auth_headers=retest_auth_headers,
     )
     summary = retester.retest_all(verified_only=not bool(args.all_findings))
     report_goal = (base_report or {}).get("goal") if isinstance(base_report, dict) else ""
@@ -13467,7 +13470,8 @@ EXAMPLES_TEXT = """zipia examples - copy/paste friendly
   zipia task -u 'http://target/' --goal "Test /api/items URL parameter id and header X-Debug"
   zipia fuzz -u 'http://target/search?q=FUZZ' --goal "focus on IDOR"
   zipia auth -u 'http://target' --user alice --password pass --goal "verify login"
-  zipia retest --run-dir runs/task_demo --goal "Verify findings"
+  zipia retest --run-dir runs/task_demo --goal "Verify findings" \
+      --bearer env:TOKEN --free --model opencode/deepseek-v4.1-flash-free
 
 Tips: ZIPIA v7 upgrades are ON automatically, and task mode runs 3 concurrent
 workers automatically (override with --workers N when needed).
@@ -13597,12 +13601,17 @@ Usage:
 Examples:
   zipia retest --run-dir runs/task_20261216_120000
   zipia retest --run-dir runs/task_demo --goal "Verify the SQLi finding" --json
+  zipia retest --run-dir runs/task_demo --bearer env:TOKEN \\
+      --model opencode/deepseek-v4.1-flash-free --free
 
 Classifies each finding as: Still reproducible / Fixed / Cannot confirm.
 
 Options:
   --run-dir DIR          Task run folder (contains findings/findings_workflow.json)
   --goal "..."           Goal to attach/update for retest (saved to default task)
+  --bearer TOKEN         Bearer token for replaying saved findings (@file, env:VAR or $VAR)
+  --model NAME           Model option accepted for consistent commands; retest is deterministic
+  --free                 Free-model option accepted for consistent commands
   --insecure             Disable TLS verification
   --json                 Print results as JSON
   -q, --quiet, --silent  Suppress all output (0 bytes/0 lines; flags are equivalent)
@@ -13639,7 +13648,9 @@ Usage:
 Examples:
   zipia models                          # show available OpenCode models and free shortcuts
   zipia -u 'http://target/FUZZ' --free  # auto-pick a free model with failover
-  zipia -u 'http://target/FUZZ' --model opencode-go
+  zipia -u 'http://target/FUZZ' --model opencode/deepseek-v4.1-flash-free
+  zipia retest --run-dir runs/task_demo --bearer env:TOKEN --free \\
+      --model opencode/deepseek-v4.1-flash-free
 
 Good to know:
   - Default brain: DeepSeek V4.1 Flash 1214.
@@ -13932,6 +13943,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     retest_p.add_argument("--run-dir", required=True, help="task run directory containing findings/findings_workflow.json")
     retest_p.add_argument("--goal", default=None, help="goal to attach/update for this retest run")
     retest_p.add_argument("--insecure", action="store_true", help="disable TLS verification")
+    retest_p.add_argument(
+        "--bearer", "--user1-bearer", "--bearer1",
+        dest="bearer", action=_StoreAuthAlias, extra_dest="user1_bearer",
+        help="Bearer token for replaying saved findings (literal, @file, env:VAR or $VAR)",
+    )
+    retest_p.add_argument(
+        "--model", default=os.environ.get("ZIPIA_MODEL", DEFAULT_MODEL),
+        help="model name or alias (accepted for consistent commands; retest is deterministic)",
+    )
+    retest_p.add_argument("--free", "--free-model", dest="free", action="store_true", help="use a free model in other commands; accepted for consistent commands")
     retest_p.add_argument(
         "--noise-profile",
         choices=("off", "quiet", "balanced", "aggressive"),

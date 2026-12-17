@@ -120,6 +120,11 @@ zipia fuzz -u 'http://target.local/api/items/FUZZ' \
 zipia fuzz -u 'http://target.local/api/items/FUZZ' \
   --bearer @token1.txt --user2-bearer @token2.txt --authz
 
+# Bearer auth with a free model.
+zipia fuzz -u 'http://target.local/api/items/FUZZ' \
+  --bearer env:TOKEN --free \
+  --model opencode/deepseek-v4.1-flash-free
+
 zipia fuzz -u 'http://target.local/api/items/FUZZ' \
   --cookie @cookie1.txt --user2-cookie @cookie2.txt --authz
 ```
@@ -152,6 +157,11 @@ zipia fuzz -u 'http://target/search?q=FUZZ' \
 
 # Retest findings and attach a goal
 zipia retest --run-dir runs/task_<timestamp> --goal "Verify findings"
+
+# Retest with bearer auth and consistent model options
+zipia retest --run-dir runs/task_<timestamp> \
+  --bearer env:TOKEN --free \
+  --model opencode/deepseek-v4.1-flash-free
 ```
 
 ## Models
@@ -160,8 +170,9 @@ zipia retest --run-dir runs/task_<timestamp> --goal "Verify findings"
 # Auto-pick a free model and fail over if one is limited.
 zipia -u 'http://target.local/FUZZ' --free
 
-# OpenCode default provider or OpenCode Go free first.
+# OpenCode default provider, a specific free model, or OpenCode Go.
 zipia -u 'http://target.local/FUZZ' --model opencode
+zipia -u 'http://target.local/FUZZ' --model opencode/deepseek-v4.1-flash-free
 zipia -u 'http://target.local/FUZZ' --model opencode-go
 
 # List available models and free shortcuts.

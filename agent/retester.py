@@ -63,11 +63,13 @@ class Retester:
         timeout: float = 10.0,
         verify_tls: bool = True,
         delay: float = 0.0,
+        auth_headers: Optional[Dict[str, str]] = None,
     ) -> None:
         self.store = findings_store
         self.timeout = timeout
         self.verify_tls = verify_tls
         self.delay = max(0.0, float(delay or 0.0))
+        self.auth_headers = dict(auth_headers or {})
         if sender is None:
             self.sender = lambda req: _default_sender(req, timeout=self.timeout, verify_tls=self.verify_tls)
         else:
@@ -131,6 +133,14 @@ class Retester:
             )
             return {"finding_id": finding_id, **(rec or {})}
         request = dict(ref.get("request") or {})
+        if self.auth_headers:
+            headers = dict(request.get("headers") or {})
+            override_names = {str(k).lower() for k in self.auth_headers}
+            for name in list(headers):
+                if str(name).lower() in override_names:
+                    headers.pop(name, None)
+            headers.update(self.auth_headers)
+            request["headers"] = headers
         orig_response = dict(ref.get("response") or {})
         if self.delay:
             time.sleep(self.delay)
