@@ -78,6 +78,29 @@ def raw_metrics(version: Dict[str, Any]) -> Dict[str, Any]:
     else:
         r["tokens_per_payload"] = None
     r.setdefault("lightweight_score", 90.0)
+    # Coverage defaults so every version row renders consistently.
+    r.setdefault("urls_mapped", 0)
+    r.setdefault("urls_tested", 0)
+    r.setdefault("endpoints_mapped", 0)
+    r.setdefault("endpoints_tested", 0)
+    r.setdefault("url_parameters_mapped", 0)
+    r.setdefault("url_parameters_tested", 0)
+    r.setdefault("parameters_mapped", 0)
+    r.setdefault("parameters_tested", 0)
+    r.setdefault("custom_headers_mapped", 0)
+    r.setdefault("multi_endpoint_chain_depth", r.get("cross_endpoint_chain_depth", 0))
+    r.setdefault("multi_endpoint_chains", 0)
+    r.setdefault("mapped_chain_depth", 1)
+    r.setdefault("coverage_source", "legacy-derived")
+    search_tp = r.get("true_positives_search")
+    if not isinstance(search_tp, (int, float)):
+        search_tp = (version.get("search") or {}).get("true_positives") or 0
+    authz_tp = r.get("authz_true_positives")
+    if not isinstance(authz_tp, (int, float)):
+        authz_tp = (version.get("authz") or {}).get("true_positives") or 0
+    r["search_true_positives"] = int(search_tp)
+    r["authz_true_positives"] = int(authz_tp)
+    r["true_positives_total"] = int(search_tp) + int(authz_tp)
     return r
 
 
@@ -94,6 +117,14 @@ def compute_scores(versions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     best_payload_tokens = min(payload_tokens) if payload_tokens else None
     payload_rates = [r.get("payloads_per_minute") for r in rows if isinstance(r.get("payloads_per_minute"), (int, float))]
     best_payload_rate = max(payload_rates) if payload_rates else 0.0
+    by_version = {r.get("version"): r for r in rows}
+    ref4 = int((by_version.get("v4") or {}).get("true_positives_total") or 0)
+    ref5 = int((by_version.get("v5") or {}).get("true_positives_total") or 0)
+    ref6 = int((by_version.get("v6") or {}).get("true_positives_total") or 0)
+    for row in rows:
+        row["true_positives_increase_vs_v4"] = int(row.get("true_positives_total") or 0) - ref4
+        row["true_positives_increase_vs_v5"] = int(row.get("true_positives_total") or 0) - ref5
+        row["true_positives_increase_vs_v6"] = int(row.get("true_positives_total") or 0) - ref6
     for row in rows:
         scores: Dict[str, float] = {}
         for key, _label, field in DIMENSIONS:
@@ -205,6 +236,68 @@ def sparkline(rows: List[Dict[str, Any]], value_key: str, width: int = 120, heig
     return f'<svg viewBox="0 0 {width} {height}" width="{width}" height="{height}" aria-hidden="true"><polyline fill="none" stroke="{color}" stroke-width="2" points="{" ".join(pts)}"/></svg>'
 
 
+def svg_grouped_coverage_chart(
+    rows: List[Dict[str, Any]],
+    versions: List[str],
+    series: List[Tuple[str, str, str]],
+    title: str,
+    width: int = 720,
+    height: int = 280,
+) -> str:
+    selected = [r for r in rows if r.get("version") in versions]
+    if not selected or not series:
+        return effort_empty_svg(title, width, height)
+    palette = ["#2563eb", "#059669", "#7c3aed", "#d97706", "#0891b2", "#be185d"]
+    max_v = 1.0
+    for r in selected:
+        for _label, key, _color in series:
+            try:
+                max_v = max(max_v, float(r.get(key) or 0))
+            except Exception:
+                continue
+    nice_max = max_v * 1.15
+    left, right, top, bottom = 50, 18, 34, 46
+    plot_w, plot_h = width - left - right, height - top - bottom
+    group_w = plot_w / max(1, len(selected))
+    n_series = len(series)
+    bar_gap = 4.0
+    bar_w = min(44.0, (group_w * 0.7 - bar_gap * (n_series - 1)) / max(1, n_series))
+    parts = [f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="{esc(title)}" preserveAspectRatio="xMinYMin meet">']
+    ticks = 4
+    for i in range(ticks + 1):
+        yv = nice_max * i / ticks
+        y = top + plot_h - plot_h * i / ticks
+        parts.append(f'<line x1="{left}" y1="{y:.1f}" x2="{width-right}" y2="{y:.1f}" stroke="#e5e7eb" stroke-width="1"/>')
+        parts.append(f'<text x="{left-10}" y="{y+4:.1f}" text-anchor="end" fill="#6b7280" font-size="11">{esc(fmt_num(round(yv, 1), 0))}</text>')
+    for vi, (label, _key, _color) in enumerate(series):
+        lx = left + vi * 132
+        parts.append(f'<rect x="{lx}" y="8" width="10" height="10" rx="2" fill="{palette[vi % len(palette)]}"/>')
+        parts.append(f'<text x="{lx+15}" y="17" fill="#374151" font-size="11.5">{esc(label)}</text>')
+    for gi, row in enumerate(selected):
+        gx = left + group_w * gi
+        group_total_w = bar_w * n_series + bar_gap * (n_series - 1)
+        start_x = gx + (group_w - group_total_w) / 2
+        for si, (_label, key, _color) in enumerate(series):
+            try:
+                val = float(row.get(key) or 0)
+            except Exception:
+                val = 0.0
+            bh = plot_h * (val / nice_max)
+            x = start_x + si * (bar_w + bar_gap)
+            y = top + plot_h - bh
+            color = palette[si % len(palette)]
+            parts.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="{max(1.0, bh):.1f}" rx="3" fill="{color}"/>')
+            if n_series <= 3:
+                parts.append(f'<text x="{x + bar_w/2:.1f}" y="{max(13.0, y-5):.1f}" text-anchor="middle" fill="#111827" font-size="10.5" font-weight="600">{esc(fmt_num(round(val, 1), 1))}</text>')
+        parts.append(f'<text x="{gx + group_w/2:.1f}" y="{height-18}" text-anchor="middle" fill="#374151" font-size="12" font-weight="600">{esc(str(row.get("version")))}</text>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def effort_empty_svg(title: str, width: int = 560, height: int = 248) -> str:
+    return f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="{esc(title)}"><text x="16" y="40" fill="#6b7280" font-size="13">No data</text></svg>'
+
+
 def svg_delta_chart(rows: List[Dict[str, Any]], width: int = 640, height: int = 420) -> str:
     if len(rows) < 2:
         return ""
@@ -298,6 +391,132 @@ def build_html(matrix: Dict[str, Any], rows: List[Dict[str, Any]], benchmark_lin
     tp_prev_delta, tp_prev_cls = delta_prev("true_positives_per_minute")
     delta_chart = svg_delta_chart(rows)
 
+    # Coverage / vulnerability yield / multi-endpoint chain matrix (v5 vs v6 vs v7).
+    cmp_versions = [v for v in ("v5", "v6", "v7") if any(r.get("version") == v for r in rows)]
+    if len(cmp_versions) < 2:
+        cmp_versions = [r.get("version") for r in rows[-3:]]
+    cmp_rows = [r for r in rows if r.get("version") in cmp_versions]
+    latest_cov = cmp_rows[-1] if cmp_rows else latest
+    ref_v5 = next((r for r in rows if r.get("version") == "v5"), None)
+    ref_v6 = next((r for r in rows if r.get("version") == "v6"), None)
+
+    def cov_delta_text(field: str, ref: Optional[Dict[str, Any]]) -> Tuple[str, str]:
+        if not ref:
+            return "-", "neutral"
+        lv = latest_cov.get(field)
+        rv = ref.get(field)
+        if not isinstance(lv, (int, float)) or not isinstance(rv, (int, float)):
+            return "-", "neutral"
+        d = lv - rv
+        if d > 0:
+            return f"▲ +{fmt_num(d, 0)} vs {ref.get('version')}", "good"
+        if d < 0:
+            return f"▼ {fmt_num(d, 0)} vs {ref.get('version')}", "bad"
+        return f"= 0 vs {ref.get('version')}", "neutral"
+
+    def coverage_table_html() -> str:
+        cov_fields = [
+            ("URLs mapped", "urls_mapped", 0, "int"),
+            ("URLs tested", "urls_tested", 0, "int"),
+            ("Endpoints mapped", "endpoints_mapped", 0, "int"),
+            ("Endpoints tested", "endpoints_tested", 0, "int"),
+            ("Endpoint coverage", "endpoint_coverage", 2, "pct"),
+            ("URL parameters mapped", "url_parameters_mapped", 0, "int"),
+            ("URL parameters tested", "url_parameters_tested", 0, "int"),
+            ("Parameters mapped", "parameters_mapped", 0, "int"),
+            ("Parameters tested", "parameters_tested", 0, "int"),
+            ("Parameter coverage", "parameter_coverage", 2, "pct"),
+            ("Custom headers mapped", "custom_headers_mapped", 0, "int"),
+            ("Total true positives (search+authz)", "true_positives_total", 0, "int"),
+            ("Multi-endpoint chain depth (verified)", "multi_endpoint_chain_depth", 0, "int"),
+            ("Multi-endpoint chains verified", "multi_endpoint_chains", 0, "int"),
+            ("Mapped chain depth", "mapped_chain_depth", 0, "int"),
+        ]
+        body_rows = []
+        for label, key, digits, kind in cov_fields:
+            cells = []
+            for r in cmp_rows:
+                val = r.get(key)
+                if kind == "pct" and isinstance(val, (int, float)):
+                    txt = f"{val * 100:.0f}%"
+                elif isinstance(val, (int, float)):
+                    txt = fmt_num(val, digits)
+                else:
+                    txt = "-"
+                cells.append(f'<td class="num">{esc(txt)}</td>')
+            d5 = cov_delta_text(key, ref_v5)
+            d6 = cov_delta_text(key, ref_v6)
+            body_rows.append(
+                f'<tr><th scope="row">{esc(label)}</th>{"".join(cells)}'
+                f'<td class="delta {d5[1]}">{esc(d5[0])}</td>'
+                f'<td class="delta {d6[1]}">{esc(d6[0])}</td></tr>'
+            )
+        return (
+            '<div class="table-wrap"><table><caption>Endpoint, URL and parameter coverage, '
+            'vulnerability yield and verified multi-endpoint chains: v5 vs v6 vs v7.</caption>'
+            '<thead><tr><th scope="col" class="sticky-col">Metric</th>'
+            + "".join(f'<th scope="col">{esc(r.get("version"))}</th>' for r in cmp_rows)
+            + '<th scope="col">Δ latest vs v5</th><th scope="col">Δ latest vs v6</th></tr></thead>'
+            f'<tbody>{"".join(body_rows)}</tbody></table></div>'
+        )
+
+    coverage_chart = svg_grouped_coverage_chart(
+        rows,
+        cmp_versions,
+        [
+            ("URLs tested", "urls_tested", "#2563eb"),
+            ("Endpoints tested", "endpoints_tested", "#059669"),
+            ("Parameters tested", "parameters_tested", "#7c3aed"),
+        ],
+        "URL, endpoint and parameter coverage (v5 vs v6 vs v7)",
+    )
+    yield_chart = svg_grouped_coverage_chart(
+        rows,
+        cmp_versions,
+        [
+            ("True positives", "true_positives_total", "#2563eb"),
+            ("Verified multi-endpoint chains", "multi_endpoint_chains", "#059669"),
+            ("Multi-endpoint chain depth", "multi_endpoint_chain_depth", "#d97706"),
+        ],
+        "Vulnerability yield and multi-endpoint chains (v5 vs v6 vs v7)",
+    )
+    cov_kpis = [
+        (
+            "Endpoints tested",
+            fmt_num(latest_cov.get("endpoints_tested"), 0),
+            f"of {fmt_num(latest_cov.get('endpoints_mapped'), 0)} mapped",
+            cov_delta_text("endpoints_tested", ref_v5),
+            cov_delta_text("endpoints_tested", ref_v6),
+        ),
+        (
+            "URL parameters tested",
+            fmt_num(latest_cov.get("url_parameters_tested"), 0),
+            f"of {fmt_num(latest_cov.get('url_parameters_mapped'), 0)} mapped",
+            cov_delta_text("url_parameters_tested", ref_v5),
+            cov_delta_text("url_parameters_tested", ref_v6),
+        ),
+        (
+            "Parameters tested",
+            fmt_num(latest_cov.get("parameters_tested"), 0),
+            f"of {fmt_num(latest_cov.get('parameters_mapped'), 0)} mapped",
+            cov_delta_text("parameters_tested", ref_v5),
+            cov_delta_text("parameters_tested", ref_v6),
+        ),
+        (
+            "Vulnerabilities found",
+            fmt_num(latest_cov.get("true_positives_total"), 0),
+            f"search+authz true positives · {fmt_num(latest_cov.get('multi_endpoint_chains'), 0)} multi-endpoint chain(s)",
+            cov_delta_text("true_positives_total", ref_v5),
+            cov_delta_text("true_positives_total", ref_v6),
+        ),
+    ]
+    coverage_kpi_html = "".join(
+        f'<div class="kpi"><div class="k">{esc(k)}</div><div class="v">{esc(v)}</div>'
+        f'<div class="d">{esc(sub)}</div><div class="d {d5[1]}">{esc(d5[0])}</div>'
+        f'<div class="d {d6[1]}">{esc(d6[0])}</div></div>'
+        for k, v, sub, d5, d6 in cov_kpis
+    )
+
     # Scorecard matrix table
     score_rows_html = []
     for key, label, _field in DIMENSIONS:
@@ -360,6 +579,26 @@ def build_html(matrix: Dict[str, Any], rows: List[Dict[str, Any]], benchmark_lin
             ("Capability ratio", "capability_ratio", 2),
             ("Coverage score", "coverage_score", 1),
             ("Creativity score", "creative_score", 1),
+        ]),
+        ("Surface coverage, yield & multi-endpoint chains", [
+            ("URLs mapped", "urls_mapped", 0),
+            ("URLs tested", "urls_tested", 0),
+            ("Endpoints mapped", "endpoints_mapped", 0),
+            ("Endpoints tested", "endpoints_tested", 0),
+            ("Endpoint coverage", "endpoint_coverage", 2),
+            ("URL parameters mapped", "url_parameters_mapped", 0),
+            ("URL parameters tested", "url_parameters_tested", 0),
+            ("Parameters mapped", "parameters_mapped", 0),
+            ("Parameters tested", "parameters_tested", 0),
+            ("Parameter coverage", "parameter_coverage", 2),
+            ("Custom headers mapped", "custom_headers_mapped", 0),
+            ("Total true positives", "true_positives_total", 0),
+            ("TP increase vs v5", "true_positives_increase_vs_v5", 0),
+            ("TP increase vs v6", "true_positives_increase_vs_v6", 0),
+            ("Multi-endpoint chain depth", "multi_endpoint_chain_depth", 0),
+            ("Multi-endpoint chains verified", "multi_endpoint_chains", 0),
+            ("Mapped chain depth", "mapped_chain_depth", 0),
+            ("Coverage source", "coverage_source", None),
         ]),
         ("Token efficiency", [
             ("Total tokens", "tokens_total", 0),
@@ -434,10 +673,14 @@ def build_html(matrix: Dict[str, Any], rows: List[Dict[str, Any]], benchmark_lin
                     cls = "bool yes" if v else "bool no"
                     cells.append(f'<td><span class="{cls}">{txt}</span></td>')
                 else:
-                    if isinstance(v, float) and digits is not None:
+                    if isinstance(v, bool):
+                        txt = "yes" if v else "no"
+                    elif isinstance(v, float) and digits is not None:
                         txt = fmt_num(round(v, digits), digits)
                     elif isinstance(v, (int, float)):
                         txt = fmt_num(round(v, digits) if digits else int(round(v)), digits or 0)
+                    elif isinstance(v, str) and v:
+                        txt = v
                     else:
                         txt = "-"
                     cells.append(f'<td class="num">{esc(txt)}</td>')
@@ -461,6 +704,11 @@ def build_html(matrix: Dict[str, Any], rows: List[Dict[str, Any]], benchmark_lin
         ("seclists_wordlists", "SecLists wordlists auto-sampled"),
         ("custom_wordlists_supported", "Any custom wordlists (-w)"),
         ("ssrf_interactsh_supported", "SSRF OAST (interactsh-client)"),
+        ("event_driven_planner", "Event-driven planner (sole intent generator + todolist)"),
+        ("concurrent_single_intent_workers", "Concurrent single-intent workers"),
+        ("dual_graphs_asset_exploration", "Dual graphs: shared asset + exploration"),
+        ("asset_coverage_anchors", "Anchors for asset test coverage"),
+        ("findings_evidence_retest", "Findings evidence binding + retester"),
     ]
     cap_rows = []
     for key, label in cap_labels:
@@ -536,14 +784,21 @@ def build_html(matrix: Dict[str, Any], rows: List[Dict[str, Any]], benchmark_lin
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}
-.wrap{max-width:1180px;margin:0 auto;padding:40px 28px 72px;text-align:left}
+.wrap{width:100%;max-width:none;margin:0;padding:28px clamp(16px,2.5vw,44px) 64px;text-align:left}
 a{color:var(--accent);text-decoration-thickness:1px;text-underline-offset:2px}
 a:hover{text-decoration-thickness:2px}
 a:focus-visible,button:focus-visible{outline:3px solid rgba(37,99,235,.35);outline-offset:2px;border-radius:6px}
 header.page-head{padding-bottom:24px;border-bottom:1px solid var(--line)}
 .eyebrow{font-size:12px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--accent);margin:0 0 10px}
 h1{font-size:clamp(28px,4vw,40px);line-height:1.12;letter-spacing:-.02em;margin:0 0 12px;font-weight:750}
-.lede{max-width:760px;color:#374151;font-size:16px;margin:0 0 20px}
+.lede{max-width:1100px;color:#374151;font-size:16px;margin:0 0 20px}
+.coverage-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+details.fold{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:0;margin-top:12px}
+details.fold>summary{cursor:pointer;padding:14px 18px;font-weight:650;color:#1f2937;list-style:none}
+details.fold>summary::-webkit-details-marker{display:none}
+details.fold>summary:before{content:"▸ ";color:var(--accent);font-weight:700}
+details.fold[open]>summary:before{content:"▾ "}
+details.fold .fold-body{padding:0 0 4px;overflow-x:auto}
 .meta-row{display:flex;flex-wrap:wrap;gap:10px;margin-top:8px}
 .meta-chip{display:inline-flex;align-items:center;gap:8px;background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:7px 12px;font-size:13px}
 .meta-k{color:var(--muted);font-weight:500}
@@ -608,7 +863,7 @@ thead .sticky-col{background:#fafafa;z-index:2}
 .refs li{margin:5px 0;break-inside:avoid}
 footer{margin-top:48px;padding-top:18px;border-top:1px solid var(--line);color:var(--muted);font-size:12.5px}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12.5px;background:var(--soft);padding:1px 5px;border-radius:5px}
-@media(max-width:920px){.kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.chart-grid,.two-col{grid-template-columns:1fr}}
+@media(max-width:1100px){.kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.chart-grid,.two-col,.coverage-grid{grid-template-columns:1fr}}
 @media(max-width:640px){.wrap{padding:28px 16px 48px}.kpi-grid{grid-template-columns:1fr}.refs{columns:1}section{margin-top:34px}}
 @media print{body{background:#fff}.wrap{max-width:none;padding:0}.panel,.kpi,.timeline-card,.table-wrap{break-inside:avoid}}
 """
@@ -645,10 +900,23 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;fon
   </div>
 </section>
 
+<section aria-labelledby="coverage-title">
+  <div class="section-head">
+    <h2 id="coverage-title">Coverage, vulnerabilities &amp; multi-endpoint chains · v5 vs v6 vs v7</h2>
+    <p class="section-note">How much of the mapped surface was actually tested, how many vulnerabilities were found and whether findings chain across endpoints. v7 uses the CLI event-driven planner/worker mode in strict black-box fashion with a scoped seed-target goal (tests the seed URL parameter q), while v6 auto-fuzzed all mapped parameters.</p>
+  </div>
+  <div class="kpi-grid" style="margin-bottom:16px">{coverage_kpi_html}</div>
+  <div class="coverage-grid" style="margin-bottom:16px">
+    <div class="panel"><div class="panel-head"><p class="panel-title">URL, endpoint &amp; parameter coverage</p><p class="panel-sub">tested counts by version</p></div>{coverage_chart}</div>
+    <div class="panel"><div class="panel-head"><p class="panel-title">Vulnerability yield &amp; multi-endpoint chains</p><p class="panel-sub">true positives · verified chains · chain depth</p></div>{yield_chart}</div>
+  </div>
+  {coverage_table_html()}
+</section>
+
 <section aria-labelledby="charts-title">
   <div class="section-head">
     <h2 id="charts-title">Improvement over time</h2>
-    <p class="section-note">Each bar is one benchmarked version. v4 optimized detection and token use; v5 adds adaptive depth: anomaly-escalated two-tier reasoning, a feedback-guided mutation loop, known-corpus novelty scoring with an exploration budget, a stateful session graph and verification oracles beyond SSRF. All v5 layers are automatic by default, so beginner usage stays one command.</p>
+    <p class="section-note">Each bar is one benchmarked version. v5 added adaptive depth (two-tier reasoning, feedback mutation, novelty budget, state graph, oracles); v6 added map-first discovery and coverage metrics; v7 adds the event-driven planner, concurrent single-intent workers, dual asset/exploration graphs, anchors and evidence-bound findings with retesting.</p>
   </div>
   <div class="chart-grid">
     <div class="panel"><div class="panel-head"><p class="panel-title">Overall score</p><p class="panel-sub">average of 12 dimensions</p></div>{overall_chart}</div>
@@ -689,45 +957,42 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;fon
 
 <section aria-labelledby="raw-title">
   <div class="section-head">
-    <h2 id="raw-title">Raw benchmark metrics</h2>
-    <p class="section-note">Unnormalized values behind the scorecard so every number can be checked and reproduced.</p>
+    <h2 id="raw-title">Details &amp; validation</h2>
+    <p class="section-note">Supporting raw metrics and capability checks, collapsed by default so the main dashboard stays concise. Expand only what you need.</p>
   </div>
-  <div class="table-wrap">
-    <table>
-      <caption>OWASP Juice Shop benchmark · search scenario is /rest/products/search?q=FUZZ (2 rounds × 8 payloads).</caption>
-      <thead><tr><th scope="col" class="sticky-col">Metric</th>{''.join(f'<th scope="col">{esc(r["version"])}</th>' for r in rows)}</tr></thead>
-      <tbody>{''.join(raw_rows_html)}</tbody>
-    </table>
-  </div>
-</section>
-
-<section aria-labelledby="cap-title">
-  <div class="section-head">
-    <h2 id="cap-title">Capability validation</h2>
-    <p class="section-note">Validated against OWASP WSTG, OWASP Top 10 2025, OWASP API Security Top 10 2023, the OWASP API Security Testing Framework, OWASP Hunting and payload references.</p>
-  </div>
-  <div class="table-wrap">
-    <table>
-      <caption>Capabilities exercised by the local benchmark scenarios. ✓ = verified; - = not available in that version.</caption>
-      <thead><tr><th scope="col" class="sticky-col">Capability</th>{''.join(f'<th scope="col">{esc(r["version"])}</th>' for r in rows)}</tr></thead>
-      <tbody>{''.join(cap_rows)}</tbody>
-    </table>
-  </div>
-  <div class="table-wrap" style="margin-top:16px">
-    <table>
-      <caption>Deep discovery capabilities (v5+): measured from run artifacts, not claimed from CLI help.</caption>
-      <thead><tr><th scope="col" class="sticky-col">Discovery capability</th>{''.join(f'<th scope="col">{esc(r["version"])}</th>' for r in rows)}</tr></thead>
-      <tbody>{''.join(disc_cap_rows)}</tbody>
-    </table>
-  </div>
-</section>
-
-<section aria-labelledby="timeline-title">
-  <div class="section-head">
-    <h2 id="timeline-title">Upgrade timeline</h2>
-    <p class="section-note">What changed in each version and which benchmark scenarios passed.</p>
-  </div>
-  <div class="timeline">{''.join(timeline_html)}</div>
+  <details class="fold" aria-labelledby="raw-title">
+    <summary>Raw benchmark metrics (all versions)</summary>
+    <div class="fold-body table-wrap">
+      <table>
+        <caption>OWASP Juice Shop benchmark · search scenario is /rest/products/search?q=FUZZ (v0-v6: 2 rounds × 8 payloads; v7: CLI planner/worker task).</caption>
+        <thead><tr><th scope="col" class="sticky-col">Metric</th>{''.join(f'<th scope="col">{esc(r["version"])}</th>' for r in rows)}</tr></thead>
+        <tbody>{''.join(raw_rows_html)}</tbody>
+      </table>
+    </div>
+  </details>
+  <details class="fold">
+    <summary>Capability validation &amp; deep discovery (v5+)</summary>
+    <div class="fold-body">
+      <div class="table-wrap">
+        <table>
+          <caption>Capabilities exercised by the local benchmark scenarios. ✓ = verified; - = not available in that version.</caption>
+          <thead><tr><th scope="col" class="sticky-col">Capability</th>{''.join(f'<th scope="col">{esc(r["version"])}</th>' for r in rows)}</tr></thead>
+          <tbody>{''.join(cap_rows)}</tbody>
+        </table>
+      </div>
+      <div class="table-wrap" style="margin-top:12px">
+        <table>
+          <caption>Deep discovery &amp; agent orchestration capabilities: measured from run artifacts, not claimed from CLI help.</caption>
+          <thead><tr><th scope="col" class="sticky-col">Discovery capability</th>{''.join(f'<th scope="col">{esc(r["version"])}</th>' for r in rows)}</tr></thead>
+          <tbody>{''.join(disc_cap_rows)}</tbody>
+        </table>
+      </div>
+    </div>
+  </details>
+  <details class="fold">
+    <summary>Upgrade timeline</summary>
+    <div class="fold-body timeline" style="padding:16px">{''.join(timeline_html)}</div>
+  </details>
 </section>
 
 <section aria-labelledby="method-title">
@@ -739,14 +1004,16 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;fon
     <div class="panel">
       <h3>Scenarios & metric definitions</h3>
       <ul class="note-list">
-        <li><strong>search</strong>: <code>/rest/products/search?q=FUZZ</code> · 2 adaptive rounds × 8 payloads. Ground truth: SQLite SQL injection + verbose database error disclosure.</li>
+        <li><strong>search (v0-v6)</strong>: <code>/rest/products/search?q=FUZZ</code> · 2 adaptive rounds × 8 payloads.</li>
+        <li><strong>search (v7)</strong>: same target through the CLI event-driven planner/worker task mode (black-box goal only; no vulnerability class or expected answer passed).</li>
+        <li><strong>Ground truth</strong>: SQLite SQL injection + verbose database error disclosure, evaluated after the run by the external harness.</li>
         <li><strong>auth</strong>: JSON API auto-login as a seeded Juice Shop account.</li>
         <li><strong>authz</strong>: <code>/rest/basket/FUZZ</code> plus fixed URL <code>/rest/basket/1</code>, with admin, secondary user and anonymous identities.</li>
-        <li><strong>register</strong>: automatic JSON account registration for two identities.</li>
-        <li><strong>silent</strong>: dry-run with <code>--silent</code>; requires zero stderr lines.</li>
-        <li><strong>Noise control</strong>: false-positive rate, candidate hit rate sent to the brain, and baseline-like response filtering.</li>
-        <li><strong>Token efficiency</strong>: total tokens ÷ true positives; includes input, output and reasoning tokens.</li>
-        <li><strong>Coverage</strong>: unique payload categories plus passed capability checks.</li>
+        <li><strong>register / silent</strong>: automatic JSON account registration for two identities; <code>--silent</code> dry-run with zero stderr lines.</li>
+        <li><strong>Coverage counts</strong>: URLs mapped/tested, endpoints mapped/tested, URL parameters mapped/tested, parameters mapped/tested, endpoint/parameter coverage, custom headers mapped.</li>
+        <li><strong>Vulnerability yield</strong>: total true positives (search + authz) and increase vs v5 / v6.</li>
+        <li><strong>Multi-endpoint chains</strong>: verified chain depth and number of verified multi-endpoint chains from the exploration/asset graph connectivity (mapped chain depth shows hypothesized surface chains).</li>
+        <li><strong>Noise / tokens</strong>: false-positive rate, candidate hit rate, baseline-like filtering; total tokens ÷ true positives including reasoning tokens.</li>
       </ul>
     </div>
     <div class="panel">
@@ -777,7 +1044,25 @@ def build_markdown(matrix: Dict[str, Any], rows: List[Dict[str, Any]]) -> str:
         ("Silence", "silence_score", 1),
         ("Reporting", "report_score", 1),
         ("True positives (search)", "true_positives_search", 0),
+        ("True positives (authz)", "authz_true_positives", 0),
+        ("Total true positives", "true_positives_total", 0),
+        ("TP increase vs v5", "true_positives_increase_vs_v5", 0),
+        ("TP increase vs v6", "true_positives_increase_vs_v6", 0),
         ("False positives (search)", "false_positives_search", 0),
+        ("URLs mapped", "urls_mapped", 0),
+        ("URLs tested", "urls_tested", 0),
+        ("Endpoints mapped", "endpoints_mapped", 0),
+        ("Endpoints tested", "endpoints_tested", 0),
+        ("Endpoint coverage", "endpoint_coverage", 2),
+        ("URL parameters mapped", "url_parameters_mapped", 0),
+        ("URL parameters tested", "url_parameters_tested", 0),
+        ("Parameters mapped", "parameters_mapped", 0),
+        ("Parameters tested", "parameters_tested", 0),
+        ("Parameter coverage", "parameter_coverage", 2),
+        ("Custom headers mapped", "custom_headers_mapped", 0),
+        ("Multi-endpoint chain depth", "multi_endpoint_chain_depth", 0),
+        ("Multi-endpoint chains verified", "multi_endpoint_chains", 0),
+        ("Mapped chain depth", "mapped_chain_depth", 0),
         ("Tokens total", "tokens_total", 0),
         ("Tokens / true positive", "tokens_per_true_positive", 0),
         ("Wall time (s)", "wall_seconds", 1),

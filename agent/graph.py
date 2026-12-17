@@ -481,6 +481,9 @@ class ExplorationGraph:
         self.revision = 0
         self.worker_rev = 0
         self.last_change_reason = ""
+        # Continuous mode keeps the task alive across goal-proof cycles until
+        # the operator interrupts it; goals are renewed instead of closing.
+        self.continuous = False
         self._load()
         if goal and not self.goals():
             self.add_goal(goal, source="orchestrator")
@@ -590,6 +593,54 @@ class ExplorationGraph:
     def set_goal_met(self, goal_id: str, evidence_id: str, reason: str = "", source: str = "planner") -> None:
         self.prove_goal(goal_id, evidence_id, reason=reason, source=source)
 
+    def _renew_met_goals_locked(self, now: str, source: str = "planner") -> None:
+        """Archive proof milestones and reopen met goals for another continuous cycle."""
+        for g in self.nodes.values():
+            if g.get("kind") != "goal" or g.get("status") != "met":
+                continue
+            d = g.setdefault("data", {})
+            cycle = int(d.get("continuous_cycle") or 1)
+            proof = {
+                "cycle": cycle,
+                "evidence_id": str(d.get("proven_by") or ""),
+                "reason": str(d.get("prove_reason") or "")[:300],
+                "proven_at": str(d.get("proven_at") or now),
+            }
+            hist = list(d.get("proof_history") or [])
+            hist.append(proof)
+            d["proof_history"] = hist[-20:]
+            d["continuous_cycle"] = cycle + 1
+            d["last_proven_by"] = str(d.get("proven_by") or "")
+            d["last_proven_reason"] = str(d.get("prove_reason") or "")[:600]
+            d["last_proven_at"] = str(d.get("proven_at") or now)
+            for key in ("proven_by", "prove_reason", "proven_at"):
+                d.pop(key, None)
+            g["status"] = "open"
+            g["updated_at"] = now
+        self.status = "running"
+        self.closed_reason = ""
+        self._touch(source, "goal_cycle_renewed")
+
+    def ensure_continuous_open(self, source: str = "orchestrator") -> bool:
+        """In continuous mode reopen proven goals and keep task status running."""
+        if not getattr(self, "continuous", False):
+            return False
+        with self._lock:
+            changed = False
+            met = [
+                n for n in self.nodes.values()
+                if n.get("kind") == "goal" and n.get("status") == "met"
+            ]
+            if met:
+                self._renew_met_goals_locked(utcnow(), source=source)
+                changed = True
+            if self.status != "running":
+                self.status = "running"
+                self.closed_reason = ""
+                self._touch(source, "continuous_reopened")
+                changed = True
+            return changed
+
     def prove_goal(self, goal_id: str, evidence_id: str, reason: str = "", source: str = "planner") -> bool:
         with self._lock:
             goal = self.nodes.get(goal_id)
@@ -623,8 +674,13 @@ class ExplorationGraph:
             goal["updated_at"] = now
             self._add_edge(evidence_id, goal_id, "proves", reason=str(reason)[:600])
             if self.all_goals_met():
-                self.status = "done"
-                self.closed_reason = "all_goals_proven"
+                if getattr(self, "continuous", False):
+                    # Keep digging: archive the milestone and reopen the goal
+                    # for the next cycle instead of closing the task.
+                    self._renew_met_goals_locked(now, source=source)
+                else:
+                    self.status = "done"
+                    self.closed_reason = "all_goals_proven"
             self._touch(source, "goal_proved")
             return True
 

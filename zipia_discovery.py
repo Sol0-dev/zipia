@@ -1549,7 +1549,7 @@ def build_graph_html(
     live: bool = True,
     revision: int = 0,
 ) -> str:
-    """Render the full-stack interactive graph app (API + SSE driven when live)."""
+    """Render the full-stack interactive graph app with Claude's exact shell UI/UX."""
     payload = graph_ui_payload(
         graph,
         target_url=target_url,
@@ -1570,19 +1570,22 @@ def build_graph_html(
 <title>Zipia Graph - __TARGET__</title>
 <style>
   :root {
-    --bg: #f3f6fb; --panel: #ffffff; --panel-2: #f8fafc; --ink: #0f172a;
-    --muted: #64748b; --line: #e2e8f0; --line-strong: #cbd5e1;
-    --accent: #4f46e5; --accent-2: #0ea5e9; --good: #16a34a;
-    --shadow: 0 10px 30px rgba(15, 23, 42, .08);
-    --shadow-soft: 0 2px 8px rgba(15, 23, 42, .05);
-    --radius: 16px; --radius-sm: 12px;
+    --bg: #f5f5f5; --panel: #ffffff; --panel-2: #fafafa; --ink: #0a0a0a;
+    --muted: #6b6b6b; --line: #e5e5e5; --line-strong: #cfcfcf;
+    --accent: #0a0a0a; --accent-2: #404040; --good: #0a0a0a; --on-accent: #ffffff;
+    --shadow: 0 10px 30px rgba(0, 0, 0, .08);
+    --shadow-soft: 0 2px 8px rgba(0, 0, 0, .05);
+    --radius: 14px; --radius-sm: 10px;
+    --n-goal:#7c3aed;--n-intent:#2563eb;--n-fact:#16a34a;--n-finding:#dc2626;--n-identity:#c026d3;--n-endpoint:#0284c7;--n-parameter:#65a30d;--n-response:#0891b2;--n-observation:#d97706;--n-resource:#ea580c;--n-sequence:#0d9488;--n-node:#64748b;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #0b1220; --panel: #0f172a; --panel-2: #111c31; --ink: #e2e8f0;
-      --muted: #94a3b8; --line: #1e293b; --line-strong: #334155;
-      --shadow: 0 12px 34px rgba(0, 0, 0, .38);
-      --shadow-soft: 0 2px 8px rgba(0, 0, 0, .22);
+      --bg: #0a0a0a; --panel: #111111; --panel-2: #171717; --ink: #ededed;
+      --muted: #9a9a9a; --line: #262626; --line-strong: #3a3a3a;
+      --accent: #fafafa; --accent-2: #d4d4d4; --good: #fafafa; --on-accent: #0a0a0a;
+      --shadow: 0 12px 34px rgba(0, 0, 0, .5);
+      --shadow-soft: 0 2px 8px rgba(0, 0, 0, .3);
+      --n-goal:#a78bfa;--n-intent:#60a5fa;--n-fact:#4ade80;--n-finding:#f87171;--n-identity:#e879f9;--n-endpoint:#38bdf8;--n-parameter:#a3e635;--n-response:#22d3ee;--n-observation:#fbbf24;--n-resource:#fb923c;--n-sequence:#2dd4bf;--n-node:#94a3b8;
     }
   }
   * { box-sizing: border-box; }
@@ -1590,15 +1593,15 @@ def build_graph_html(
   body { margin: 0; font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--ink); overflow: hidden; }
   button, input { font: inherit; }
   header { height: 64px; padding: 0 18px; background: var(--panel); border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 14px; position: relative; z-index: 10; }
-  .brand-mark { width: 34px; height: 34px; border-radius: 11px; background: linear-gradient(135deg, #4f46e5, #0ea5e9); color: #fff; display: grid; place-items: center; font-weight: 800; font-size: 15px; box-shadow: 0 6px 16px rgba(79, 70, 229, .28); flex: none; }
+  .brand-mark { width: 34px; height: 34px; border-radius: 11px; background: var(--accent); color: var(--on-accent); display: grid; place-items: center; font-weight: 800; font-size: 15px; flex: none; }
   .brand-text { display: flex; flex-direction: column; line-height: 1.15; }
   .brand-text strong { font-size: 15px; letter-spacing: -.01em; }
   .brand-text span { font-size: 11px; color: var(--muted); }
   .target-chip { flex: 1; min-width: 0; max-width: 520px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 999px; padding: 7px 13px; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .header-spacer { flex: 1; }
   .stat-chip, .live-chip { display: inline-flex; align-items: center; gap: 7px; border-radius: 999px; padding: 7px 12px; font-size: 12px; font-weight: 650; background: var(--panel-2); border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
-  .live-chip { color: #15803d; }
-  .live-dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 4px rgba(34, 197, 94, .14); animation: pulse 1.8s ease-in-out infinite; }
+  .live-chip { color: var(--ink); }
+  .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink); box-shadow: 0 0 0 4px color-mix(in srgb, var(--ink) 12%, transparent); animation: pulse 1.8s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: .35; } }
   .menu-btn { display: none; width: 36px; height: 36px; border: 1px solid var(--line); background: var(--panel); border-radius: 10px; cursor: pointer; color: var(--ink); align-items: center; justify-content: center; }
   .shell { height: calc(100% - 64px); display: grid; grid-template-columns: 292px minmax(0, 1fr); }
@@ -1607,7 +1610,7 @@ def build_graph_html(
   .search-wrap { position: relative; }
   .search-wrap svg { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; }
   .search { width: 100%; padding: 10px 12px 10px 34px; border-radius: 11px; border: 1px solid var(--line); background: var(--panel-2); color: var(--ink); font-size: 12.5px; outline: none; transition: border-color .15s, box-shadow .15s; }
-  .search:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(79, 70, 229, .14); }
+  .search:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
   .filter-list { display: flex; flex-direction: column; gap: 6px; }
   .filter-btn { width: 100%; display: flex; align-items: center; gap: 9px; border: 1px solid transparent; background: transparent; color: var(--ink); border-radius: 10px; padding: 8px 9px; cursor: pointer; font-size: 12.5px; text-align: left; transition: background .12s, border-color .12s, opacity .12s; }
   .filter-btn:hover { background: var(--panel-2); border-color: var(--line); }
@@ -1648,16 +1651,23 @@ def build_graph_html(
   .empty-state.show { display: flex; }
   .empty-state strong { color: var(--ink); font-size: 14px; }
   .empty-state span { font-size: 12px; }
-  .node-card { width: 100%; height: 100%; border-radius: 13px; background: var(--panel); border: 1px solid var(--line); box-shadow: 0 3px 10px rgba(15, 23, 42, .07); padding: 8px 10px 7px 14px; position: relative; overflow: hidden; cursor: pointer; transition: border-color .12s, box-shadow .12s, transform .12s; }
-  .node-card:hover { border-color: var(--line-strong); box-shadow: 0 7px 18px rgba(15, 23, 42, .11); }
-  .node-card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(79, 70, 229, .18), 0 7px 18px rgba(15, 23, 42, .12); }
-  .node-accent { position: absolute; left: 0; top: 0; bottom: 0; width: 5px; }
-  .node-head { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
-  .node-cat { font-size: 9px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
-  .node-risk { margin-left: auto; font-size: 9px; font-weight: 750; padding: 2px 6px; border-radius: 999px; background: var(--panel-2); color: var(--muted); border: 1px solid var(--line); }
-  .node-title { font-size: 11.5px; font-weight: 650; line-height: 1.3; color: var(--ink); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
-  .node-tags { display: flex; gap: 4px; margin-top: 5px; overflow: hidden; white-space: nowrap; }
-  .node-tag { font-size: 8.5px; font-weight: 650; color: var(--muted); background: var(--panel-2); border: 1px solid var(--line); border-radius: 999px; padding: 1px 5px; }
+  .node-card { --c: var(--accent); display: flex; flex-direction: column; width: 100%; height: 100%; border-radius: 13px; background: color-mix(in srgb, var(--c) 9%, var(--panel)); border: 1.5px solid color-mix(in srgb, var(--c) 45%, var(--line)); box-shadow: 0 3px 10px rgba(0, 0, 0, .06); padding: 9px 11px 8px 16px; position: relative; overflow: hidden; cursor: pointer; transition: border-color .12s, box-shadow .12s, transform .12s, background-color .12s; }
+  .node-card:hover { border-color: var(--c); background: color-mix(in srgb, var(--c) 14%, var(--panel)); box-shadow: 0 9px 20px rgba(0, 0, 0, .12); transform: translateY(-2px); }
+  .node-card:active { transform: translateY(0); }
+  .node-card:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent), 0 9px 20px rgba(0, 0, 0, .12); }
+  .node-card.selected { border-color: var(--c); background: color-mix(in srgb, var(--c) 18%, var(--panel)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--c) 35%, transparent), 0 9px 20px rgba(0, 0, 0, .14); }
+  .node-accent { position: absolute; left: 0; top: 0; bottom: 0; width: 7px; border-radius: 13px 0 0 13px; }
+  .node-head { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; flex: none; }
+  .node-head .dot { width: 9px; height: 9px; }
+  .node-cat { font-size: 9.5px; font-weight: 800; letter-spacing: .09em; text-transform: uppercase; color: var(--c); }
+  .node-risk { margin-left: auto; font-size: 9px; font-weight: 750; padding: 2px 7px; border-radius: 999px; background: var(--panel-2); color: var(--muted); border: 1px solid var(--line); white-space: nowrap; }
+  .node-risk.risk-low { color: var(--muted); background: var(--panel-2); border-color: var(--line); }
+  .node-risk.risk-med { color: var(--ink); background: var(--panel); border-color: var(--ink); }
+  .node-risk.risk-high { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
+  .node-title { font-size: 11.75px; font-weight: 650; line-height: 1.4; color: var(--ink); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; flex: 1 1 auto; min-height: 0; }
+  .node-tags { display: flex; gap: 5px; margin-top: auto; padding-top: 6px; flex: none; min-height: 22px; overflow: hidden; white-space: nowrap; align-items: center; }
+  .node-tag { font-size: 9.5px; font-weight: 650; color: var(--ink); background: color-mix(in srgb, var(--c) 14%, var(--panel)); border: 1px solid color-mix(in srgb, var(--c) 35%, var(--line)); border-radius: 999px; padding: 2px 8px; flex: none; line-height: 1.3; }
+  .node-tag-more { font-size: 9.5px; font-weight: 700; color: var(--muted); flex: none; }
   .edge-path { fill: none; stroke-width: 1.8; opacity: .62; transition: opacity .12s, stroke-width .12s; }
   .edge-group:hover .edge-path { opacity: 1; stroke-width: 2.6; }
   .edge-label { font-size: 8.5px; fill: var(--muted); paint-order: stroke; stroke: var(--bg); stroke-width: 3.5px; stroke-linejoin: round; opacity: 0; transition: opacity .12s; pointer-events: none; }
@@ -1681,9 +1691,9 @@ def build_graph_html(
   .data-table th, .data-table td { text-align: left; padding: 9px 11px; border-bottom: 1px solid var(--line); vertical-align: top; }
   .data-table th { background: var(--panel-2); color: var(--muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; }
   .sev { font-weight: 750; font-size: 10px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line); }
-  .sev.critical, .sev.high { color: #b91c1c; background: #fee2e2; border-color: #fecaca; }
-  .sev.medium { color: #b45309; background: #fef3c7; border-color: #fde68a; }
-  .sev.low, .sev.info { color: #0369a1; background: #e0f2fe; border-color: #bae6fd; }
+  .sev.critical, .sev.high { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
+  .sev.medium { color: var(--ink); background: var(--panel); border-color: var(--ink); }
+  .sev.low, .sev.info { color: var(--muted); background: var(--panel-2); border-color: var(--line); }
   .activity-item { display: flex; gap: 10px; padding: 9px 12px; border-bottom: 1px solid var(--line); font-size: 12px; background: var(--panel); }
   .activity-item .when { color: var(--muted); min-width: 76px; font-variant-numeric: tabular-nums; }
   .activity-item .kind { font-size: 10px; text-transform: uppercase; color: var(--accent); min-width: 70px; font-weight: 700; }
@@ -1692,7 +1702,7 @@ def build_graph_html(
     .shell { grid-template-columns: minmax(0, 1fr); }
     aside { position: absolute; left: 0; top: 64px; bottom: 0; width: min(300px, 86vw); transform: translateX(-105%); transition: transform .2s ease; box-shadow: var(--shadow); }
     aside.open { transform: translateX(0); }
-    .scrim.show { display: block; position: fixed; inset: 64px 0 0; background: rgba(15, 23, 42, .28); z-index: 7; }
+    .scrim.show { display: block; position: fixed; inset: 64px 0 0; background: rgba(0, 0, 0, .35); z-index: 7; }
     .menu-btn { display: inline-flex; }
     .target-chip { display: none; }
     .stat-chip { display: none; }
@@ -1793,18 +1803,15 @@ def build_graph_html(
 (function(){
   const initial = JSON.parse(document.getElementById('graph-data').textContent || '{}');
   const TYPE_COLORS = {
-    goal: '#7c3aed', intent: '#2563eb', fact: '#16a34a', finding: '#dc2626',
-    endpoint: '#2563eb', parameter: '#16a34a', identity: '#7c3aed',
-    response: '#0891b2', observation: '#d97706', resource: '#ea580c',
-    sequence: '#0d9488', node: '#64748b'
+    goal: 'var(--n-goal)', intent: 'var(--n-intent)', fact: 'var(--n-fact)', finding: 'var(--n-finding)', identity: 'var(--n-identity)', endpoint: 'var(--n-endpoint)', parameter: 'var(--n-parameter)', response: 'var(--n-response)', observation: 'var(--n-observation)', resource: 'var(--n-resource)', sequence: 'var(--n-sequence)', node: 'var(--n-node)'
   };
   const EDGE_COLORS = {
-    spawns: '#7c3aed', derived_from: '#0891b2', yields: '#16a34a', proves: '#dc2626',
-    injects_into: '#16a34a', can_request: '#7c3aed', baseline_response: '#94a3b8',
-    fuzzed_with: '#0891b2', reveals_resource: '#ea580c', confirmed_finding: '#dc2626',
-    observed_feedback: '#d97706', probe: '#0d9488'
+    spawns: '#525252', derived_from: '#8a8a8a', yields: '#6b6b6b', proves: '#262626',
+    injects_into: '#6b6b6b', can_request: '#525252', baseline_response: '#a3a3a3',
+    fuzzed_with: '#8a8a8a', reveals_resource: '#737373', confirmed_finding: '#262626',
+    observed_feedback: '#7a7a7a', probe: '#999999'
   };
-  const NODE_W = 248, NODE_H = 78, GAP_X = 116, GAP_Y = 28;
+  const NODE_W = 260, NODE_H = 104, GAP_X = 116, GAP_Y = 30;
   const state = {
     data: initial, hidden: new Set(), search: '', selected: null,
     transform: {x: 60, y: 80, k: 1}, dragging: false, dragStart: null, fitted: false
@@ -1824,10 +1831,15 @@ def build_graph_html(
   function edgeColor(t){
     const low = String(t || '');
     if (EDGE_COLORS[low]) return EDGE_COLORS[low];
-    if (low.includes('hypothesis') || low.includes('shared') || low.includes('producer')) return '#a855f7';
-    return '#94a3b8';
+    if (low.includes('hypothesis') || low.includes('shared') || low.includes('producer')) return '#7a7a7a';
+    return '#999999';
   }
   function isDashed(t){ const low = String(t || ''); return low.includes('hypothesis') || low.includes('shared') || low.includes('producer'); }
+  function riskClass(score){
+    if (score >= 7) return 'risk-high';
+    if (score >= 4) return 'risk-med';
+    return 'risk-low';
+  }
   function visibleSet(){
     const q = state.search.trim().toLowerCase();
     const ids = new Set();
@@ -1890,14 +1902,14 @@ def build_graph_html(
   }
   function uniqueEdgeColors(){
     const colors = new Set(Object.values(EDGE_COLORS));
-    colors.add('#a855f7'); colors.add('#94a3b8');
+    colors.add('#7a7a7a'); colors.add('#999999');
     for (const e of state.data.edges || []) colors.add(edgeColor(e.type));
     return [...colors];
   }
   function renderDefs(){
     lastEdgeColors = uniqueEdgeColors();
     defsEl.innerHTML = lastEdgeColors.map((c, i) =>
-      `<marker id="arrow-${i}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="${c}"/></marker>`
+      `<marker id="arrow-${i}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" style="fill:${c}"/></marker>`
     ).join('');
   }
   function arrowFor(color){
@@ -1940,9 +1952,14 @@ def build_graph_html(
       const color = typeColor(n.type);
       const selected = state.selected === n.id ? ' selected' : '';
       const risk = n.extra && n.extra.risk_score != null ? Number(n.extra.risk_score) : null;
-      const tags = (n.risk_tags || []).slice(0, 2).map(t => `<span class="node-tag">${esc(t)}</span>`).join('');
-      const riskHtml = risk ? `<span class="node-risk">R ${esc(risk)}</span>` : '';
-      nodeParts.push(`<g class="node-group${hidden ? ' hidden' : ''}${dim ? ' dimmed' : ''}" data-id="${esc(n.id)}" transform="translate(${p.x},${p.y})"><foreignObject x="0" y="0" width="${NODE_W}" height="${NODE_H}"><div xmlns="http://www.w3.org/1999/xhtml" class="node-card${selected}"><span class="node-accent" style="background:${color}"></span><div class="node-head"><span class="dot" style="background:${color}"></span><span class="node-cat">${esc(short(n.type, 16))}</span>${riskHtml}</div><div class="node-title" title="${esc(n.label)}">${esc(n.label)}</div><div class="node-tags">${tags}</div></div></foreignObject></g>`);
+      const allTags = n.risk_tags || [];
+      const shownTags = allTags.slice(0, 3);
+      const extraCount = allTags.length - shownTags.length;
+      const tags = shownTags.map(t => `<span class="node-tag">${esc(t)}</span>`).join('')
+        + (extraCount > 0 ? `<span class="node-tag-more">+${extraCount}</span>` : '');
+      const riskHtml = risk != null && !Number.isNaN(risk) ? `<span class="node-risk ${riskClass(risk)}">Risk ${esc(risk)}</span>` : '';
+      const ariaLabel = `${n.type || 'node'}: ${n.label || n.id}`;
+      nodeParts.push(`<g class="node-group${hidden ? ' hidden' : ''}${dim ? ' dimmed' : ''}" data-id="${esc(n.id)}" transform="translate(${p.x},${p.y})"><foreignObject x="0" y="0" width="${NODE_W}" height="${NODE_H}"><div xmlns="http://www.w3.org/1999/xhtml" class="node-card${selected}" style="--c:${color}" role="button" tabindex="0" aria-pressed="${state.selected === n.id}" aria-label="${esc(ariaLabel)}"><span class="node-accent" style="background:${color}"></span><div class="node-head"><span class="dot" style="background:${color}"></span><span class="node-cat">${esc(short(n.type, 16))}</span>${riskHtml}</div><div class="node-title" title="${esc(n.label)}">${esc(n.label)}</div><div class="node-tags">${tags}</div></div></foreignObject></g>`);
     }
     nodesEl.innerHTML = nodeParts.join('');
     emptyEl.classList.toggle('show', nodes.length === 0);
@@ -1979,9 +1996,9 @@ def build_graph_html(
     const mini = nodes.map(n => {
       const p = layout.pos[n.id]; if (!p) return '';
       if (state.hidden.has(n.type)) return '';
-      return `<rect x="${ox + p.x * k}" y="${oy + p.y * k}" width="${Math.max(2, NODE_W * k)}" height="${Math.max(2, NODE_H * k)}" rx="1.5" fill="${typeColor(n.type)}" opacity=".72"/>`;
+      return `<rect x="${ox + p.x * k}" y="${oy + p.y * k}" width="${Math.max(2, NODE_W * k)}" height="${Math.max(2, NODE_H * k)}" rx="1.5" style="fill:${typeColor(n.type)}" opacity=".75"/>`;
     }).join('');
-    const vp = `<rect id="mini-view" x="0" y="0" width="0" height="0" fill="none" stroke="#4f46e5" stroke-width="2" rx="3"/>`;
+    const vp = `<rect id="mini-view" x="0" y="0" width="0" height="0" fill="none" style="stroke:var(--ink)" stroke-width="2" rx="3"/>`;
     minimap.innerHTML = `<rect x="0" y="0" width="200" height="120" fill="transparent"/>${mini}${vp}`;
     minimap.onclick = ev => {
       const r = minimap.getBoundingClientRect();
@@ -2047,6 +2064,13 @@ def build_graph_html(
   nodesEl.addEventListener('click', ev => {
     const g = ev.target.closest('.node-group');
     if (g) selectNode(g.getAttribute('data-id'));
+  });
+  nodesEl.addEventListener('keydown', ev => {
+    if (ev.key !== 'Enter' && ev.key !== ' ') return;
+    const g = ev.target.closest('.node-group');
+    if (!g) return;
+    ev.preventDefault();
+    selectNode(g.getAttribute('data-id'));
   });
   svg.addEventListener('wheel', ev => {
     ev.preventDefault();
@@ -2194,14 +2218,14 @@ def build_graph_html(
 
 def start_graph_server(
     output_dir: str,
-    host: str = "127.0.0.1",
+    host: str = "0.0.0.0",
     port: int = 0,
     *,
     target_url: str = "",
     version: str = "",
     graph: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Run a full-stack live graph server on localhost.
+    """Run a full-stack live graph server bound to 0.0.0.0 (all interfaces).
 
     Backend API:
       GET /graph.html          full-stack interactive app
@@ -2480,7 +2504,7 @@ def start_graph_server(
         "thread": thread,
         "host": host,
         "port": actual_port,
-        "url": f"http://{host}:{actual_port}/graph.html",
+        "url": f"http://{'127.0.0.1' if host in ('0.0.0.0', '::', '') else host}:{actual_port}/graph.html",
         "publish": publish,
         "activity": activity,
         "state": state,

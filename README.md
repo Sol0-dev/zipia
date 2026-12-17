@@ -178,7 +178,9 @@ Core options only; everything else is automatic with sensible defaults.
 -q, --silent           Quiet progress (verbose colorful output is default)
 ```
 
-Task mode adds `--goal`, `--workers`, `--task-timeout`, and `--no-retest`.
+Task mode adds `--goal`, `--workers`, `--task-timeout`, `--once`, and `--no-retest`.
+
+By default `zipia task` runs **continuously** — it keeps digging after goals are proven (proofs are recorded as milestones and the goal renews) until you press **Ctrl+C**. On interrupt it stops gracefully, retests findings, and writes the report. Use `--once` to stop when goals are proven, or `--task-timeout SEC` if you want an explicit wall-clock limit.
 
 ## Utility commands
 

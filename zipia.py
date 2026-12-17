@@ -9469,6 +9469,8 @@ def run_task_command(args: argparse.Namespace) -> int:
         print(f":: Goal   : {args.goal}", file=sys.stderr)
         print(f":: Target : {tmpl.method} {tmpl.url}", file=sys.stderr)
         print(f":: Team   : planner + up to {args.workers} concurrent single-intent worker(s), debounce={args.planner_debounce}s", file=sys.stderr)
+        if not getattr(args, "once", False):
+            print(":: Mode   : continuous — keeps digging until Ctrl+C (stops and writes report on interrupt)", file=sys.stderr)
     brain = Brain(
         model=args.model,
         timeout=args.brain_timeout,
@@ -9501,6 +9503,12 @@ def run_task_command(args: argparse.Namespace) -> int:
         target=tmpl.url,
     )
     engine = ZipiaTaskEngine(args, tmpl, primary, secondary, base_cookie, brain, args.output)
+    continuous = not bool(getattr(args, "once", False))
+    raw_task_timeout = getattr(args, "task_timeout", None)
+    if raw_task_timeout is None:
+        timeout_sec = 0.0 if continuous else 300.0
+    else:
+        timeout_sec = float(raw_task_timeout or 0.0)
     config = TaskConfig(
         goal=str(task_goal),
         target_url=tmpl.url,
@@ -9509,10 +9517,11 @@ def run_task_command(args: argparse.Namespace) -> int:
         company=company,
         company_dir=company_dir,
         max_workers=max(1, int(args.workers or 1)),
-        max_planner_rounds=max(1, int(args.max_planner_rounds or 8)),
+        max_planner_rounds=0 if continuous else max(1, int(args.max_planner_rounds or 8)),
         max_intents_per_round=max(1, int(args.max_intents or 4)),
         max_idle_wakes=max(1, int(args.max_idle_wakes or 2)),
-        timeout_sec=float(args.task_timeout or 300),
+        timeout_sec=timeout_sec,
+        continuous=continuous,
         planner_debounce=max(0.0, float(args.planner_debounce or 0.25)),
         worker_grace_sec=max(0.0, float(getattr(args, "worker_grace", 5.0) or 5.0)),
         retest=not bool(getattr(args, "no_retest", False)),
@@ -9649,6 +9658,8 @@ def run_task_command(args: argparse.Namespace) -> int:
     status = summary.get("status")
     if status == "done":
         return 0
+    if status == "interrupted":
+        return 130
     if status == "timeout":
         return 3
     return 4
@@ -10342,7 +10353,8 @@ Key options:
   -u, --url URL          Target URL (with or without FUZZ)
   --goal "..."           What to prove; may name endpoints/params/URL params/headers/users (saved to default task)
   --workers N            Concurrent workers (default 3)
-  --task-timeout SEC     Wall-clock timeout (default 300)
+  --task-timeout SEC     Optional wall-clock timeout (default: unlimited until Ctrl+C)
+  --once                 Stop after goals are proven instead of running continuously
   --no-retest            Skip retester pass
   --user/--user2, --cookie/--user2-cookie, --bearer/--user2-bearer   Identities
   --free / --model NAME  Use a free model or pick one
@@ -10350,6 +10362,7 @@ Key options:
   -q, --silent           Quiet output (verbose color is default)
 
 Good to know:
+  - Continuous mode keeps digging (goal proofs renew as milestones) until Ctrl+C; on interrupt it stops and writes the report.
   - Planner wakes on graph changes; workers claim one intent each and write results back.
   - Findings bind request/response evidence and retest later; reports + graphs are saved.
   - Live graph auto-starts on a free port: :: Graph : live at http://127.0.0.1:<port>/graph.html
@@ -10649,7 +10662,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     add_scan_options(task_p, require_goal=True)
     add_auth_options(task_p)
     task_p.add_argument("--workers", type=int, default=3, help="max concurrent single-intent workers (default: 3)")
-    task_p.add_argument("--task-timeout", type=float, default=300.0, help="wall-clock task timeout seconds (default: 300)")
+    task_p.add_argument(
+        "--task-timeout",
+        type=float,
+        default=None,
+        help="optional wall-clock timeout seconds (default: unlimited continuous run until Ctrl+C)",
+    )
+    task_p.add_argument(
+        "--once",
+        "--stop-when-proven",
+        dest="once",
+        action="store_true",
+        help="stop after goals are proven instead of running continuously until Ctrl+C",
+    )
     task_p.add_argument("--no-retest", action="store_true", help="skip retester agent pass on verified findings")
     task_p.set_defaults(
         max_planner_rounds=8,

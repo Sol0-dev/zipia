@@ -17,6 +17,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
 
 import requests
 
@@ -105,6 +106,19 @@ VERSION_META = {
             "New short metrics: endpoint/parameter coverage, map completeness, cross-endpoint chain depth, multi-parameter findings, time-to-map vs pairwise time",
         ],
     },
+    "v7": {
+        "label": "Event-Driven Planner, Workers & Dual Graphs",
+        "description": "Adds an event-driven planner (sole intent generator with a persistent per-task todolist) that dispatches 0..N intents into a frontier queue; concurrent single-intent workers claim one intent each, execute Zipia, write back facts/assets/findings and per-step activity, then stop. Dual graphs (shared per-company asset graph root_domain->subdomain->service->app->endpoint and per-task exploration graph goal->intent->fact->finding with spawns/derived_from/yields/proves edges) plus anchors for asset test coverage; findings bind request/response evidence, mark verification/POE, and are retested later (Still reproducible / Fixed / Cannot confirm).",
+        "changes": [
+            "CLI: zipia task --goal ... runs event-driven planner + concurrent workers; planner wakes on debounced graph changes and is the sole intent generator",
+            "Per-task todolist persists multi-step attack chains across planner wake-ups; goal closure happens only via prove_goal with verified evidence-bound findings/observed facts",
+            "Dual graphs: shared per-company asset graph (root_domain->subdomain->service->app->endpoint) and per-task exploration graph (goal->intent->fact->finding via spawns/derived_from/yields/proves)",
+            "Anchors connect exploration nodes to assets for asset test coverage (URLs, endpoints, URL parameters, parameters, custom headers)",
+            "Workers claim exactly one intent, run Zipia map/ffuf/enrich/brain, search each other's per-step activity traces, write results back and stop; multiple workers run concurrently",
+            "Findings workflow: bind request/response evidence -> verification/POE -> retester agent re-runs later (Still reproducible / Fixed / Cannot confirm) -> reports/exports",
+            "Goal-directed testing via --goal for endpoints, URL/form/JSON/path parameters, custom headers/cookies, multiple users (cookies/bearer/accounts) and multi-parameter probes",
+        ],
+    },
 }
 
 
@@ -164,11 +178,26 @@ def scenario_commands(version: str, run_dir: str) -> Dict[str, Dict[str, Any]]:
     py = sys.executable
     search_url = BASE + "/rest/products/search?q=FUZZ"
     basket_url = BASE + "/rest/basket/FUZZ"
-    search_cmd = [
-        py, ZIPIA_CLI, "fuzz", "-u", search_url,
-        "--rounds", "2", "--count", "8", "--max-analyze-hits", "8", "--threads", "10",
-        "--output", os.path.join(run_dir, "search", "run"),
-    ]
+    if version == "v7":
+        # Full-stack CLI benchmark through the new event-driven planner/worker mode.
+        # Strict black-box goal: no vulnerability class, payload hint, tag, or expected answer.
+        search_cmd = [
+            py, ZIPIA_CLI, "task",
+            "-u", search_url,
+            "--goal", "Map the target surface first, then identify and exploit security vulnerabilities in the provided target URL, verify each finding with bound request/response evidence, and prove the goal when verified evidence closes it.",
+            "--workers", "2", "--max-planner-rounds", "4", "--max-intents", "4",
+            "--count", "8", "--max-analyze-hits", "8", "--threads", "10",
+            "--task-timeout", "360", "--planner-debounce", "0.25",
+            "--company", f"bench-{version}",
+            "--company-dir", os.path.join(run_dir, "search", "company"),
+            "--output", os.path.join(run_dir, "search", "run"),
+        ]
+    else:
+        search_cmd = [
+            py, ZIPIA_CLI, "fuzz", "-u", search_url,
+            "--rounds", "2", "--count", "8", "--max-analyze-hits", "8", "--threads", "10",
+            "--output", os.path.join(run_dir, "search", "run"),
+        ]
     auth_cmd = [
         py, ZIPIA_CLI, "auth", "-u", search_url,
         "--user", ADMIN[0], "--password", ADMIN[1],
@@ -302,6 +331,8 @@ def collect_plans(run_dir: str) -> List[Dict[str, Any]]:
         files.extend(glob.glob(pat))
     # Include authz plan files saved by run_ffuf_once (plan_authz_*.json) too.
     files.extend(glob.glob(os.path.join(run_dir, "plans", "plan_authz*.json")))
+    # v7 event-driven workers write per-intent plans under workers/<worker>/<intent>/plans/.
+    files.extend(glob.glob(os.path.join(run_dir, "**", "plans", "plan_*.json"), recursive=True))
     for path in sorted(set(files)):
         try:
             data = json.load(open(path, "r", encoding="utf-8"))
@@ -395,6 +426,7 @@ def score_report(run_dir: Optional[str], report: Optional[Dict[str, Any]], findi
 def analyze_search(meta: Dict[str, Any], run_dir: Optional[str], report: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not report or not run_dir:
         return {"ok": False, "error": "no report", "rc": meta.get("rc")}
+    is_task_report = bool(report.get("agent_graph"))
     findings = report.get("findings") or []
     tp, fp, details = classify_findings("search", findings)
     plans_meta = collect_plans(run_dir)
@@ -429,18 +461,23 @@ def analyze_search(meta: Dict[str, Any], run_dir: Optional[str], report: Optiona
     for rd in rounds_data:
         if rd.get("derived_from_analysis_round"):
             linked += 1
-    if linked == 0 and len(analyses) >= 1:
-        # Old report didn't store derived_from_analysis_round; compare round2 plan with analysis round1 next_payloads.
-        p1 = sorted(glob.glob(os.path.join(run_dir, "plan_round2.json")) + glob.glob(os.path.join(run_dir, "plans", "plan_round2.json")))
-        if p1:
-            try:
-                plan2 = {x["payload"] for x in json.load(open(p1[0]))}
-                next1 = {x["payload"] for x in analyses.get(1, {}).get("next_payloads", [])}
-                if plan2 & next1:
-                    linked = 1
-            except Exception:
-                pass
-    chain_complete = bool(len(rounds_data) >= 2 and len(analyses) >= 2 and (analyses.get(2, {}).get("summary") or analyses.get(2, {}).get("next_payloads")))
+    if is_task_report:
+        chain = report.get("chaining") or {}
+        linked = max(linked, int(chain.get("adaptive_rounds_linked") or 0))
+        chain_complete = bool(report.get("task_status") == "done" and (chain.get("stages_completed") or []))
+    else:
+        if linked == 0 and len(analyses) >= 1:
+            # Old report didn't store derived_from_analysis_round; compare round2 plan with analysis round1 next_payloads.
+            p1 = sorted(glob.glob(os.path.join(run_dir, "plan_round2.json")) + glob.glob(os.path.join(run_dir, "plans", "plan_round2.json")))
+            if p1:
+                try:
+                    plan2 = {x["payload"] for x in json.load(open(p1[0]))}
+                    next1 = {x["payload"] for x in analyses.get(1, {}).get("next_payloads", [])}
+                    if plan2 & next1:
+                        linked = 1
+                except Exception:
+                    pass
+        chain_complete = bool(len(rounds_data) >= 2 and len(analyses) >= 2 and (analyses.get(2, {}).get("summary") or analyses.get(2, {}).get("next_payloads")))
     chaining_score = round((50.0 if linked > 0 else 0.0) + (50.0 if chain_complete else 0.0), 1)
     tokens = int(usage.get("total_tokens") or 0)
     wall = float(meta.get("wall_seconds") or report.get("elapsed_seconds") or 0.0)
@@ -455,7 +492,7 @@ def analyze_search(meta: Dict[str, Any], run_dir: Optional[str], report: Optiona
     rep = score_report(run_dir, report, findings)
     conv = report.get("coverage") or {}
     categories_count = conv.get("categories_count") if conv else None
-    if categories_count is None:
+    if is_task_report or categories_count is None:
         categories_count = creative["categories_count"]
     ctx = report.get("context_budget") or {}
     context_overflow = bool(ctx and ctx.get("observed_max_prompt_chars", 0) > ctx.get("max_prompt_chars", 10**9))
@@ -465,9 +502,48 @@ def analyze_search(meta: Dict[str, Any], run_dir: Optional[str], report: Optiona
     sg = report.get("state_graph") or {}
     sg_sum = sg.get("summary") if isinstance(sg, dict) else {}
     reas = report.get("reasoning") or {}
-    mapping = report.get("mapping") or {}
     surface_map = report.get("surface_map") or {}
+    mapping = dict(report.get("mapping") or {})
+    target_url = str(report.get("target") or "")
+    if not mapping:
+        qparams = parse_qs(urlparse(target_url).query, keep_blank_values=True)
+        fuzz_in_url = "FUZZ" in target_url
+        legacy_params = max(1, len(qparams)) if target_url else 0
+        legacy_endpoints = (sg_sum.get("endpoints") if isinstance(sg_sum, dict) else None) or (1 if target_url else 0)
+        mapping = {
+            "urls_mapped": 1 if target_url else 0,
+            "urls_tested": 1 if target_url else 0,
+            "endpoints_mapped": legacy_endpoints,
+            "url_parameters_mapped": len(qparams) or (1 if fuzz_in_url else 0),
+            "parameters_mapped": legacy_params,
+            "custom_headers_mapped": 0,
+            "endpoints_tested": legacy_endpoints if target_url else 0,
+            "url_parameters_tested": len(qparams) or (1 if fuzz_in_url else 0),
+            "parameters_tested": legacy_params,
+            "endpoint_coverage": 1.0 if target_url else 0.0,
+            "parameter_coverage": 1.0 if target_url else 0.0,
+            "paired": 0,
+            "pairwise_probes_executed": 0,
+            "cross_endpoint_chain_depth": (sg_sum.get("chain_depth") if isinstance(sg_sum, dict) else None) or 0,
+            "multi_endpoint_chains": (sg_sum.get("multi_endpoint_chains") if isinstance(sg_sum, dict) else None) or 0,
+            "mapped_chain_depth": (sg_sum.get("mapped_chain_depth") if isinstance(sg_sum, dict) else None) or 1,
+            "coverage_source": "legacy-derived",
+        }
+    else:
+        mapping.setdefault("coverage_source", "reported")
+        if mapping.get("urls_tested") is None:
+            mapping["urls_tested"] = mapping.get("endpoints_tested", 0) if mapping.get("urls_mapped") else 0
+        if mapping.get("url_parameters_mapped") is None:
+            mapping["url_parameters_mapped"] = mapping.get("parameters_mapped", 0)
+        if mapping.get("url_parameters_tested") is None:
+            mapping["url_parameters_tested"] = mapping.get("url_parameters_mapped", 0) if mapping.get("parameters_tested") else 0
+        if mapping.get("multi_endpoint_chains") is None:
+            mapping["multi_endpoint_chains"] = 0
+        if mapping.get("mapped_chain_depth") is None:
+            mapping["mapped_chain_depth"] = (sg_sum.get("mapped_chain_depth") if isinstance(sg_sum, dict) else None) or mapping.get("cross_endpoint_chain_depth") or 1
     extra_caps = (((report.get("coverage") or {}).get("capabilities") or {})) if report else {}
+    agent_graph = report.get("agent_graph") or {}
+    agent_caps = agent_graph.get("capabilities") if isinstance(agent_graph, dict) else {}
     discovery = {
         "novelty_enabled": bool(nov.get("enabled", bool(nov))),
         "novelty_mean": nov.get("mean_score"),
@@ -501,7 +577,14 @@ def analyze_search(meta: Dict[str, Any], run_dir: Optional[str], report: Optiona
             "surface_mapping": bool(extra_caps.get("surface_mapping")),
             "risk_ranked_mapping": bool(extra_caps.get("risk_ranked_mapping")),
             "pairwise_multi_parameter_testing": bool(extra_caps.get("pairwise_multi_parameter_testing")),
+            "event_driven_planner": bool(extra_caps.get("event_driven_planner")),
+            "concurrent_single_intent_workers": bool(extra_caps.get("concurrent_single_intent_workers")),
+            "dual_graphs_asset_exploration": bool(extra_caps.get("dual_graphs_asset_exploration") or extra_caps.get("dual_graph_asset_exploration")),
+            "asset_coverage_anchors": bool(extra_caps.get("asset_coverage_anchors")),
+            "findings_evidence_binding": bool(extra_caps.get("findings_workflow_evidence_binding")),
+            "retester_agent": bool(extra_caps.get("retester_agent")),
         },
+        "agent_orchestration": bool(is_task_report),
     }
     return {
         "ok": meta.get("rc") == 0,
@@ -545,11 +628,35 @@ def analyze_search(meta: Dict[str, Any], run_dir: Optional[str], report: Optiona
         "context_budget": ctx,
         "context_overflow": context_overflow,
         "errors": report.get("errors") or [],
-        "organized_artifacts": all(os.path.isdir(os.path.join(run_dir, d)) for d in ("auth", "plans", "raw", "hits", "brain", "findings")),
+        "organized_artifacts": (
+            all(os.path.isdir(os.path.join(run_dir, d)) for d in ("auth", "plans", "raw", "hits", "brain", "findings"))
+            if not is_task_report
+            else all(os.path.isdir(os.path.join(run_dir, d)) for d in ("agent", "findings", "traces"))
+        ),
         "wordlists": report.get("wordlists") or {},
         "seclists_added": int(((report.get("wordlists") or {}).get("seclists") or {}).get("added") or 0),
         "custom_wordlists_loaded": int(((report.get("wordlists") or {}).get("custom") or {}).get("entries") or 0),
         "discovery": discovery,
+        "coverage_detail": mapping,
+        "surface_map_metrics": {
+            "urls_mapped": mapping.get("urls_mapped", 0),
+            "urls_tested": mapping.get("urls_tested", 0),
+            "endpoints_mapped": mapping.get("endpoints_mapped", 0),
+            "endpoints_tested": mapping.get("endpoints_tested", 0),
+            "url_parameters_mapped": mapping.get("url_parameters_mapped", 0),
+            "url_parameters_tested": mapping.get("url_parameters_tested", 0),
+            "parameters_mapped": mapping.get("parameters_mapped", 0),
+            "parameters_tested": mapping.get("parameters_tested", 0),
+            "custom_headers_mapped": mapping.get("custom_headers_mapped", 0),
+            "asset_test_coverage_pct": mapping.get("asset_test_coverage_pct"),
+            "pairwise_probes_executed": mapping.get("pairwise_probes_executed", 0),
+            "endpoint_coverage": mapping.get("endpoint_coverage"),
+            "parameter_coverage": mapping.get("parameter_coverage"),
+            "cross_endpoint_chain_depth": mapping.get("cross_endpoint_chain_depth"),
+            "multi_endpoint_chains": mapping.get("multi_endpoint_chains", 0),
+            "mapped_chain_depth": mapping.get("mapped_chain_depth"),
+            "coverage_source": mapping.get("coverage_source"),
+        },
         "findings": findings,
     }
 
@@ -675,6 +782,7 @@ def build_version_metrics(version: str, results: Dict[str, Any]) -> Dict[str, An
     silent = results["silent"]
     help_features = analyze_help_features(version)
     custom_provider = help_features.get("custom_provider_support", False)
+    disc_caps = (search.get("discovery") or {}).get("capabilities") or {}
     caps = {
         "ffuf_input_cmd_integration": bool(search.get("ok") and search.get("payloads_tested", 0) > 0),
         "ai_payload_generation": bool(search.get("categories_count", 0) > 0),
@@ -692,6 +800,11 @@ def build_version_metrics(version: str, results: Dict[str, Any]) -> Dict[str, An
         "seclists_wordlists": bool(search.get("seclists_added", 0) > 0),
         "custom_wordlists_supported": bool(help_features.get("custom_wordlists_supported")),
         "ssrf_interactsh_supported": bool(help_features.get("ssrf_interactsh_supported")),
+        "event_driven_planner": bool(disc_caps.get("event_driven_planner")),
+        "concurrent_single_intent_workers": bool(disc_caps.get("concurrent_single_intent_workers")),
+        "dual_graphs_asset_exploration": bool(disc_caps.get("dual_graphs_asset_exploration")),
+        "asset_coverage_anchors": bool(disc_caps.get("asset_coverage_anchors")),
+        "findings_evidence_retest": bool(disc_caps.get("findings_evidence_binding") and disc_caps.get("retester_agent")),
     }
     caps_passed = sum(1 for v in caps.values() if v)
     caps_total = len(caps)
@@ -789,10 +902,145 @@ def build_version_metrics(version: str, results: Dict[str, Any]) -> Dict[str, An
             "state_graph_sequences": (search.get("discovery") or {}).get("state_graph_sequences"),
             "oracle_checks": (search.get("discovery") or {}).get("oracle_checks"),
             "oracle_confirmed": (search.get("discovery") or {}).get("oracle_confirmed"),
+            **{
+                "urls_mapped": (search.get("surface_map_metrics") or {}).get("urls_mapped", 0),
+                "urls_tested": (search.get("surface_map_metrics") or {}).get("urls_tested", 0),
+                "endpoints_mapped": (search.get("surface_map_metrics") or {}).get("endpoints_mapped", 0),
+                "endpoints_tested": (search.get("surface_map_metrics") or {}).get("endpoints_tested", 0),
+                "url_parameters_mapped": (search.get("surface_map_metrics") or {}).get("url_parameters_mapped", 0),
+                "url_parameters_tested": (search.get("surface_map_metrics") or {}).get("url_parameters_tested", 0),
+                "parameters_mapped": (search.get("surface_map_metrics") or {}).get("parameters_mapped", 0),
+                "parameters_tested": (search.get("surface_map_metrics") or {}).get("parameters_tested", 0),
+                "custom_headers_mapped": (search.get("surface_map_metrics") or {}).get("custom_headers_mapped", 0),
+                "asset_test_coverage_pct": (search.get("surface_map_metrics") or {}).get("asset_test_coverage_pct"),
+                "pairwise_probes_executed": (search.get("surface_map_metrics") or {}).get("pairwise_probes_executed", 0),
+                "endpoint_coverage": (search.get("surface_map_metrics") or {}).get("endpoint_coverage"),
+                "parameter_coverage": (search.get("surface_map_metrics") or {}).get("parameter_coverage"),
+                "multi_endpoint_chain_depth": (search.get("surface_map_metrics") or {}).get("cross_endpoint_chain_depth"),
+                "multi_endpoint_chains": (search.get("surface_map_metrics") or {}).get("multi_endpoint_chains", 0),
+                "mapped_chain_depth": (search.get("surface_map_metrics") or {}).get("mapped_chain_depth"),
+                "coverage_source": (search.get("surface_map_metrics") or {}).get("coverage_source"),
+            },
+            "true_positives_total": int(search.get("true_positives") or 0) + int(authz.get("true_positives") or 0),
+            "authz_true_positives": int(authz.get("true_positives") or 0),
+            "search_true_positives": int(search.get("true_positives") or 0),
+            "agent_orchestration": bool((search.get("discovery") or {}).get("agent_orchestration")),
         },
         "discovery": search.get("discovery") or {},
         "findings": search.get("findings") or [],
     }
+
+
+def _derive_coverage_from_report(version: str) -> Dict[str, Any]:
+    """Backfill honest coverage metrics for older versions from saved artifacts."""
+    report_path = os.path.join(RUNS, version, "search", "run", "report.json")
+    target_url = BASE + "/rest/products/search?q=FUZZ"
+    mapping: Dict[str, Any] = {}
+    sg: Dict[str, Any] = {}
+    if os.path.exists(report_path):
+        try:
+            report = json.load(open(report_path, encoding="utf-8"))
+            target_url = str(report.get("target") or target_url)
+            mapping = dict(report.get("mapping") or {})
+            sg = ((report.get("state_graph") or {}).get("summary") or {}) if isinstance(report.get("state_graph"), dict) else {}
+        except Exception:
+            pass
+    if mapping:
+        urls_mapped = int(mapping.get("urls_mapped") or 0)
+        endpoints_mapped = int(mapping.get("endpoints_mapped") or 0)
+        endpoints_tested = int(mapping.get("endpoints_tested") or 0)
+        urls_tested = int(mapping.get("urls_tested") or (endpoints_tested if urls_mapped else 0))
+        url_params_mapped = int(mapping.get("url_parameters_mapped") or mapping.get("parameters_mapped") or 0)
+        url_params_tested = int(mapping.get("url_parameters_tested") or (url_params_mapped if mapping.get("parameters_tested") else 0))
+        return {
+            "urls_mapped": urls_mapped,
+            "urls_tested": urls_tested,
+            "endpoints_mapped": endpoints_mapped,
+            "endpoints_tested": endpoints_tested,
+            "url_parameters_mapped": url_params_mapped,
+            "url_parameters_tested": url_params_tested,
+            "parameters_mapped": int(mapping.get("parameters_mapped") or 0),
+            "parameters_tested": int(mapping.get("parameters_tested") or 0),
+            "custom_headers_mapped": int(mapping.get("custom_headers_mapped") or 0),
+            "endpoint_coverage": mapping.get("endpoint_coverage"),
+            "parameter_coverage": mapping.get("parameter_coverage"),
+            "cross_endpoint_chain_depth": int(mapping.get("cross_endpoint_chain_depth") or 0),
+            "multi_endpoint_chains": int(mapping.get("multi_endpoint_chains") or 0),
+            "mapped_chain_depth": mapping.get("mapped_chain_depth") or sg.get("mapped_chain_depth") or 1,
+            "coverage_source": "reported",
+        }
+    qparams = parse_qs(urlparse(target_url).query, keep_blank_values=True)
+    fuzz_in_url = "FUZZ" in target_url
+    sg_endpoints = int(sg.get("endpoints") or 0) if sg else 0
+    endpoints_mapped = sg_endpoints or (1 if target_url else 0)
+    params_mapped = len(qparams) or (1 if fuzz_in_url else 0)
+    return {
+        "urls_mapped": 1 if target_url else 0,
+        "urls_tested": 1 if target_url else 0,
+        "endpoints_mapped": endpoints_mapped,
+        "endpoints_tested": endpoints_mapped if target_url else 0,
+        "url_parameters_mapped": params_mapped,
+        "url_parameters_tested": params_mapped,
+        "parameters_mapped": max(1, len(qparams)) if target_url else 0,
+        "parameters_tested": max(1, len(qparams)) if target_url else 0,
+        "custom_headers_mapped": 0,
+        "endpoint_coverage": 1.0 if target_url else 0.0,
+        "parameter_coverage": 1.0 if target_url else 0.0,
+        "cross_endpoint_chain_depth": int(sg.get("chain_depth") or 0) if sg else 0,
+        "multi_endpoint_chains": int(sg.get("multi_endpoint_chains") or 0) if sg else 0,
+        "mapped_chain_depth": int(sg.get("mapped_chain_depth") or 1) if sg else 1,
+        "coverage_source": "legacy-derived",
+    }
+
+
+def backfill_matrix_metrics(matrix: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure every matrix version has coverage, chain depth and vulnerability-yield metrics."""
+    versions = matrix.get("versions") or []
+    totals: Dict[str, int] = {}
+    for v in versions:
+        raw = v.setdefault("raw", {})
+        search_tp = raw.get("true_positives_search")
+        if not isinstance(search_tp, (int, float)):
+            search_tp = (v.get("search") or {}).get("true_positives") or 0
+        authz_tp = raw.get("authz_true_positives")
+        if not isinstance(authz_tp, (int, float)):
+            authz_tp = (v.get("authz") or {}).get("true_positives") or 0
+        raw["search_true_positives"] = int(search_tp)
+        raw["authz_true_positives"] = int(authz_tp)
+        raw["true_positives_total"] = int(search_tp) + int(authz_tp)
+        totals[str(v.get("version"))] = raw["true_positives_total"]
+        cov = _derive_coverage_from_report(str(v.get("version")))
+        for key, val in cov.items():
+            if raw.get(key) is None or key in (
+                "urls_mapped",
+                "urls_tested",
+                "endpoints_mapped",
+                "endpoints_tested",
+                "url_parameters_mapped",
+                "url_parameters_tested",
+                "parameters_mapped",
+                "parameters_tested",
+                "endpoint_coverage",
+                "parameter_coverage",
+                "cross_endpoint_chain_depth",
+                "multi_endpoint_chains",
+                "mapped_chain_depth",
+            ):
+                # Keep newer report-derived values when present, but fill missing ones.
+                if raw.get(key) is None or (key.endswith(("_tested", "_tested")) and raw.get(key) == 0 and val):
+                    raw[key] = val
+        raw.setdefault("multi_endpoint_chain_depth", raw.get("cross_endpoint_chain_depth", 0))
+        raw.setdefault("coverage_source", cov.get("coverage_source"))
+    ref4 = totals.get("v4", 0)
+    ref5 = totals.get("v5", 0)
+    ref6 = totals.get("v6", 0)
+    for v in versions:
+        raw = v.setdefault("raw", {})
+        total = int(raw.get("true_positives_total") or 0)
+        raw["true_positives_increase_vs_v4"] = total - ref4
+        raw["true_positives_increase_vs_v5"] = total - ref5
+        raw["true_positives_increase_vs_v6"] = total - ref6
+    return matrix
 
 
 def main() -> int:
@@ -849,6 +1097,8 @@ def main() -> int:
     metrics = build_version_metrics(args.version, results)
     metrics["benchmark"] = {"target": "OWASP Juice Shop", "juice_shop_version": js_version, "base_url": BASE}
     metrics.update(VERSION_META.get(args.version, {"label": args.version, "description": "", "changes": []}))
+    # Backfill this version's raw coverage fields immediately as well.
+    backfill_matrix_metrics({"versions": [metrics]})
     with open(os.path.join(run_root, "metrics.json"), "w", encoding="utf-8") as fh:
         json.dump(metrics, fh, ensure_ascii=False, indent=2)
     matrix_path = os.path.join(BENCH, "matrix.json")
@@ -863,9 +1113,10 @@ def main() -> int:
     matrix["generated_at"] = datetime.now(timezone.utc).isoformat()
     versions = [v for v in matrix.get("versions", []) if v.get("version") != args.version]
     versions.append(metrics)
-    order = {"v0": 0, "v1": 1, "v2": 2, "v3": 3, "v4": 4, "v5": 5}
+    order = {"v0": 0, "v1": 1, "v2": 2, "v3": 3, "v4": 4, "v5": 5, "v6": 6, "v7": 7}
     versions.sort(key=lambda v: (order.get(v.get("version"), 99), v.get("version", "")))
     matrix["versions"] = versions
+    matrix = backfill_matrix_metrics(matrix)
     with open(matrix_path, "w", encoding="utf-8") as fh:
         json.dump(matrix, fh, ensure_ascii=False, indent=2)
     print(f"[bench:{args.version}] metrics saved: {os.path.join(run_root, 'metrics.json')}")

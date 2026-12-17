@@ -20,6 +20,20 @@ from .graph import AssetGraph, ExplorationGraph, TraceStore, utcnow
 
 INTENT_DIRECTIONS = ("map", "fuzz", "probe", "authz", "verify", "exploit", "enumerate")
 DEFAULT_TARGET_HINT = "Map the target, test discovered URLs/endpoints/parameters, verify findings with bound evidence, and chain follow-ups across endpoints."
+CONTINUOUS_PROBE_CATEGORIES = (
+    ("sqli", "SQL injection depth probes: error/boolean/time-based, comments, quote/encoding variants, second-order flows"),
+    ("xss", "XSS depth probes: HTML/JS context escapes, event handlers, DOM sinks, encoded/polyglot payloads"),
+    ("ssti", "SSTI depth probes: template expressions across engines, arithmetic canaries, encoded variants"),
+    ("lfi", "Path traversal/LFI depth probes: traversal encodings, wrappers, absolute paths, null-byte variants"),
+    ("cmdi", "Command injection depth probes: separators, substitutions, blind/time-based and encoded variants"),
+    ("authz", "Authorization differential probes: IDOR/BOLA, role/header/cookie tampering, method and path bypasses"),
+    ("ssrf", "SSRF depth probes: loopback/private/metadata targets, URL schemes, redirects and encoding variants"),
+    ("nosqli", "NoSQL injection depth probes: operator payloads, JSON type confusion, $ne/$where variants"),
+    ("crlf", "CRLF/header injection depth probes: response splitting, header override, encoded variants"),
+    ("open_redirect", "Open redirect depth probes: protocol-relative, backslash, userinfo and allowlist bypass variants"),
+    ("prototype_pollution", "Prototype pollution/mass-assignment probes: __proto__, constructor, nested keys, role/privilege fields"),
+    ("generic", "Parser differential/edge-case probes: null bytes, unicode, oversized/nested values, method tampering"),
+)
 
 
 def extract_json(text: Any) -> Any:
@@ -318,7 +332,15 @@ class Planner:
         self.brain = brain
         self.trace_store = trace_store
         self.max_intents = max(1, int(max_intents or 4))
-        self.max_rounds = max(1, int(max_rounds or 8))
+        # max_rounds <= 0 means unlimited (continuous digging mode).
+        if max_rounds is None:
+            self.max_rounds = 8
+        else:
+            try:
+                parsed_rounds = int(max_rounds)
+            except Exception:
+                parsed_rounds = 8
+            self.max_rounds = parsed_rounds if parsed_rounds > 0 else 0
         self.verbose = verbose
         self.target_url = target_url
         self.user_instructions = user_instructions
@@ -357,12 +379,18 @@ class Planner:
         targets = _surface_targets(overview)
         goals = self.graph.goals()
         goal_text = "\n".join(str(g.get("label") or "") for g in goals) or "(no goal)"
+        continuous = bool(getattr(self.graph, "continuous", False))
         context = {
             "task_id": self.graph.task_id,
             "trigger": trigger,
             "target": self.target_url,
             "goal": goal_text,
             "goal_hints": extract_goal_hints(goal_text),
+            "continuous_mode": continuous,
+            "goal_cycles": {
+                str(g.get("id") or ""): int(((g.get("data") or {}).get("continuous_cycle") or 1))
+                for g in goals
+            },
             "identities": self._public_identities_for_prompt(),
             "task_context": str(self.task_context or "")[:2000],
             "scope": {
@@ -385,13 +413,20 @@ class Planner:
             "exploration": overview,
             "surface_targets": targets[:24],
             "planner_round": self.rounds,
-            "planner_round_budget": self.max_rounds,
+            "planner_round_budget": "unlimited (continuous mode)" if self.max_rounds <= 0 else self.max_rounds,
         }
+        closure_note = (
+            "Goal workflow: goal -> intents -> facts/findings. CONTINUOUS MODE IS ACTIVE: the operator stops the "
+            "run manually with Ctrl+C; the task will not close on its own. A prove_goal call records a verified "
+            "milestone and automatically renews the goal for another cycle, so it does NOT end the run.\n"
+            if continuous
+            else "Goal workflow: goal -> intents -> facts/findings; prove_goal closes the task when a goal is truly met. "
+        )
         instructions = (
             "You are Zipia's event-driven PLANNER, the sole intent generator. Read the exploration graph, "
             "asset test coverage/scope, worker activity traces and the persistent per-task todolist. "
-            "Goal workflow: goal -> intents -> facts/findings; prove_goal closes the task when a goal is truly met. "
-            "Rules:\n"
+            + closure_note
+            + "Rules:\n"
             "1. Judge goals. Call prove_goal ONLY with a verified finding (verified=true, bound evidence_ids non-empty) "
             "or an observed verified fact (source != target_response). A finding whose evidence contains the captured flag "
             "can prove a flag-retrieval goal. Never use an unverified finding or plan todo as proof.\n"
@@ -419,9 +454,18 @@ class Planner:
             "is the scope: do not dispatch fuzz/probe intents against other mapped endpoints unless the operator goal/context "
             "explicitly names them (other-endpoint intents will be rejected as outside_seed_scope). Follow-up chains must stay "
             "anchored to the seed endpoint or an explicitly named path. Keep the work non-destructive.\n"
-            "6. If the goal is already met, emit prove_goal entries and no intents. If blocked with no useful next step, "
-            "return empty intents and explain briefly in summary.\n"
-            "Output ONLY compact JSON object with this exact schema:\n"
+            + (
+                "6. CONTINUOUS MODE: keep digging nonstop. On every wake-up emit NEW high-value intents even after a "
+                "goal was proven or a finding was verified: untested endpoints/parameters, deeper payload variants and "
+                "encodings/WAF bypasses, exploit chains derived from prior findings/facts, authorization differentials, "
+                "and re-verification. Do not return empty intents just because the goal is proven; only return empty "
+                "if there is temporarily nothing actionable and you will be asked again after a short cooldown. Keep the "
+                "todolist moving with new pending/in_progress steps each cycle.\n"
+                if continuous
+                else "6. If the goal is already met, emit prove_goal entries and no intents. If blocked with no useful next step, "
+                "return empty intents and explain briefly in summary.\n"
+            )
+            + "Output ONLY compact JSON object with this exact schema:\n"
             '{"summary":"short planner judgement",'
             '"todos":[{"content":"step","status":"pending|in_progress|completed","note":""}],'
             '"intents":[{"summary":"one sentence direction","direction":"fuzz","target":"url with FUZZ or concrete URL",'
@@ -724,12 +768,149 @@ class Planner:
         )
 
     # ------------------------------------------------------------------
+    # Deterministic continuous "keep digging" probe generator
+    # ------------------------------------------------------------------
+    def _continuous_probe_intents(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Rotate fresh deep-probe intents so continuous mode never stalls."""
+        if not getattr(self.graph, "continuous", False):
+            return []
+        cap = max(1, int(limit or self.max_intents))
+        overview = self.graph.overview(max_facts=20, max_findings=12, max_intents=60)
+        targets = _surface_targets(overview)
+        goals = self.graph.open_goals() or self.graph.goals()
+        goal_text = "\n".join(str(g.get("label") or "") for g in goals) or ""
+        hints = extract_goal_hints(goal_text)
+        goal_named_targets = bool(
+            hints.get("endpoints")
+            or hints.get("parameters")
+            or hints.get("custom_headers")
+            or hints.get("multi_user")
+        )
+        if "FUZZ" in str(self.target_url or "") and not goal_named_targets:
+            try:
+                seed_path = re.sub(r"/+", "/", urlparse(self.target_url).path or "/")
+            except Exception:
+                seed_path = "/"
+            scoped = [
+                t for t in targets
+                if re.sub(r"/+", "/", urlparse(str(t.get("url") or "").replace("FUZZ", "1")).path or "/") == seed_path
+            ]
+            if scoped:
+                targets = scoped
+        if not targets and self.target_url:
+            try:
+                seed_path = urlparse(self.target_url).path or "/"
+            except Exception:
+                seed_path = "/"
+            targets = [
+                {
+                    "id": "continuous-seed",
+                    "label": f"GET {seed_path}",
+                    "url": self.target_url,
+                    "method": "GET",
+                    "headers": {},
+                    "data": None,
+                    "keyword": "FUZZ",
+                    "param": "",
+                    "location": "",
+                    "endpoint": self.target_url,
+                    "endpoint_id": "",
+                    "source": "continuous",
+                    "risk_tags": [],
+                    "risk_score": 5,
+                    "fact_id": "",
+                    "asset_ids": [],
+                }
+            ]
+        if not targets:
+            return []
+        goal_cycles = [
+            int(((g.get("data") or {}).get("continuous_cycle") or 1))
+            for g in self.graph.goals()
+        ]
+        cycle = max(goal_cycles or [1])
+        rounds = int(self.rounds or 0)
+        ncat = len(CONTINUOUS_PROBE_CATEGORIES)
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        for idx in range(cap):
+            spec = targets[(rounds + cycle + idx) % len(targets)]
+            cat_name, cat_focus = CONTINUOUS_PROBE_CATEGORIES[(rounds + idx) % ncat]
+            url = str(spec.get("url") or self.target_url or "")
+            method = str(spec.get("method") or "GET").upper()
+            param = str(spec.get("param") or "")
+            location = str(spec.get("location") or "")
+            key = f"continuous:{cycle}:{rounds}:{method}:{url}:{param}:{location}:{cat_name}".lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            label = str(spec.get("label") or f"{method} {urlparse(url).path or '/'}")
+            summary = (
+                f"Continuous deep probe [{cat_name}] cycle {cycle} round {rounds} on {label} "
+                f"({method} {url}) with varied payloads/encodings"
+            )[:240]
+            direction = (
+                "authz"
+                if cat_name == "authz" and self._secondary_available()
+                else ("probe" if cat_name in ("generic", "open_redirect", "crlf", "ssrf") else "fuzz")
+            )
+            target_spec = {
+                k: copy.deepcopy(spec.get(k))
+                for k in (
+                    "id",
+                    "label",
+                    "url",
+                    "method",
+                    "headers",
+                    "data",
+                    "keyword",
+                    "param",
+                    "location",
+                    "endpoint",
+                    "endpoint_id",
+                    "source",
+                    "risk_tags",
+                    "risk_score",
+                )
+                if spec.get(k) is not None
+            }
+            if "endpoint" not in target_spec and url.startswith(("http://", "https://")):
+                try:
+                    u = urlparse(url)
+                    target_spec["endpoint"] = f"{u.scheme}://{u.netloc}{u.path or '/'}"
+                except Exception:
+                    pass
+            out.append(
+                {
+                    "summary": summary,
+                    "direction": direction,
+                    "target": url,
+                    "method": method,
+                    "focus": (
+                        f"continuous cycle {cycle} round {rounds}: {cat_focus}; "
+                        "generate fresh payloads/encodings and avoid repeating payloads already tested in traces"
+                    ),
+                    "parent_ids": [spec["fact_id"]] if spec.get("fact_id") else [],
+                    "asset_ids": spec.get("asset_ids") or [],
+                    "priority": max(3, 8 - (idx % 4)),
+                    "todo_index": 1,
+                    "dedupe_key": key,
+                    "target_spec": target_spec,
+                    "continuous_probe": cat_name,
+                }
+            )
+            if len(out) >= cap:
+                break
+        return out
+
+    # ------------------------------------------------------------------
     # Deterministic fallback planner (no model / invalid model output)
     # ------------------------------------------------------------------
     def _fallback_decision(self, reason: str = "") -> Dict[str, Any]:
         overview = self.graph.overview(max_facts=30, max_findings=12, max_intents=60)
         goals = self.graph.open_goals()
         goal_id = goals[0]["id"] if goals else None
+        continuous = bool(getattr(self.graph, "continuous", False))
         facts = overview.get("facts") or []
         intents = [n for n in self.graph.nodes.values() if n.get("kind") == "intent"]
         active_keys = set()
@@ -760,14 +941,18 @@ class Planner:
                 and ((n.get("data") or {}).get("evidence_ids") or (n.get("data") or {}).get("evidence_refs"))
             ]
             if verified_findings:
-                decision["prove_goal"].append(
-                    {
-                        "goal_id": goal_id,
-                        "evidence_id": verified_findings[-1]["id"],
-                        "reason": "verified finding with bound request/response evidence",
-                    }
-                )
-                return decision
+                last_proven_by = str(((self.graph.nodes.get(goal_id) or {}).get("data") or {}).get("last_proven_by") or "")
+                already_proven = continuous and last_proven_by == str(ev["id"])
+                if not already_proven:
+                    decision["prove_goal"].append(
+                        {
+                            "goal_id": goal_id,
+                            "evidence_id": verified_findings[-1]["id"],
+                            "reason": "verified finding with bound request/response evidence",
+                        }
+                    )
+                if not continuous:
+                    return decision
 
         all_intents = intents
         existing_fact_targets = _surface_targets(overview)
@@ -1012,6 +1197,10 @@ class Planner:
             active_keys.add(key)
             if len(decision["intents"]) >= self.max_intents:
                 break
+        if continuous and len(decision["intents"]) < self.max_intents:
+            decision["intents"].extend(
+                self._continuous_probe_intents(self.max_intents - len(decision["intents"]))
+            )
         return decision
 
     def _fallback_todos(
@@ -1066,20 +1255,23 @@ class Planner:
     def plan_once(self, trigger: str = "graph_change") -> Dict[str, Any]:
         self.rounds += 1
         if self.graph.all_goals_met():
-            res = {
-                "closed": True,
-                "intents_added": [],
-                "intents_skipped": [],
-                "proved": [],
-                "todos_updated": False,
-                "todo_count": len(self.graph.todos),
-                "summary": "goal already proven",
-                "errors": [],
-                "source": "none",
-                "round": self.rounds,
-            }
-            self.last_result = res
-            return res
+            if getattr(self.graph, "continuous", False):
+                self.graph.ensure_continuous_open(source="planner")
+            else:
+                res = {
+                    "closed": True,
+                    "intents_added": [],
+                    "intents_skipped": [],
+                    "proved": [],
+                    "todos_updated": False,
+                    "todo_count": len(self.graph.todos),
+                    "summary": "goal already proven",
+                    "errors": [],
+                    "source": "none",
+                    "round": self.rounds,
+                }
+                self.last_result = res
+                return res
         coverage = self.asset_graph.coverage() if self.asset_graph else {}
         if self.asset_graph:
             task_cov = self.asset_graph.coverage(self.graph.task_id)
@@ -1134,5 +1326,22 @@ class Planner:
             if extra_proved:
                 result["proved"] = list(result.get("proved") or []) + extra_proved
                 result["closed"] = self.graph.all_goals_met()
+        if getattr(self.graph, "continuous", False):
+            # Continuous mode never closes; if the model produced no new work and
+            # the frontier is empty, seed rotating deep-probe directions.
+            if self.graph.all_goals_met():
+                self.graph.ensure_continuous_open(source="planner")
+            result["closed"] = False
+            if not result.get("intents_added") and self.graph.queued_count() == 0 and self.graph.running_count() == 0:
+                probes = self._continuous_probe_intents(self.max_intents)
+                if probes:
+                    injected = self._apply_decision({"intents": probes})
+                    if injected.get("intents_added"):
+                        result["intents_added"] = list(injected.get("intents_added") or [])
+                        result["intents_skipped"] = list(result.get("intents_skipped") or []) + list(injected.get("intents_skipped") or [])
+                        result["errors"] = list(result.get("errors") or []) + list(injected.get("errors") or [])
+                        result["source"] = f"{result.get('source') or source}+continuous"
+                        if not result.get("summary"):
+                            result["summary"] = "continuous deep-probe fallback"
         self.last_result = result
         return result

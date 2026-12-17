@@ -45,6 +45,9 @@ class TaskConfig:
     max_intents_per_round: int = 4
     max_idle_wakes: int = 2
     timeout_sec: float = 300.0
+    continuous: bool = False
+    continuous_idle_backoff: float = 2.0
+    continuous_idle_backoff_max: float = 30.0
     planner_debounce: float = 0.25
     worker_grace_sec: float = 5.0
     retest: bool = True
@@ -205,13 +208,16 @@ class TaskRunner:
         self.findings_store = findings_store or FindingsStore(self.task_dir, task_id=self.task_id)
         self.trace_store = trace_store or TraceStore(os.path.join(self.task_dir, "traces", "activities.jsonl"))
         self.retester = retester
+        self.exploration_graph.continuous = bool(config.continuous)
+        if config.continuous:
+            self.exploration_graph.ensure_continuous_open(source="orchestrator")
         self.planner = Planner(
             self.exploration_graph,
             self.asset_graph,
             brain,
             trace_store=self.trace_store,
             max_intents=config.max_intents_per_round,
-            max_rounds=config.max_planner_rounds,
+            max_rounds=0 if config.continuous else config.max_planner_rounds,
             verbose=config.verbose,
             target_url=config.target_url,
             user_instructions=config.user_instructions,
@@ -219,6 +225,7 @@ class TaskRunner:
             auth_public=config.auth_public,
         )
         self._stop = threading.Event()
+        self._operator_interrupt = False
         self._worker_counter = 0
         self._worker_lock = threading.Lock()
         self._worker_results: List[Dict[str, Any]] = []
@@ -255,6 +262,7 @@ class TaskRunner:
     # ------------------------------------------------------------------
     def _planner_loop(self, deadline: float) -> None:
         graph = self.exploration_graph
+        continuous = bool(self.config.continuous)
         last_worker_rev = -1
         need_plan = True
         idle_wakes = 0
@@ -276,7 +284,7 @@ class TaskRunner:
                             quiet_deadline = time.monotonic() + debounce
                     need_plan = True
                 elif graph.queued_count() == 0 and graph.running_count() == 0:
-                    if idle_wakes >= max(1, int(self.config.max_idle_wakes or 2)):
+                    if not continuous and idle_wakes >= max(1, int(self.config.max_idle_wakes or 2)):
                         graph.set_status("blocked", reason="planner produced no intents and no active work")
                         break
                     before = graph.worker_rev
@@ -313,16 +321,48 @@ class TaskRunner:
                     flush=True,
                 )
             if result.get("closed") or graph.all_goals_met():
-                if graph.status == "running":
-                    graph.set_status("done", reason="goal proven")
-                break
+                if continuous:
+                    # Goal proof is only a milestone in continuous mode.
+                    graph.ensure_continuous_open(source="planner")
+                else:
+                    if graph.status == "running":
+                        graph.set_status("done", reason="goal proven")
+                    break
             added = result.get("intents_added") or []
             if added:
                 idle_wakes = 0
-            if self.planner.rounds >= max(1, int(self.config.max_planner_rounds or 8)):
+            if not continuous and self.planner.rounds >= max(1, int(self.config.max_planner_rounds or 8)):
                 graph.set_status("timeout", reason="planner round budget exhausted")
                 break
-            if not added and not result.get("proved") and graph.queued_count() == 0 and graph.running_count() == 0:
+            if continuous:
+                # Never close on empty/proof-only rounds: back off briefly and
+                # replan until the operator interrupts (or an explicit timeout).
+                if not added and graph.queued_count() == 0 and graph.running_count() == 0:
+                    idle_wakes += 1
+                    graph.ensure_continuous_open(source="planner")
+                    base = max(0.25, float(self.config.continuous_idle_backoff or 2.0))
+                    cap = max(base, float(self.config.continuous_idle_backoff_max or 30.0))
+                    delay = min(cap, base * (2 ** min(idle_wakes - 1, 4)))
+                    if self.config.verbose:
+                        print(
+                            f"[planner] continuous idle={idle_wakes} cooldown={delay:.1f}s; waiting for changes or Ctrl+C",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    wait_until = time.monotonic() + delay
+                    while not self._stop.is_set() and graph.status == "running":
+                        remaining = wait_until - time.monotonic()
+                        if remaining <= 0 or time.monotonic() >= deadline:
+                            break
+                        before = graph.worker_rev
+                        graph.wait_for_worker_change(graph.worker_rev, timeout=min(0.25, remaining))
+                        if graph.worker_rev != before:
+                            break
+                    if self._stop.is_set() or graph.status != "running" or time.monotonic() >= deadline:
+                        break
+                    need_plan = True
+                    continue
+            elif not added and not result.get("proved") and graph.queued_count() == 0 and graph.running_count() == 0:
                 idle_wakes += 1
                 if idle_wakes >= max(1, int(self.config.max_idle_wakes or 2)):
                     graph.set_status("blocked", reason="planner returned no new intents")
@@ -406,10 +446,19 @@ class TaskRunner:
                     break
                 if graph.status == "running":
                     graph.wait_for_change(graph.revision, timeout=0.02)
+        except KeyboardInterrupt:
+            # Operator pressed Ctrl+C: stop gracefully and still write the report.
+            self._operator_interrupt = True
+            self._stop.set()
+            if graph.status == "running":
+                graph.set_status("interrupted", reason="interrupted_by_operator", source="orchestrator")
         finally:
             self._stop.set()
             if graph.status == "running":
-                graph.set_status("failed", reason="orchestrator stopped unexpectedly")
+                if self._operator_interrupt:
+                    graph.set_status("interrupted", reason="interrupted_by_operator", source="orchestrator")
+                else:
+                    graph.set_status("failed", reason="orchestrator stopped unexpectedly")
             if graph.status == "done":
                 graph.cancel_queued("task closed", source="orchestrator")
             if graph.queued_count() > 0 and graph.status != "done":
@@ -438,6 +487,11 @@ class TaskRunner:
                 )
                 try:
                     retest_summary = retester.retest_all(verified_only=True)
+                except KeyboardInterrupt:
+                    self._operator_interrupt = True
+                    if graph.status == "running":
+                        graph.set_status("interrupted", reason="interrupted_by_operator", source="orchestrator")
+                    self._errors.append("retester interrupted by operator")
                 except Exception as exc:
                     self._errors.append(f"retester failed: {type(exc).__name__}: {exc}")
         if retest_summary is None:
@@ -598,8 +652,9 @@ class TaskRunner:
             "closed_reason": graph.closed_reason,
             "authorized_use_only": True,
             "blackbox": True,
+            "continuous": bool(cfg.continuous),
             "elapsed_seconds": elapsed,
-            "exit_code": 0 if graph.status in ("done", "blocked", "timeout") else 4,
+            "exit_code": 130 if graph.status == "interrupted" else (0 if graph.status in ("done", "blocked", "timeout") else 4),
             "partial": graph.status != "done",
             "authentication": cfg.auth_public or {"primary": None, "secondary": None, "anonymous_used": True},
             "brain_usage": brain_usage,
@@ -680,6 +735,7 @@ class TaskRunner:
             "task_id": self.task_id,
             "status": graph.status,
             "closed_reason": graph.closed_reason,
+            "continuous": bool(cfg.continuous),
             "goal": cfg.goal,
             "target": cfg.target_url,
             "elapsed_seconds": elapsed,
