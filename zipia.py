@@ -376,6 +376,13 @@ _C_BRIGHT_GREEN = "\x1b[1;38;5;46m"
 _C_ORANGE = "\x1b[1;38;5;208m"
 _C_PINK = "\x1b[1;38;5;201m"
 _C_SKY = "\x1b[1;38;5;51m"
+_C_ELECTRIC = "\x1b[1;38;5;45m"
+_C_VIOLET = "\x1b[1;38;5;141m"
+_C_LIME = "\x1b[1;38;5;118m"
+_C_AMBER = "\x1b[1;38;5;220m"
+_C_TEAL = "\x1b[1;38;5;44m"
+_C_ROSE = "\x1b[1;38;5;198m"
+_C_RAINBOW = ("\x1b[1;38;5;51m", "\x1b[1;38;5;45m", "\x1b[1;38;5;141m", "\x1b[1;38;5;201m", "\x1b[1;38;5;208m", "\x1b[1;38;5;220m")
 
 
 def _should_color(verbose: bool) -> bool:
@@ -386,10 +393,21 @@ def _should_color(verbose: bool) -> bool:
         return True
     if os.environ.get("NO_COLOR") is not None or env in ("0", "false", "no", "off", "never"):
         return False
-    try:
-        return bool(sys.stderr.isatty())
-    except Exception:
-        return False
+    # Verbose is an explicit request for a rich terminal view. Keep color on
+    # even when stderr is redirected so logs and CI captures stay readable.
+    return True
+
+
+def _rainbow_text(text: str) -> str:
+    out: List[str] = []
+    idx = 0
+    for ch in text:
+        if ch.isspace():
+            out.append(ch)
+            continue
+        out.append(_C_RAINBOW[idx % len(_C_RAINBOW)] + ch)
+        idx += 1
+    return "".join(out) + _C_RESET
 
 
 def _colorize_line(line: str) -> str:
@@ -401,39 +419,81 @@ def _colorize_line(line: str) -> str:
     if stripped.startswith("[!]") or low.startswith("error:"):
         code = _C_RED
     elif stripped.startswith("[hint]"):
-        code = _C_CYAN
+        code = _C_AMBER
+    elif stripped.startswith(":: Mode"):
+        return _rainbow_text(line)
     elif stripped.startswith(":: Stage"):
-        code = _C_BOLD + _C_SKY
+        code = _C_ELECTRIC
     elif stripped.startswith(":: Round"):
-        code = _C_BOLD + _C_BLUE
-    elif stripped.startswith(":: Map") or stripped.startswith("[map]"):
-        code = _C_BRIGHT_GREEN
+        code = _C_ROSE
+    elif stripped.startswith(":: Map"):
+        code = _C_LIME
+    elif stripped.startswith(":: Baseline"):
+        code = _C_TEAL
     elif stripped.startswith(":: Findings") or stripped.startswith("[findings]"):
         code = _C_BRIGHT_GREEN
+    elif stripped.startswith(":: Status") and "incomplete" in low:
+        code = _C_ORANGE
+    elif stripped.startswith(":: Status"):
+        code = _C_GREEN
+    elif stripped.startswith(":: Evidence") or stripped.startswith(":: Tokens") or stripped.startswith(":: Telemetry"):
+        code = _C_VIOLET
+    elif stripped.startswith(":: Report") or stripped.startswith(":: Formats") or stripped.startswith(":: Artifacts"):
+        code = _C_SKY
     elif stripped.startswith("::"):
         code = _C_CYAN
+    elif stripped.startswith("[map]"):
+        code = _C_LIME
     elif stripped.startswith("[brain]"):
         code = _C_PINK
     elif stripped.startswith("[ffuf]"):
-        code = _C_BLUE
+        code = _C_SKY
     elif stripped.startswith("[hits]") or stripped.startswith("[state]"):
-        code = _C_GREEN
-    elif stripped.startswith("[plan]") or stripped.startswith("[anomaly]") or stripped.startswith("[oracles]"):
-        code = _C_YELLOW if stripped.startswith(("[plan]", "[oracles]")) else _C_MAGENTA
+        code = _C_GREEN if stripped.startswith("[hits]") else _C_TEAL
+    elif stripped.startswith("[plan]"):
+        code = _C_AMBER
+    elif stripped.startswith("[anomaly]"):
+        code = _C_ORANGE
+    elif stripped.startswith("[oracles]"):
+        code = _C_VIOLET
+    elif stripped.startswith("[pairwise]"):
+        code = _C_ORANGE
+    elif stripped.startswith("[novelty]"):
+        code = _C_VIOLET
+    elif stripped.startswith("[reasoning]"):
+        code = _C_ELECTRIC
     elif stripped.startswith("[authz]") or stripped.startswith("[auth]"):
         code = _C_CYAN
+    elif stripped.startswith("[wordlists]"):
+        code = _C_TEAL
     elif stripped.startswith("[*]"):
         code = _C_BOLD + _C_YELLOW
-    elif re.match(r"^\s*\[?(?:\d+\.\s*)?\[?CRITICAL\]?", stripped):
-        code = _C_RED
-    elif stripped.startswith("[HIGH]"):
-        code = _C_ORANGE
-    elif stripped.startswith("[MEDIUM]"):
-        code = _C_YELLOW
-    elif stripped.startswith("[LOW]"):
-        code = _C_CYAN
-    elif stripped.startswith("[INFO]"):
+    elif stripped.startswith("target "):
+        m = re.search(r"risk=(\d+)", stripped)
+        risk = int(m.group(1)) if m else 0
+        if risk >= 70:
+            code = _C_RED
+        elif risk >= 45:
+            code = _C_ORANGE
+        elif risk >= 20:
+            code = _C_AMBER
+        else:
+            code = _C_LIME
+    elif stripped.startswith(("locations=", "sources=")):
+        code = _C_TEAL
+    elif stripped.startswith("norm_hash="):
         code = _C_DIM
+    elif stripped.startswith("snippet="):
+        code = _C_DIM + _C_CYAN
+    elif re.match(r"^\s*(?:[-*]\s*)?\[?(CRITICAL|HIGH|MEDIUM|LOW|INFO)\]", stripped, re.I):
+        sev = re.match(r"^\s*(?:[-*]\s*)?\[?(CRITICAL|HIGH|MEDIUM|LOW|INFO)\]", stripped, re.I).group(1).upper()
+        code = {
+            "CRITICAL": _C_RED,
+            "HIGH": _C_ORANGE,
+            "MEDIUM": _C_AMBER,
+            "LOW": _C_CYAN,
+            "INFO": _C_DIM,
+        }.get(sev, _C_DIM)
     if not code:
         return line
     return f"{code}{line}{_C_RESET}"
@@ -8226,7 +8286,7 @@ Common options:
   --model NAME           Choose a specific model
   --output DIR           Output folder (default runs/<timestamp>)
   -q, --silent           Quiet progress; reports are still written
-  -v, --verbose          Show detailed progress
+  -v, --verbose          Show detailed, colorful progress
 
 Good to know:
   - Mapping runs automatically first (URLs, endpoints, URL parameters, parameters, custom headers), feeds the AI coverage intake, then fuzzing begins.
@@ -8237,6 +8297,7 @@ Good to know:
   - Need wordlists, OWASP modes, SSRF, cookies or tuning flags? See all flags:
       zipia fuzz --help-all
   - More copy/paste examples: zipia examples
+  - Verbose mode (-v) uses bright terminal colors; NO_COLOR=1 or ZIPIA_COLOR=0 disables.
   - Check setup: zipia doctor
 """
 

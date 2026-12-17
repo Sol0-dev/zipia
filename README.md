@@ -79,9 +79,12 @@ zipia -u 'http://target.local/search?q=FUZZ' --dry-run
 
 # Quiet mode for scripts.
 zipia -u 'http://target.local/search?q=FUZZ' --silent --rounds 2 --count 8
+
+# Verbose mode shows a lively color-coded terminal view (stages, map, targets, findings).
+zipia -u 'http://target.local/search?q=FUZZ' -v
 ```
 
-Reports are written to `runs/<timestamp>/report.md` and `report.json`.
+Reports are written to `runs/<timestamp>/report.md` and `report.json`. Verbose color can be disabled with `NO_COLOR=1` or `ZIPIA_COLOR=0`.
 
 Beginner help stays short: `zipia --help`, `zipia fuzz --help`, and `zipia auth --help`. Use `zipia fuzz --help-all` or `zipia auth --help-all` when you need the complete flag reference.
 
