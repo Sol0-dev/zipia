@@ -13,7 +13,7 @@ Zipia is a smart fuzzing tool that maps the target surface first, keeps **ffuf**
 
 ## What it does
 
-- Maps the authorized endpoint/parameter surface first and saves a reusable `surface_map.json`
+- Maps the authorized endpoint/parameter surface automatically before fuzzing and saves a reusable `surface_map.json`
 - Risk-ranks targets before fuzzing (BOLA/object-id, SSRF, LFI, injection, state-changing, admin/auth)
 - Seeds the state graph with mapped endpoints, parameters and relationship hypotheses
 - Runs bounded pairwise multi-parameter probes without combinatorial explosion
@@ -83,26 +83,23 @@ zipia -u 'http://target.local/search?q=FUZZ' --silent --rounds 2 --count 8
 
 Reports are written to `runs/<timestamp>/report.md` and `report.json`.
 
-Beginner help stays short: `zipia --help`, `zipia fuzz --help`, `zipia map --help`, and `zipia auth --help`. Use `zipia fuzz --help-all` (or `map --help-all` / `auth --help-all`) when you need the complete flag reference.
+Beginner help stays short: `zipia --help`, `zipia fuzz --help`, and `zipia auth --help`. Use `zipia fuzz --help-all` or `zipia auth --help-all` when you need the complete flag reference.
 
 ## Endpoint and parameter mapping
 
-Zipia maps the authorized attack surface before fuzzing (on by default). Discovery checks OpenAPI/Swagger documents first, then same-origin links/forms, JavaScript bundles, robots/sitemap and bounded GET confirmation. The map risk-tags parameters (BOLA/object-id, SSRF, LFI, injection/SQLi/XSS, state-changing, admin/auth) before spending fuzzing or LLM budget.
+Zipia maps the authorized attack surface automatically before fuzzing. Discovery checks OpenAPI/Swagger documents first, then same-origin links/forms, JavaScript bundles, robots/sitemap and bounded GET confirmation. The map risk-tags parameters (BOLA/object-id, SSRF, LFI, injection/SQLi/XSS, state-changing, admin/auth) before spending fuzzing or LLM budget.
 
 ```bash
-# Map only and save a reusable surface_map.json.
-zipia map http://target.local --output surface_map.json
-
-# Map with an authenticated session before saving.
-zipia map http://target.local --user alice --password pass --output surface_map.json
-
-# Normal run: map first, then fuzz the mapped endpoints/parameters.
+# Normal run: map automatically first, then fuzz the mapped endpoints/parameters.
 zipia 'http://target.local/search?q=FUZZ'
 
-# Reuse an existing surface map (no browser/crawl needed).
-zipia fuzz --map surface_map.json
+# Mapping uses your authenticated session automatically when credentials are given.
+zipia 'http://target.local/search?q=FUZZ' --user alice --password pass
 
-# Disable mapping or pairwise interaction probes for a focused run.
+# Reuse a saved map from an earlier run instead of mapping again.
+zipia fuzz --map runs/<timestamp>/hits/surface_map.json
+
+# Disable automatic mapping or pairwise interaction probes for a focused run.
 zipia 'http://target.local/search?q=FUZZ' --no-map --no-pairwise
 ```
 

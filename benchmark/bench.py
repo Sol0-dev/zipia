@@ -101,7 +101,7 @@ VERSION_META = {
             "Risk tagging and ranking before fuzzing: BOLA/object-id, SSRF, LFI, injection/SQLi/XSS, state-changing, admin/auth and mapping error anomalies",
             "Existing v5 state graph seeded with mapped endpoints, parameters and unverified relationship hypotheses (verified chain depth still required)",
             "Bounded risk/dependency-guided pairwise multi-parameter probes (no Cartesian explosion) merged into analysis/evidence flow",
-            "CLI: zipia map <target>, zipia <target> (map+fuzz default), zipia fuzz --map surface_map.json, --no-map escape hatch",
+            "CLI: zipia <target> maps automatically first then fuzzes; zipia fuzz --map <saved> reuses a map; --no-map escape hatch",
             "New short metrics: endpoint/parameter coverage, map completeness, cross-endpoint chain depth, multi-parameter findings, time-to-map vs pairwise time",
         ],
     },

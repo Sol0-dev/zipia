@@ -52,14 +52,14 @@ Legend: **Native** = deterministic implementation in `zipia`; **AI-guided** = mo
 
 ## v6 validation updates (map-first, relationship-driven discovery)
 
-- **Map-first phase (ON by default)**: OpenAPI/Swagger documents are probed before crawling, followed by same-origin links/forms, JS bundle route extraction, robots/sitemap and bounded GET confirmation. `--no-map` restores seed-only behavior.
+- **Automatic map-first phase (ON by default)**: every normal run maps first before fuzzing. Discovery probes OpenAPI/Swagger documents before crawling, then same-origin links/forms, JS bundle route extraction, robots/sitemap and bounded GET confirmation. `--no-map` restores seed-only behavior.
 - **Risk ranking before fuzzing**: mapped endpoints/parameters receive deterministic tags (`bola-candidate`, `ssrf-candidate`, `lfi-candidate`, `injection-candidate`, `sqli-candidate`, `xss-candidate`, `state-changing`, `admin-surface`, `auth-surface`, `error-anomaly`) and a 0-100 risk score used to order fuzz targets.
-- **Reusable `surface_map.json`**: versioned artifact with endpoints, parameters, risk tags, relationship hypotheses and a bounded pairwise test plan. `zipia map <target>` writes it; `zipia fuzz --map surface_map.json` reuses it; `hits/endpoint_map.json` remains for compatibility.
+- **Reusable `surface_map.json`**: versioned artifact written automatically to `hits/surface_map.json` with endpoints, parameters, risk tags, relationship hypotheses and a bounded pairwise test plan. Reuse a saved map with `zipia fuzz --map <path-to-surface_map.json>`; `hits/endpoint_map.json` remains for compatibility.
 - **State graph integration**: mapped endpoints/parameters are seeded as nodes/edges in the existing `state_graph.json`; relationship edges are explicitly marked `verified: false` until exercised. Cross-endpoint chain depth is computed from verified sequences only.
 - **Bounded multi-parameter testing**: risk/dependency-guided pairwise probes (`--pairwise-max`, default 6; `--no-pairwise`) vary two parameters together on the same endpoint and merge results into the normal enrichment/analysis path instead of an exhaustive Cartesian product.
 - **New report metrics**: `endpoint_coverage`, `testable_endpoint_coverage`, `parameter_coverage`, `map_completeness`, `cross_endpoint_chain_depth`, `multi_parameter_findings`, `time_to_map_seconds` and `pairwise_seconds` under `report.mapping`, `report.coverage`, `report.chaining` and `report.surface_map`.
 - **Benchmark metadata**: `benchmark/bench.py` exposes a `v6` version entry and carries mapping metadata/capabilities in discovery results while keeping the existing scorecard dimensions unchanged.
-- **Validation performed**: `python3 zipia.py --self-test`, `python3 dist/zipia --self-test`, full compilation of all modules, `zipia map` + authenticated map smoke run against `lab/vuln_lab.py`, map-reuse dry run, and a full v6 fuzz run against the local lab (7/7 mapped parameters covered, 1.0 endpoint/parameter coverage, 3 bounded pairwise probes executed, `surface_map.json` emitted).
+- **Validation performed**: `python3 zipia.py --self-test`, `python3 dist/zipia --self-test`, full compilation of all modules, automatic mapping inside a full v6 fuzz run against `lab/vuln_lab.py`, map-reuse dry run, and a full v6 run against the local lab (7/7 mapped parameters covered, 1.0 endpoint/parameter coverage, 3 bounded pairwise probes executed, `surface_map.json` emitted automatically).
 
 ## v5 validation updates (adaptive depth & discovery)
 

@@ -8137,10 +8137,9 @@ EXAMPLES_TEXT = """zipia examples - copy/paste friendly
   zipia fuzz -u 'http://target/api/notes/FUZZ' --user alice --password pass \\
       --user2 bob --password2 bobpass --authz --authz-url 'http://target/api/notes/1'
 
-5) Map only or reuse a saved map
-  zipia map http://target --output surface_map.json
-  zipia map http://target --user alice --password pass --output surface_map.json
-  zipia fuzz --map surface_map.json
+5) Reuse a saved map (mapping runs automatically first in every normal run)
+  zipia -u 'http://target/search?q=FUZZ'                  # map first, then fuzz
+  zipia fuzz --map runs/<timestamp>/hits/surface_map.json  # reuse an earlier map
 
 6) Advanced: token / cookie sessions
   zipia fuzz -u 'http://target/api/items/FUZZ' \\
@@ -8190,12 +8189,12 @@ Good to know:
   - More examples: zipia examples
 """
 
-FUZZ_HELP = """ZIPIA FUZZ - map the target, test it with an AI brain, verify and report
+FUZZ_HELP = """ZIPIA FUZZ - automatically map the target, test it, verify and report
 
 Usage:
   zipia <target-with-FUZZ> [options]
   zipia fuzz -u <target-with-FUZZ> [options]
-  zipia fuzz --map surface_map.json [options]
+  zipia fuzz --map runs/<old-run>/hits/surface_map.json [options]
 
 Start here:
   zipia -u 'http://target.local/search?q=FUZZ'
@@ -8214,8 +8213,8 @@ Common options:
   --dry-run              Preview the payload plan without sending requests
   --rounds N             Number of AI rounds (default 2)
   --count N              AI payloads per round (default 12)
-  --map [FILE]           Map first (ON); pass surface_map.json to reuse a map
-  --no-map               Skip mapping and fuzz only the seed FUZZ point
+  --map [FILE]           Map automatically first; pass a saved map to reuse
+  --no-map               Skip automatic mapping and fuzz only the seed FUZZ point
   --register             Auto-create test account(s)
   --user/--password      Log in with an existing account
   --authz                Test IDOR/BOLA between two accounts
@@ -8226,49 +8225,13 @@ Common options:
   -v, --verbose          Show detailed progress
 
 Good to know:
-  - Mapping, novelty, feedback mutation, oracles and the state graph are ON by default.
+  - Mapping runs automatically first, then fuzzing. Deep discovery is ON by default.
   - Reports: report.md, report.json, report.html and report.pdf in the output folder.
   - The surface map is saved to hits/surface_map.json.
   - Need wordlists, OWASP modes, SSRF, cookies or tuning flags? See all flags:
       zipia fuzz --help-all
   - More copy/paste examples: zipia examples
   - Check setup: zipia doctor
-"""
-
-MAP_HELP = """ZIPIA MAP - discover endpoints and parameters, save a reusable surface map
-
-Usage:
-  zipia map <target> [options]
-  zipia map -u <target> --output surface_map.json
-
-Start here:
-  zipia map http://target.local --output surface_map.json
-  zipia map http://target.local --user alice --password pass --output surface_map.json
-  zipia fuzz --map surface_map.json
-
-Common options:
-  -u, --url URL          Target URL (FUZZ is not required)
-  -X, --method METHOD    HTTP method (default GET)
-  -d, --data DATA        Request body
-  -H, --header HEADER    Extra request header, repeatable
-  --request FILE         Raw HTTP request file
-  --user/--password      Authenticate while mapping
-  --register             Auto-create an account while mapping
-  --output PATH          Folder or .json file (default runs/map_<time>/surface_map.json)
-  --map-depth N          Crawl depth (default 2)
-  --map-max-endpoints N  Max endpoints kept (default 25)
-  --pairwise-max N       Bounded pairwise probes to plan (default 6)
-  --no-pairwise          Disable pairwise probing
-  --timeout N            HTTP timeout seconds (default 10)
-  --insecure             Disable TLS verification
-  -q, --silent           Quiet output
-  -v, --verbose          Show discovered endpoints and risk tags
-
-Good to know:
-  - Mapping is GET-only and stays on the same origin.
-  - Every endpoint and parameter gets risk tags before any fuzzing.
-  - Save the map, then reuse it with: zipia fuzz --map surface_map.json
-  - Need all flags? zipia map --help-all
 """
 
 AUTH_HELP = """ZIPIA AUTH - test automatic login and registration
@@ -8446,67 +8409,6 @@ def run_doctor() -> int:
     return 0
 
 
-def run_map(args: argparse.Namespace) -> int:
-    """Map an authorized target surface only and save a reusable surface_map.json."""
-    if getattr(args, "target", None) and not getattr(args, "url", None):
-        args.url = getattr(args, "target")
-    if not getattr(args, "url", None) and not getattr(args, "request", None):
-        print("[!] target URL is required: zipia map <target>", file=sys.stderr)
-        return 2
-    tmpl, base_cookie = build_template(args, require_keyword=False)
-    verify_tls = not getattr(args, "insecure", False)
-    primary, _secondary = setup_identities(args, tmpl, None)
-    map_headers = dict(effective_headers(tmpl, primary, base_cookie))
-    print(":: Map    : mapping authorized target surface (GET-only discovery)", file=sys.stderr)
-    endpoint_map = map_target_surface(
-        {
-            "url": tmpl.url,
-            "method": tmpl.method,
-            "headers": [list(h) for h in tmpl.headers],
-            "data": tmpl.data,
-            "keyword": tmpl.keyword,
-        },
-        map_headers,
-        timeout=max(3, min(int(getattr(args, "timeout", 10) or 10), 12)),
-        verify_tls=verify_tls,
-        max_depth=max(0, int(getattr(args, "map_depth", 2) or 0)),
-        max_pages=max(1, int(getattr(args, "map_max_pages", 20) or 20)),
-        max_endpoints=max(1, int(getattr(args, "map_max_endpoints", 25) or 25)),
-        max_targets=max(1, int(getattr(args, "map_max_targets", 20) or 20)),
-        max_params_per_endpoint=max(1, int(getattr(args, "map_max_params", 8) or 8)),
-        max_js_assets=max(0, int(getattr(args, "map_max_js_assets", 8) or 0)),
-        pairwise_max=max(0, int(getattr(args, "pairwise_max", 6) or 0)),
-    )
-    out = getattr(args, "output", None)
-    if not out:
-        stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-        out = os.path.join(os.getcwd(), "runs", f"map_{stamp}")
-    out_path = out if out.endswith(".json") else os.path.join(out, "surface_map.json")
-    parent = os.path.dirname(os.path.abspath(out_path))
-    if parent:
-        os.makedirs(parent, mode=0o700, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as fh:
-        json.dump(endpoint_map, fh, ensure_ascii=False, indent=2)
-    summary = endpoint_map.get("summary") or {}
-    print(
-        f":: Map    : discovered {summary.get('endpoints', 0)} endpoint(s), "
-        f"{summary.get('parameters', 0)} parameter(s), "
-        f"{summary.get('relationships', 0)} relationship hint(s), "
-        f"{summary.get('pairwise_probes_planned', 0)} bounded pairwise probe(s) "
-        f"in {endpoint_map.get('elapsed_seconds', 0)}s -> {out_path}",
-        file=sys.stderr,
-    )
-    if getattr(args, "verbose", False):
-        for ep in (endpoint_map.get("endpoints") or [])[:40]:
-            print(
-                f"           {ep.get('method')} {ep.get('path')} risk={ep.get('risk_score')} "
-                f"tags={','.join(ep.get('tags') or []) or '-'} "
-                f"params={','.join(p.get('name', '') for p in (ep.get('params') or []))}",
-                file=sys.stderr,
-            )
-    return 0 if endpoint_map.get("status") == "completed" else 3
-
-
 def main(argv: Optional[List[str]] = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if "--self-test" in raw_args:
@@ -8517,7 +8419,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(EXAMPLES_TEXT)
         return 0
     # Beginner-friendly shorthand: `zipia -u URL` or `zipia https://site/FUZZ`
-    subcommands = {"fuzz", "map", "auth", "doctor", "models"}
+    subcommands = {"fuzz", "auth", "doctor", "models"}
     if (
         len(raw_args) > 1
         and raw_args[0] in ("-v", "--verbose", "-q", "--silent")
@@ -8536,8 +8438,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         prog="zipia",
         description=(
             "Zipia - beginner-friendly smart fuzzing agent: ffuf + a DeepSeek V4.1 Flash 1214 AI brain. "
-            "Give it a URL with FUZZ and it tests, adapts, logs in when asked, and writes a clear report. "
-            "Deep discovery is on by default; run `zipia examples` for a short guided list."
+            "Give it a URL with FUZZ and it maps the surface automatically first, then tests, adapts, "
+            "logs in when asked, and writes a clear report. Mapping and deep discovery are on by default; "
+            "run `zipia examples` for a short guided list."
         ),
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -8558,38 +8461,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     fuzz_p.epilog = epilog
     fuzz_p.formatter_class = argparse.RawDescriptionHelpFormatter
-
-    map_p = sub.add_parser(
-        "map",
-        help="map endpoints and parameters only, then save a reusable surface_map.json",
-        usage="zipia map <target> [options]",
-    )
-    map_p.add_argument("target", nargs="?", help="target URL (alias for -u/--url; FUZZ is not required)")
-    map_p.add_argument("-u", "--url", help="target URL")
-    map_p.add_argument("-X", "--method", help="HTTP method (default GET)")
-    map_p.add_argument("-d", "--data", help="request body")
-    map_p.add_argument("-H", "--header", action="append", help="extra request header, repeatable")
-    map_p.add_argument("--request", help="raw HTTP request file")
-    map_p.add_argument("--request-proto", default="https", help="scheme for --request (default https)")
-    map_p.add_argument("--map-depth", type=int, default=2, help="same-origin crawl depth (default 2)")
-    map_p.add_argument("--map-max-pages", type=int, default=20, help="max pages fetched (default 20)")
-    map_p.add_argument("--map-max-endpoints", type=int, default=25, help="max endpoints kept (default 25)")
-    map_p.add_argument("--map-max-targets", type=int, default=20, help="max test targets (default 20)")
-    map_p.add_argument("--map-max-params", type=int, default=8, help="max parameters per endpoint (default 8)")
-    map_p.add_argument("--map-max-js-assets", type=int, default=8, help="max JS bundles parsed (default 8)")
-    map_p.add_argument("--pairwise-max", type=int, default=6, help="bounded pairwise probes to plan (default 6)")
-    map_p.add_argument("--no-pairwise", action="store_true", help="disable pairwise probe planning")
-    map_p.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
-    map_p.add_argument("--output", default=None, help="output folder or .json file")
-    map_p.add_argument("-q", "--silent", action="store_true", help="quiet output")
-    map_p.add_argument("-v", "--verbose", action="store_true", help="show discovered endpoints and risk tags")
-    add_auth_options(map_p)
-    map_p.epilog = """Examples:
-  zipia map http://target.local --output surface_map.json
-  zipia map -u 'http://target.local/search?q=test' --user alice --password pass
-  zipia fuzz --map surface_map.json
-"""
-    map_p.formatter_class = argparse.RawDescriptionHelpFormatter
 
     auth_p = sub.add_parser(
         "auth",
@@ -8623,14 +8494,14 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # Beginner-friendly help: short curated text by default, complete argparse
     # reference only when explicitly requested with --help-all.
-    if raw_args and raw_args[0] in ("fuzz", "map", "auth") and any(
+    if raw_args and raw_args[0] in ("fuzz", "auth") and any(
         flag in raw_args for flag in ("-h", "--help", "--help-all")
     ):
         cmd = raw_args[0]
         if "--help-all" in raw_args:
-            {"fuzz": fuzz_p, "map": map_p, "auth": auth_p}[cmd].print_help()
+            {"fuzz": fuzz_p, "auth": auth_p}[cmd].print_help()
         else:
-            print({"fuzz": FUZZ_HELP, "map": MAP_HELP, "auth": AUTH_HELP}[cmd])
+            print({"fuzz": FUZZ_HELP, "auth": AUTH_HELP}[cmd])
         return 0
 
     args = ap.parse_args(raw_args)
@@ -8694,30 +8565,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.command == "doctor":
         return run_doctor()
-
-    if args.command == "map":
-        if getattr(args, "target", None) and not getattr(args, "url", None):
-            args.url = getattr(args, "target")
-        if not args.url and not args.request:
-            map_p.error("target URL is required: zipia map <target>")
-        orig_stderr = sys.stderr
-        if getattr(args, "silent", False):
-            sys.stderr = open(os.devnull, "w")
-        elif _should_color(bool(getattr(args, "verbose", False))):
-            sys.stderr = _ColorizingStream(orig_stderr)
-        try:
-            return run_map(args)
-        except SystemExit:
-            raise
-        except Exception as exc:
-            print(f"[!] Error: {sanitize_error_message(exc)}", file=sys.stderr)
-            return 2
-        finally:
-            try:
-                sys.stderr.flush()
-            except Exception:
-                pass
-            sys.stderr = orig_stderr
 
     if args.command == "models":
         return run_models()
