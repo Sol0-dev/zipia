@@ -13631,35 +13631,40 @@ EXAMPLES_TEXT = """zipia examples - copy/paste friendly
       --user2 bob --password2 bobpass --authz
   zipia auth -u 'http://target' --user alice --password pass
 
-4) Tokens / cookies with two users
+4) Test parameters and endpoints with bearer auth
+  export TOKEN='your_bearer_token'
+  zipia fuzz -u 'http://target/api/v1/search?q=FUZZ' --bearer env:TOKEN
+  zipia fuzz -u 'http://target/api/v1/FUZZ' --bearer env:TOKEN
+  zipia task -u 'http://target/' --bearer env:TOKEN \\
+      --goal "Map JavaScript and test all endpoints and parameters"
+
+5) Two users with bearer or cookie auth
   zipia fuzz -u 'http://target/api/items/FUZZ' \\
       --bearer @token1.txt --user2-bearer @token2.txt --authz
   zipia fuzz -u 'http://target/api/items/FUZZ' \\
       --cookie @cookie1.txt --user2-cookie @cookie2.txt --authz
 
-5) Models / output
+6) Models and output
   zipia -u 'http://target/FUZZ' --free
-  zipia -u 'http://target/FUZZ' --model opencode-go
+  zipia -u 'http://target/FUZZ' --model opencode/deepseek-v4.1-flash-free
   zipia -u 'http://target/FUZZ' --output runs/demo
 
-6) Planner/worker goal mode + connect commands to goal/task
-  zipia task -u 'http://target/' --goal "Test /api/items URL parameter id and header X-Debug"
-  zipia fuzz -u 'http://target/search?q=FUZZ' --goal "focus on IDOR"
-  zipia auth -u 'http://target' --user alice --password pass --goal "verify login"
-  zipia retest --run-dir runs/task_demo --goal "Continue testing" --bearer env:TOKEN --free
-  zipia retest --run-dir runs/task_demo --goal "Continue testing" --cookie @cookie.txt \
-      --model opencode/deepseek-v4.1-flash-free
-  zipia retest --run-dir runs/task_demo --goal "Continue authz testing" \
-      --bearer env:TOKEN1 --user2-bearer env:TOKEN2 --authz --free
-  zipia retest --run-dir runs/task_demo --goal "Continue authz testing" \
-      --cookie @cookie1.txt --user2-cookie @cookie2.txt --authz --free
+7) Continue a past run with retest
+  export NEW_TOKEN='your_new_bearer_token'
+  zipia retest --run-dir runs/task_demo --goal "Continue with a new goal" \\
+      --bearer env:NEW_TOKEN
+  zipia retest --run-dir runs/task_demo --goal "Continue authz testing" \\
+      --bearer env:NEW_TOKEN --user2-bearer env:NEW_TOKEN2 --authz
+  zipia retest --run-dir runs/task_demo --goal "Continue with cookie auth" \\
+      --cookie @cookie.txt
+  zipia retest --run-dir runs/task_demo --goal "Continue with free model" \\
+      --bearer env:NEW_TOKEN --free
 
-Tips: ZIPIA v7 upgrades are ON automatically, and task mode runs 3 concurrent
-workers automatically (override with --workers N when needed).
-Run `zipia fuzz --help` for the short option list, `zipia doctor` to check setup,
-and read runs/<timestamp>/report.md when done.
+Tips: All six ZIPIA v7 upgrades are ON automatically.
+Task mode runs 3 workers automatically.
+Use either --free OR --model, never both.
+Run `zipia fuzz --help`, `zipia task --help`, or `zipia retest --help` for details.
 """
-
 BEGINNER_EPILOG = """Start here:
   zipia -u 'http://target/search?q=FUZZ'
   zipia -u 'http://target/search?q=FUZZ' --try-harder
@@ -13683,6 +13688,11 @@ Start here:
   zipia fuzz -u 'http://target.local/profile?x=FUZZ' --register --authz
   zipia -u 'http://target.local/FUZZ' --goal "focus on IDOR; avoid admin writes"
 
+Test with bearer auth:
+  export TOKEN='your_bearer_token'
+  zipia fuzz -u 'http://target.local/api/v1/search?q=FUZZ' --bearer env:TOKEN
+  zipia fuzz -u 'http://target.local/api/v1/FUZZ' --bearer env:TOKEN
+
 Key options:
   -u, --url URL          Target URL containing FUZZ
   -X, --method METHOD    HTTP method (default GET)
@@ -13693,19 +13703,21 @@ Key options:
   --noise-profile NAME   Request pacing: off, quiet, balanced, aggressive
   --register             Auto-create test account(s)
   --user/--password      Existing account login
+  --bearer TOKEN         Bearer token for auth (@file, env:VAR, $VAR)
+  --cookie COOKIE        Cookie header for auth (@file, env:VAR, $VAR)
+  --user2-bearer TOKEN   Second bearer token for authz testing
+  --user2-cookie COOKIE  Second cookie for authz testing
   --authz                Test IDOR/BOLA between two accounts
   --free / --model NAME  Pick one: --free for auto free failover OR --model NAME
   --output DIR           Output folder (default runs/<timestamp>)
-  -q, --quiet, --silent  Suppress all output (0 bytes/0 lines; flags are equivalent)
+  -q, --quiet, --silent  Suppress all output (flags are equivalent)
 
 Good to know:
-  - Mapping (URLs, endpoints, URL parameters, parameters, custom headers) runs first automatically.
-  - Auto-connects to the default task (runs/default_task) with its goal.
-  - All six ZIPIA v7 upgrades are ON automatically. Nothing else to enable.
-  - Live graph auto-starts on a free port (no setup): :: Graph : live at http://0.0.0.0:<port>/graph.html
+  - Mapping runs first automatically.
+  - All six ZIPIA v7 upgrades are ON automatically.
+  - Live graph auto-starts on a free port: http://0.0.0.0:<port>/graph.html
   - Reports: report.md/json/html/pdf + graph.html/json
 """
-
 AUTH_HELP = """ZIPIA AUTH - test automatic login and registration
 
 Usage: zipia auth -u <url> [options]
@@ -13740,78 +13752,89 @@ TASK_HELP = """ZIPIA TASK - planner + workers prove a goal
 Usage: zipia task -u <target-url> --goal "<what to prove>" [options]
 
 Start here:
-  zipia task -u 'http://target.local/' --goal "Find and prove the vulnerability with verified evidence"
-  zipia task -u 'http://target.local/search?q=FUZZ' --goal "Test /search parameter q and prove the finding"
-  zipia task -u 'http://target.local/' --goal "Test endpoint /api/items, URL parameter id, header X-Debug"
+  zipia task -u 'http://target.local/' --goal "Find and prove the vulnerability"
+  zipia task -u 'http://target.local/search?q=FUZZ' --goal "Test parameter q"
+  zipia task -u 'http://target.local/' --goal "Test endpoint /api/items and URL parameter id"
 
-Goal examples (endpoints, parameters, headers, users):
-  "Test /api/items and URL parameter id"
-  "Test form parameter username on /login and header X-Forwarded-For"
-  "Test JSON parameter role on /api/users and cookie session"
-  "Test parameters id and role together with two user cookies"
+Test with bearer auth:
+  export TOKEN='your_bearer_token'
+  zipia task -u 'http://target.local/' --bearer env:TOKEN \\
+      --goal "Map JavaScript and test all endpoints and parameters"
+  zipia task -u 'http://target.local/api/v1/search?q=FUZZ' --bearer env:TOKEN \\
+      --goal "Test parameter q and prove confirmed findings"
+
+Test authz with two users:
+  zipia task -u 'http://target.local/' --bearer env:TOKEN1 \\
+      --user2-bearer env:TOKEN2 --authz \\
+      --goal "Test authorization differences between two users"
 
 Key options:
   -u, --url URL          Target URL (with or without FUZZ)
-  --goal "..."           What to prove; may name endpoints/params/URL params/headers/users (saved to default task)
+  --goal "..."           What to prove; may name endpoints, params, headers, users
   --workers N            Concurrent workers (default 3, automatic)
-  --task-timeout SEC     Optional wall-clock timeout (default: unlimited until Ctrl+C)
-  --once                 Stop after goals are proven instead of running continuously
+  --task-timeout SEC     Optional wall-clock timeout
+  --once                 Stop after goals are proven
   --no-retest            Skip retester pass
   --noise-profile NAME   Request pacing: off, quiet, balanced, aggressive
-  --user/--user2, --cookie/--user2-cookie, --bearer/--user2-bearer   Identities
+  --bearer TOKEN         Primary bearer token (@file, env:VAR, $VAR)
+  --user2-bearer TOKEN   Second bearer token for authz testing
+  --cookie COOKIE        Primary cookie header (@file, env:VAR, $VAR)
+  --user2-cookie COOKIE  Second cookie for authz testing
+  --authz                Test IDOR/BOLA between two accounts
   --free / --model NAME  Pick one: --free for auto free failover OR --model NAME
   --output DIR           Output folder (default runs/task_<timestamp>)
-  -q, --quiet, --silent  Suppress all output (0 bytes/0 lines; flags are equivalent)
+  -q, --quiet, --silent  Suppress all output (flags are equivalent)
 
 Good to know:
-  - Continuous mode keeps digging (goal proofs renew as milestones) until Ctrl+C; on interrupt it stops and writes the report.
-  - Planner wakes on graph changes; 3 concurrent workers run automatically by default (--workers N overrides).
-  - All six ZIPIA v7 upgrades are ON automatically. Nothing else to enable.
-  - Agents may use the interruptible sleep tool / direction:'sleep' for delayed effects or cooldown.
-  - Findings bind request/response evidence and retest later; reports + graphs are saved.
-  - Live graph auto-starts on a free port: :: Graph : live at http://0.0.0.0:<port>/graph.html
-  - Fuzz/auth/retest auto-connect to the default task with its goal.
-  - Retest later: zipia retest --run-dir <run>
+  - Continuous mode keeps digging until Ctrl+C. Use --once to stop when goals are proven.
+  - 3 workers run automatically by default. Use --workers N only to change it.
+  - All six ZIPIA v7 upgrades are ON automatically.
+  - Live graph auto-starts on a free port: http://0.0.0.0:<port>/graph.html
+  - Retest or continue later: zipia retest --run-dir <run>
 """
-
-RETEST_HELP = """ZIPIA RETEST - re-test saved findings and continue a past run
+RETEST_HELP = """ZIPIA RETEST - re-test findings and continue a past run
 
 Usage:
   zipia retest --run-dir <task-run-dir> [--goal "..."] [options]
 
-Examples:
-  zipia retest --run-dir runs/task_20261216_120000
-  zipia retest --run-dir runs/task_demo --goal "Continue testing all endpoints" --json
-  zipia retest --run-dir runs/task_demo --goal "Continue testing" --bearer env:TOKEN --free
-  zipia retest --run-dir runs/task_demo --goal "Continue testing" --cookie @cookie.txt \\
-      --model opencode/deepseek-v4.1-flash-free
-  zipia retest --run-dir runs/task_demo --goal "Continue authz testing" \\
-      --bearer env:TOKEN1 --user2-bearer env:TOKEN2 --authz --free
-  zipia retest --run-dir runs/task_demo --goal "Continue authz testing" \\
-      --cookie @cookie1.txt --user2-cookie @cookie2.txt --authz --free
+Simple examples:
+  zipia retest --run-dir runs/task_demo
+  zipia retest --run-dir runs/task_demo --goal "Continue testing all endpoints"
+  zipia retest --run-dir runs/task_demo --goal "Continue with new goal" --bearer env:NEW_TOKEN
+  zipia retest --run-dir runs/task_demo --goal "Continue with cookie auth" --cookie @cookie.txt
 
-Classifies each finding as: Still reproducible / Fixed / Cannot confirm.
-Past runs with zero findings still continue: the saved target, goal, auth and
-graph are reused and a normal task cycle runs in the same run folder.
+Continue authz testing with updated bearer tokens:
+  export NEW_TOKEN1='primary_bearer_token'
+  export NEW_TOKEN2='second_bearer_token'
+  zipia retest --run-dir runs/task_demo \\
+      --goal "Continue authz testing with updated bearer tokens" \\
+      --bearer env:NEW_TOKEN1 --user2-bearer env:NEW_TOKEN2 --authz
+
+Continue with updated cookies:
+  zipia retest --run-dir runs/task_demo --goal "Continue authz testing" \\
+      --cookie @cookie1.txt --user2-cookie @cookie2.txt --authz
+
+Model choice (use one, not both):
+  --free                 Auto-pick a free model with failover
+  --model NAME           Use one specific model
 
 Options:
-  --run-dir DIR          Task run folder (report, graph, ledger, findings)
-  --goal "..."           New goal to attach and use for the continuation run
-  --bearer TOKEN         Primary bearer token for replay and continuation (@file, env:VAR or $VAR)
-  --cookie COOKIE        Primary Cookie header for replay and continuation (@file, env:VAR or $VAR)
-  --user2-bearer TOKEN   Second bearer token for two-account continuation (@file, env:VAR or $VAR)
-  --user2-cookie COOKIE  Second Cookie header for two-account continuation (@file, env:VAR or $VAR)
-  --authz                Run two-account authorization comparisons during continuation
-  --model NAME           Use one model (cannot be combined with --free)
-  --free                 Auto-pick a free model with failover (cannot be combined with --model)
+  --run-dir DIR          Past run folder (report, graph, ledger, findings)
+  --goal "..."           New goal for the continuation run
+  --bearer TOKEN         New primary bearer token for replay and continuation
+  --user2-bearer TOKEN   New second bearer token for authz testing
+  --cookie COOKIE        New primary cookie for replay and continuation
+  --user2-cookie COOKIE  New second cookie for authz testing
+  --authz                Run two-account authorization comparisons
   --insecure             Disable TLS verification
   --json                 Print results as JSON
-  -q, --quiet, --silent  Suppress all output (0 bytes/0 lines; flags are equivalent)
+  -q, --quiet, --silent  Suppress all output
 
 Good to know:
-  - Updates report.json / report.md, goal and findings history in place.
-  - Reuses coverage ledger, graph and past artifacts in the same run folder.
-  - Auto-connects to the default task (runs/default_task) with the updated goal.
+  - Works even when the past run has zero findings.
+  - Updates the goal and continues in the same run folder.
+  - Reuses the saved target, graph, coverage ledger, and findings.
+  - All six ZIPIA v7 upgrades and 3 workers run automatically.
 """
 DOCTOR_HELP = """ZIPIA DOCTOR - check installation and dependencies
 

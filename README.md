@@ -120,6 +120,14 @@ zipia fuzz -u 'http://target.local/api/items/FUZZ' \
 zipia fuzz -u 'http://target.local/api/items/FUZZ' \
   --bearer @token1.txt --user2-bearer @token2.txt --authz
 
+# Test one parameter with bearer auth.
+zipia fuzz -u 'http://target.local/api/v1/search?q=FUZZ' \
+  --bearer env:TOKEN
+
+# Test endpoints with bearer auth.
+zipia fuzz -u 'http://target.local/api/v1/FUZZ' \
+  --bearer env:TOKEN
+
 # Bearer auth with automatic free model failover.
 zipia fuzz -u 'http://target.local/api/items/FUZZ' \
   --bearer env:TOKEN --free
@@ -171,9 +179,13 @@ zipia retest --run-dir runs/task_<timestamp> --goal "Continue testing" \
   --cookie @cookie.txt \
   --model opencode/deepseek-v4.1-flash-free
 
-# Continue with two bearer tokens for authz testing
+# Continue with a new goal and updated bearer token
+zipia retest --run-dir runs/task_<timestamp> --goal "Continue with new goal" \
+  --bearer env:NEW_TOKEN
+
+# Continue authz testing with updated bearer tokens
 zipia retest --run-dir runs/task_<timestamp> --goal "Continue authz testing" \
-  --bearer env:TOKEN1 --user2-bearer env:TOKEN2 --authz --free
+  --bearer env:NEW_TOKEN1 --user2-bearer env:NEW_TOKEN2 --authz
 
 # Continue with two cookies for authz testing
 zipia retest --run-dir runs/task_<timestamp> --goal "Continue authz testing" \
