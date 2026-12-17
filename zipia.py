@@ -368,25 +368,26 @@ def _target_location_label(hit: Dict[str, Any], fallback: str = "") -> str:
 # ---------------------------------------------------------------------------
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _C_RESET = "\x1b[0m"
-_C_BOLD = "\x1b[1m"
-_C_DIM = "\x1b[2m"
+# 5-color palette only (no extra styles/banner colors).
 _C_RED = "\x1b[1;31m"
 _C_GREEN = "\x1b[1;32m"
 _C_YELLOW = "\x1b[1;33m"
-_C_BLUE = "\x1b[1;34m"
 _C_MAGENTA = "\x1b[1;35m"
 _C_CYAN = "\x1b[1;36m"
-_C_BRIGHT_GREEN = "\x1b[1;38;5;46m"
-_C_ORANGE = "\x1b[1;38;5;208m"
-_C_PINK = "\x1b[1;38;5;201m"
-_C_SKY = "\x1b[1;38;5;51m"
-_C_ELECTRIC = "\x1b[1;38;5;45m"
-_C_VIOLET = "\x1b[1;38;5;141m"
-_C_LIME = "\x1b[1;38;5;118m"
-_C_AMBER = "\x1b[1;38;5;220m"
-_C_TEAL = "\x1b[1;38;5;44m"
-_C_ROSE = "\x1b[1;38;5;198m"
-_C_RAINBOW = ("\x1b[1;38;5;51m", "\x1b[1;38;5;45m", "\x1b[1;38;5;141m", "\x1b[1;38;5;201m", "\x1b[1;38;5;208m", "\x1b[1;38;5;220m")
+_C_BOLD = ""
+_C_DIM = _C_CYAN
+# Compatibility aliases (all map to the 5-color palette).
+_C_BLUE = _C_CYAN
+_C_BRIGHT_GREEN = _C_GREEN
+_C_ORANGE = _C_YELLOW
+_C_PINK = _C_MAGENTA
+_C_SKY = _C_CYAN
+_C_ELECTRIC = _C_CYAN
+_C_VIOLET = _C_MAGENTA
+_C_LIME = _C_GREEN
+_C_AMBER = _C_YELLOW
+_C_TEAL = _C_CYAN
+_C_ROSE = _C_MAGENTA
 
 
 def _should_color(verbose: bool) -> bool:
@@ -397,21 +398,8 @@ def _should_color(verbose: bool) -> bool:
         return True
     if os.environ.get("NO_COLOR") is not None or env in ("0", "false", "no", "off", "never"):
         return False
-    # Verbose is an explicit request for a rich terminal view. Keep color on
-    # even when stderr is redirected so logs and CI captures stay readable.
+    # Verbose/color is the default experience; keep color on for captures too.
     return True
-
-
-def _rainbow_text(text: str) -> str:
-    out: List[str] = []
-    idx = 0
-    for ch in text:
-        if ch.isspace():
-            out.append(ch)
-            continue
-        out.append(_C_RAINBOW[idx % len(_C_RAINBOW)] + ch)
-        idx += 1
-    return "".join(out) + _C_RESET
 
 
 def _colorize_line(line: str) -> str:
@@ -423,67 +411,65 @@ def _colorize_line(line: str) -> str:
     if stripped.startswith("[!]") or low.startswith("error:"):
         code = _C_RED
     elif stripped.startswith("[hint]"):
-        code = _C_AMBER
-    elif stripped.startswith(":: Mode"):
-        return _rainbow_text(line)
+        code = _C_YELLOW
     elif stripped.startswith(":: Stage"):
-        code = _C_ELECTRIC
+        code = _C_CYAN
     elif stripped.startswith(":: Round"):
-        code = _C_ROSE
+        code = _C_MAGENTA
     elif stripped.startswith(":: Map"):
-        code = _C_LIME
+        code = _C_GREEN
     elif stripped.startswith(":: Baseline"):
-        code = _C_TEAL
+        code = _C_CYAN
     elif stripped.startswith(":: Findings") or stripped.startswith("[findings]"):
-        code = _C_BRIGHT_GREEN
+        code = _C_GREEN
     elif stripped.startswith(":: Status") and "incomplete" in low:
-        code = _C_ORANGE
+        code = _C_YELLOW
     elif stripped.startswith(":: Status"):
         code = _C_GREEN
     elif stripped.startswith(":: Evidence") or stripped.startswith(":: Tokens") or stripped.startswith(":: Telemetry"):
-        code = _C_VIOLET
+        code = _C_MAGENTA
     elif stripped.startswith(":: Graph"):
-        code = _C_ROSE
+        code = _C_CYAN
     elif stripped.startswith(":: Report") or stripped.startswith(":: Formats") or stripped.startswith(":: Artifacts"):
-        code = _C_SKY
+        code = _C_CYAN
     elif stripped.startswith("::"):
         code = _C_CYAN
     elif stripped.startswith("[map]"):
-        code = _C_LIME
+        code = _C_GREEN
     elif stripped.startswith("[brain]"):
-        code = _C_PINK
+        code = _C_MAGENTA
     elif stripped.startswith("[planner]"):
-        code = _C_ELECTRIC
+        code = _C_CYAN
     elif stripped.startswith("[worker"):
-        code = _C_BRIGHT_GREEN
+        code = _C_GREEN
     elif stripped.startswith("[retest]"):
-        code = _C_VIOLET
+        code = _C_MAGENTA
     elif stripped.startswith("[ffuf]"):
-        code = _C_SKY
+        code = _C_CYAN
     elif stripped.startswith(":: Team") or stripped.startswith(":: Task"):
-        code = _C_ROSE
+        code = _C_MAGENTA
     elif stripped.startswith(":: Coverage"):
-        code = _C_LIME
+        code = _C_GREEN
     elif stripped.startswith(":: Assets"):
-        code = _C_TEAL
+        code = _C_CYAN
     elif stripped.startswith("[hits]") or stripped.startswith("[state]"):
-        code = _C_GREEN if stripped.startswith("[hits]") else _C_TEAL
+        code = _C_GREEN if stripped.startswith("[hits]") else _C_CYAN
     elif stripped.startswith("[plan]"):
-        code = _C_AMBER
+        code = _C_YELLOW
     elif stripped.startswith("[anomaly]"):
-        code = _C_ORANGE
+        code = _C_YELLOW
     elif stripped.startswith("[oracles]"):
-        code = _C_VIOLET
+        code = _C_MAGENTA
     elif stripped.startswith("[pairwise]"):
-        code = _C_ORANGE
+        code = _C_YELLOW
     elif stripped.startswith("[novelty]"):
-        code = _C_VIOLET
+        code = _C_MAGENTA
     elif stripped.startswith("[reasoning]"):
-        code = _C_ELECTRIC
+        code = _C_CYAN
     elif stripped.startswith("[authz]") or stripped.startswith("[auth]"):
         code = _C_CYAN
     elif stripped.startswith("[wordlists]"):
-        code = _C_TEAL
+        code = _C_CYAN
     elif stripped.startswith("[*]"):
         code = _C_BOLD + _C_YELLOW
     elif stripped.startswith("target "):
@@ -492,13 +478,13 @@ def _colorize_line(line: str) -> str:
         if risk >= 70:
             code = _C_RED
         elif risk >= 45:
-            code = _C_ORANGE
+            code = _C_YELLOW
         elif risk >= 20:
-            code = _C_AMBER
+            code = _C_YELLOW
         else:
-            code = _C_LIME
+            code = _C_GREEN
     elif stripped.startswith(("locations=", "sources=")):
-        code = _C_TEAL
+        code = _C_CYAN
     elif stripped.startswith("norm_hash="):
         code = _C_DIM
     elif stripped.startswith("snippet="):
@@ -507,8 +493,8 @@ def _colorize_line(line: str) -> str:
         sev = re.match(r"^\s*(?:[-*]\s*)?\[?(CRITICAL|HIGH|MEDIUM|LOW|INFO)\]", stripped, re.I).group(1).upper()
         code = {
             "CRITICAL": _C_RED,
-            "HIGH": _C_ORANGE,
-            "MEDIUM": _C_AMBER,
+            "HIGH": _C_YELLOW,
+            "MEDIUM": _C_YELLOW,
             "LOW": _C_CYAN,
             "INFO": _C_DIM,
         }.get(sev, _C_DIM)
@@ -4260,34 +4246,6 @@ def run_fuzz(args: argparse.Namespace) -> int:
     }
     if ssrf_enabled:
         dirs["oast"] = _ensure_subdir(args.output, "oast")
-    brain = Brain(
-        model=args.model,
-        timeout=args.brain_timeout,
-        cwd=None,
-        verbose=args.verbose,
-        api_base=getattr(args, "api_base", None),
-        api_key=getattr(args, "llm_api_key", None),
-        api_model=getattr(args, "api_model", None),
-        max_retries=getattr(args, "model_retries", 3),
-        escalation_model=getattr(args, "escalation_model", None),
-        free_mode=bool(getattr(args, "free", False)),
-    )
-    print(f"zipia {TOOL_VERSION} :: ffuf engine + AI brain", file=sys.stderr)
-    print(f":: Notice : authorized testing only", file=sys.stderr)
-    print(f":: Method : {tmpl.method}", file=sys.stderr)
-    print(f":: URL    : {tmpl.url}", file=sys.stderr)
-    print(
-        f":: Brain  : {MODEL_DISPLAY_NAME} ({args.model} -> {brain.model}; backend={brain.backend}"
-        + (f", api_model={brain.api_model}" if brain.api_base else "")
-        + ")",
-        file=sys.stderr,
-    )
-    print(f":: Engine : ffuf -input-cmd ({getattr(args, 'input_provider', 'fast')}) | rounds={args.rounds} x {args.count} | try_harder={bool(getattr(args, 'try_harder', False))}", file=sys.stderr)
-    if framework_mode:
-        print(f":: Scan   : {selection.get('banner')}", file=sys.stderr)
-    print(f":: Output : {args.output}", file=sys.stderr)
-    if args.verbose:
-        print(":: Mode   : VERBOSE :: color ON :: buckled up for endpoint mapping -> multi-target fuzzing -> deep analysis", file=sys.stderr)
 
     graph_html_path = os.path.join(args.output, "graph.html")
     graph_json_path = os.path.join(args.output, "graph.json")
@@ -4343,14 +4301,42 @@ def run_fuzz(args: argparse.Namespace) -> int:
         write_graph_files(graph)
         return graph
 
-    # Start the live graph immediately when Zipia starts.
+    # Start the live graph immediately at run start (before any other stage).
     try:
         update_live_graph()
         graph_server = start_graph_server(args.output)
-        print(f":: Graph : live at {graph_server['url']}", file=sys.stderr)
     except Exception as exc:
         warnings.append(f"live graph server unavailable: {sanitize_error_message(exc)}")
+    brain = Brain(
+        model=args.model,
+        timeout=args.brain_timeout,
+        cwd=None,
+        verbose=args.verbose,
+        api_base=getattr(args, "api_base", None),
+        api_key=getattr(args, "llm_api_key", None),
+        api_model=getattr(args, "api_model", None),
+        max_retries=getattr(args, "model_retries", 3),
+        escalation_model=getattr(args, "escalation_model", None),
+        free_mode=bool(getattr(args, "free", False)),
+    )
+    print(f"zipia {TOOL_VERSION} :: ffuf engine + AI brain", file=sys.stderr)
+    if graph_server is not None:
+        print(f":: Graph : live at {graph_server['url']}", file=sys.stderr)
+    else:
         print(f":: Graph : saved at {graph_html_path}", file=sys.stderr)
+    print(f":: Notice : authorized testing only", file=sys.stderr)
+    print(f":: Method : {tmpl.method}", file=sys.stderr)
+    print(f":: URL    : {tmpl.url}", file=sys.stderr)
+    print(
+        f":: Brain  : {MODEL_DISPLAY_NAME} ({args.model} -> {brain.model}; backend={brain.backend}"
+        + (f", api_model={brain.api_model}" if brain.api_base else "")
+        + ")",
+        file=sys.stderr,
+    )
+    print(f":: Engine : ffuf -input-cmd ({getattr(args, 'input_provider', 'fast')}) | rounds={args.rounds} x {args.count} | try_harder={bool(getattr(args, 'try_harder', False))}", file=sys.stderr)
+    if framework_mode:
+        print(f":: Scan   : {selection.get('banner')}", file=sys.stderr)
+    print(f":: Output : {args.output}", file=sys.stderr)
     print(
         f":: Stages : auth -> map -> baseline -> payload-plan -> fuzz x{args.rounds} -> "
         f"analyze/adapt -> " + ("authz -> " if args.authz else "") + "report",
@@ -7673,7 +7659,7 @@ def add_scan_options(ap: argparse.ArgumentParser, *, require_goal: bool = False)
     g.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
     g.add_argument("--output", default=None, help="output folder (default ./runs/<timestamp>)")
     g.add_argument("-q", "--silent", action="store_true", help="quiet progress")
-    g.add_argument("-v", "--verbose", action="store_true", help="detailed colorful output")
+    g.add_argument("-v", "--verbose", action="store_true", default=True, help="verbose colorful output (default: on)")
     # Advanced tuning options were removed from the CLI; keep internal defaults.
     ap.set_defaults(
         request=None,
@@ -10034,7 +10020,7 @@ Key options:
   --authz                Test IDOR/BOLA between two accounts
   --free / --model NAME  Use a free model or pick one
   --output DIR           Output folder (default runs/<timestamp>)
-  -q, --silent / -v      Quiet / colorful detailed output
+  -q, --silent / -v      Quiet / verbose colorful output (default: on)
 
 Good to know:
   - Mapping (URLs, endpoints, URL parameters, parameters, custom headers) runs first automatically.
@@ -10064,7 +10050,7 @@ Key options:
   --authz                Verify two-account authorization
   --show-credentials     Show generated passwords
   --timeout N / --insecure   Timeout / skip TLS verification
-  -q, --silent / -v      Quiet / detailed output
+  -q, --silent / -v      Quiet / verbose colorful output (default: on)
 
 Good to know:
   - Secrets are redacted unless --show-credentials is set.
@@ -10095,7 +10081,7 @@ Key options:
   --user/--user2, --cookie/--user2-cookie, --bearer/--user2-bearer   Identities
   --free / --model NAME  Use a free model or pick one
   --output DIR           Output folder (default runs/task_<timestamp>)
-  -q, --silent / -v      Quiet / colorful detailed view
+  -q, --silent / -v      Quiet / verbose colorful view (default: on)
 
 Good to know:
   - Planner wakes on graph changes; workers claim one intent each and write results back.
@@ -10120,7 +10106,7 @@ Options:
   --goal "..."           Goal to attach/update for retest (saved to default task)
   --insecure             Disable TLS verification
   --json                 Print results as JSON
-  -q, --silent / -v      Quiet / verbose output
+  -q, --silent / -v      Quiet / verbose colorful output (default: on)
 
 Good to know:
   - Updates report.json / report.md and findings history in place.
@@ -10368,7 +10354,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     auth_p.add_argument("--goal", default=None, help="goal / instruction for this auth check")
     auth_p.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
     auth_p.add_argument("-q", "--silent", action="store_true")
-    auth_p.add_argument("-v", "--verbose", action="store_true")
+    auth_p.add_argument("-v", "--verbose", action="store_true", default=True)
     auth_p.add_argument("--show-credentials", action="store_true", help="show generated account passwords in output (default: redacted)")
     auth_p.set_defaults(
         request=None,
@@ -10425,7 +10411,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     retest_p.add_argument("--insecure", action="store_true", help="disable TLS verification")
     retest_p.add_argument("--json", action="store_true", help="print results as JSON")
     retest_p.add_argument("-q", "--silent", action="store_true")
-    retest_p.add_argument("-v", "--verbose", action="store_true")
+    retest_p.add_argument("-v", "--verbose", action="store_true", default=True)
     retest_p.set_defaults(timeout=10.0, delay=0.0, all_findings=False)
 
     # Beginner-friendly help: every command owns a short help + examples.
@@ -10533,6 +10519,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         orig_stderr = sys.stderr
         if getattr(args, "silent", False):
             sys.stderr = open(os.devnull, "w")
+        elif _should_color(bool(getattr(args, "verbose", True))):
+            sys.stderr = _ColorizingStream(orig_stderr)
         try:
             return run_retest_command(args)
         finally:
@@ -10552,6 +10540,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         orig_stderr = sys.stderr
         if getattr(args, "silent", False):
             sys.stderr = open(os.devnull, "w")
+        elif _should_color(bool(getattr(args, "verbose", True))):
+            sys.stderr = _ColorizingStream(orig_stderr)
         try:
             tmpl, _ = build_template(args, require_keyword=False)
             auth_goal = resolve_goal_with_default(

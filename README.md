@@ -4,7 +4,6 @@
 [![ffuf engine](https://img.shields.io/badge/engine-ffuf%202.1-111827?style=flat-square)](https://github.com/ffuf/ffuf)
 [![AI brain](https://img.shields.io/badge/brain-DeepSeek%20V4.1%20Flash%201214-06b6d4?style=flat-square)](https://opencode.ai/)
 
-![zipia banner](assets/banner.svg)
 
 Zipia is a smart fuzzing agent: it maps the target first, uses **ffuf** for HTTP fuzzing, adds an AI brain for payload planning, review and authentication, and writes a clear report. It ships as one executable and is installed as `zipia`.
 
@@ -177,7 +176,7 @@ Core options only; everything else is automatic with sensible defaults.
 --insecure             Disable TLS verification
 --output DIR           Output folder (default runs/<timestamp>)
 -q, --silent           Quiet progress
--v, --verbose          Colorful detailed progress
+-v, --verbose          Verbose colorful progress (on by default)
 ```
 
 Task mode adds `--goal`, `--workers`, `--task-timeout`, and `--no-retest`.
