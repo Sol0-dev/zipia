@@ -102,6 +102,8 @@ from zipia_discovery import (
     synthetic_novel_payloads,
     timing_oracle,
 )
+from agent import FindingsStore, Retester, TaskConfig, TaskRunner
+from agent.findings import FLAG_RE
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROVIDER_PATH = os.path.join(SCRIPT_DIR, "zipia_input.py")
@@ -450,8 +452,20 @@ def _colorize_line(line: str) -> str:
         code = _C_LIME
     elif stripped.startswith("[brain]"):
         code = _C_PINK
+    elif stripped.startswith("[planner]"):
+        code = _C_ELECTRIC
+    elif stripped.startswith("[worker"):
+        code = _C_BRIGHT_GREEN
+    elif stripped.startswith("[retest]"):
+        code = _C_VIOLET
     elif stripped.startswith("[ffuf]"):
         code = _C_SKY
+    elif stripped.startswith(":: Team") or stripped.startswith(":: Task"):
+        code = _C_ROSE
+    elif stripped.startswith(":: Coverage"):
+        code = _C_LIME
+    elif stripped.startswith(":: Assets"):
+        code = _C_TEAL
     elif stripped.startswith("[hits]") or stripped.startswith("[state]"):
         code = _C_GREEN if stripped.startswith("[hits]") else _C_TEAL
     elif stripped.startswith("[plan]"):
@@ -4321,10 +4335,10 @@ def run_fuzz(args: argparse.Namespace) -> int:
     try:
         update_live_graph()
         graph_server = start_graph_server(args.output)
-        print(f":: Graph  : live at {graph_server['url']} (saved at {graph_html_path})", file=sys.stderr)
+        print(f":: Graph : live at {graph_server['url']}", file=sys.stderr)
     except Exception as exc:
         warnings.append(f"live graph server unavailable: {sanitize_error_message(exc)}")
-        print(f":: Graph  : saved at {graph_html_path}", file=sys.stderr)
+        print(f":: Graph : saved at {graph_html_path}", file=sys.stderr)
     print(
         f":: Stages : auth -> map -> baseline -> payload-plan -> fuzz x{args.rounds} -> "
         f"analyze/adapt -> " + ("authz -> " if args.authz else "") + "report",
@@ -4448,7 +4462,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
                 "elapsed_seconds": round(time.monotonic() - map_started, 3),
             }
             warnings.append(f"endpoint mapping failed, falling back to seed target: {exc}")
-        if not targets and any(
+        if not targets and (
             tmpl.keyword in tmpl.url
             or tmpl.data is not None and tmpl.keyword in str(tmpl.data)
             or any(tmpl.keyword in v for _, v in tmpl.headers)
@@ -4470,7 +4484,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "errors": [],
             "elapsed_seconds": 0.0,
         }
-        if any(
+        if (
             tmpl.keyword in tmpl.url
             or tmpl.data is not None and tmpl.keyword in str(tmpl.data)
             or any(tmpl.keyword in v for _, v in tmpl.headers)
@@ -5431,7 +5445,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
     save_state_graph(state_graph_path, state_graph)
     write_graph_files(state_graph)
     if graph_server is not None:
-        print(f":: Graph  : live at {graph_server['url']} (final snapshot at {graph_html_path})", file=sys.stderr)
+        print(f":: Graph : final snapshot at {graph_html_path}", file=sys.stderr)
     sg_summary = state_graph.get("summary") or {}
     print(
         f"[state] graph nodes={sg_summary.get('nodes', 0)} edges={sg_summary.get('edges', 0)} "
@@ -7771,6 +7785,1612 @@ def add_scan_options(ap: argparse.ArgumentParser) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Event-driven planner + worker agent task mode (CLI: zipia task ...)
+# ---------------------------------------------------------------------------
+GENERIC_CANARY_FALLBACK = [
+    ("'\"", "sqli", "quote/error probe"),
+    ("' OR '1'='1' --", "sqli", "quoted tautology"),
+    ("{{7*7}}", "ssti", "template arithmetic canary"),
+    ("${7*7}", "ssti", "nested template canary"),
+    ("../../../../etc/passwd", "lfi", "path traversal canary"),
+    ("<svg onload=alert(1)>", "xss", "svg handler canary"),
+    (";id", "cmdi", "command separator canary"),
+    ("$(id)", "cmdi", "command substitution canary"),
+    ("//evil.example/", "open_redirect", "protocol-relative redirect probe"),
+    ('{"$ne":null}', "nosqli", "nosql operator probe"),
+    ("__proto__[isAdmin]=true", "prototype_pollution", "prototype pollution probe"),
+    ("%0d%0aX-Zipia-Canary: 1", "crlf", "header injection canary"),
+]
+
+
+def _safe_label(value: Any) -> str:
+    text = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or "intent"))[:80]
+    return text or "intent"
+
+
+def _query_param_names(url: str) -> List[str]:
+    names: List[str] = []
+    try:
+        query = urlparse(url).query
+    except Exception:
+        query = ""
+    for part in query.split("&"):
+        if "=" in part:
+            name = unquote_plus(part.split("=", 1)[0])
+            if name and name not in names:
+                names.append(name)
+    return names
+
+
+def _replace_query_param(url: str, param: str, new_value: str) -> str:
+    p = urlparse(url)
+    pairs = []
+    replaced = False
+    for part in (p.query or "").split("&"):
+        if not part:
+            continue
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if unquote_plus(k) == param:
+                pairs.append(f"{k}={new_value}")
+                replaced = True
+            else:
+                pairs.append(part)
+        else:
+            pairs.append(part)
+    if not replaced:
+        pairs.append(f"{quote(param, safe='')}={new_value}")
+    return p._replace(query="&".join(pairs)).geturl()
+
+
+def _payload_classify(raw: str) -> Tuple[str, str]:
+    p = str(raw or "")
+    low = p.lower()
+    if any(tok in low for tok in ("union", "select", "' or", "' and", "sleep(", "waitfor", "sqlite")) or p.strip() in ("'", "''", '"'):
+        return "sqli", "SQL injection payload from planner"
+    if any(tok in p for tok in ("{{", "}}", "${", "<%")):
+        return "ssti", "template arithmetic/expression payload"
+    if any(tok in low for tok in ("<script", "<svg", "onerror", "onload", "alert(", "javascript:")):
+        return "xss", "cross-site scripting canary"
+    if "../" in p or "..%2f" in low or "/etc/passwd" in low or "..\\" in p:
+        return "lfi", "path traversal canary"
+    if any(tok in p for tok in ("$(", "`", ";id", "|id", "&&id", ";whoami")):
+        return "cmdi", "command injection canary"
+    if "__proto__" in low or "constructor[prototype]" in low:
+        return "prototype_pollution", "prototype pollution probe"
+    if "$ne" in low or "$gt" in low or "nosql" in low:
+        return "nosqli", "NoSQL operator probe"
+    if "%0d%0a" in low or "\r\n" in p:
+        return "crlf", "CRLF/header injection canary"
+    if "evil." in low or p.strip().startswith("//") or "redirect" in low:
+        return "open_redirect", "open redirect probe"
+    if "http://" in low or "https://" in low:
+        return "ssrf", "outbound URL probe"
+    return "generic", "planner payload"
+
+
+def _template_spec_from_target(target: FuzzTarget) -> Dict[str, Any]:
+    t = target.template
+    return {
+        "id": target.id,
+        "label": target.label,
+        "method": t.method,
+        "url": t.url,
+        "headers": [list(h) for h in t.headers],
+        "data": t.data,
+        "keyword": t.keyword,
+        "endpoint": target.endpoint,
+        "endpoint_id": target.endpoint_id,
+        "param": target.param,
+        "location": target.location,
+        "source": target.source,
+        "tags": list(target.risk_tags),
+        "risk_score": target.risk_score,
+    }
+
+
+class ZipiaTaskEngine:
+    """Executes one planner intent using Zipia's mapping, ffuf, enrichment and brain.
+
+    The executor only sees the intent, the configured target/context and
+    Zipia's own mapping, ffuf, enrichment and brain tools.
+    """
+
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        tmpl: RequestTemplate,
+        primary: Identity,
+        secondary: Optional[Identity],
+        base_cookie: str,
+        brain: Brain,
+        work_root: str,
+    ) -> None:
+        self.args = args
+        self.tmpl = tmpl
+        self.primary = primary
+        self.secondary = secondary
+        self.base_cookie = base_cookie
+        self.brain = brain
+        self.work_root = work_root
+        self.verify_tls = not getattr(args, "insecure", False)
+        self._surface_cache: Optional[Dict[str, Any]] = None
+        self._payload_lock = threading.Lock()
+        self._seen_payloads: Dict[str, set] = {}
+
+    # ------------------------------------------------------------------
+    # helpers
+    # ------------------------------------------------------------------
+    def _identities_public(self) -> List[Dict[str, Any]]:
+        return identities_public(self.primary, self.secondary)
+
+    def _base_context(self, template: RequestTemplate, baseline: Dict[str, Any], intent: Dict[str, Any]) -> Dict[str, Any]:
+        data = intent.get("data") or {}
+        extra: Dict[str, Any] = {
+            "intent_summary": str(intent.get("label") or data.get("summary") or "")[:400],
+            "focus": str(data.get("focus") or "")[:400],
+        }
+        if self._surface_cache:
+            extra["mapped_surface_summary"] = {
+                k: (self._surface_cache.get("summary") or {}).get(k)
+                for k in ("urls", "endpoints", "url_parameters", "parameters", "custom_headers")
+            }
+        ctx = brain_context(template, baseline, self._identities_public(), extra)
+        return ctx
+
+    def _make_template(self, intent: Dict[str, Any]) -> FuzzTarget:
+        data = dict(intent.get("data") or {})
+        spec = data.get("target_spec")
+        if isinstance(spec, dict) and spec.get("url"):
+            for key in (
+                "url",
+                "method",
+                "headers",
+                "data",
+                "keyword",
+                "param",
+                "location",
+                "endpoint",
+                "endpoint_id",
+                "id",
+                "label",
+                "source",
+                "risk_tags",
+                "tags",
+                "risk_score",
+            ):
+                if key in spec and spec.get(key) is not None:
+                    data[key] = spec[key]
+        target = str(data.get("target") or data.get("url") or self.tmpl.url or "")
+        method = str(data.get("method") or self.tmpl.method or "GET").upper()
+        keyword = str(data.get("keyword") or self.tmpl.keyword or "FUZZ")
+        raw_headers = data.get("headers")
+        if isinstance(raw_headers, dict):
+            headers = [(str(k), str(v)) for k, v in raw_headers.items()]
+        elif isinstance(raw_headers, list):
+            headers = [(str(k), str(v)) for k, v in raw_headers]
+        else:
+            headers = list(self.tmpl.headers)
+        body = data.get("data") if data.get("data") is not None else None
+        url = target
+        param = str(data.get("param") or "")
+        location = str(data.get("location") or "")
+        fuzz_present = (
+            keyword in url
+            or (body is not None and keyword in str(body))
+            or any(keyword in v for _, v in headers)
+        )
+        if not fuzz_present:
+            p = urlparse(url)
+            qparams = _query_param_names(url)
+            if location == "header" and param:
+                replaced = False
+                headers = [
+                    (hk, keyword if hk.lower() == param.lower() else hv)
+                    for hk, hv in headers
+                ]
+                replaced = any(hk.lower() == param.lower() for hk, _ in headers)
+                if not replaced:
+                    headers.append((param, keyword))
+            elif location == "cookie" and param:
+                cookie_header = ""
+                rest: List[Tuple[str, str]] = []
+                for hk, hv in headers:
+                    if hk.lower() == "cookie":
+                        cookie_header = hv
+                    else:
+                        rest.append((hk, hv))
+                cookie_header = (cookie_header + "; " if cookie_header else "") + f"{param}={keyword}"
+                headers = rest + [("Cookie", cookie_header)]
+            elif location == "path" or (not qparams and p.path.rstrip("/").count("/") >= 2 and data.get("location") == "path"):
+                segs = (p.path or "/").split("/")
+                for i in range(len(segs) - 1, -1, -1):
+                    if segs[i]:
+                        segs[i] = keyword
+                        break
+                url = p._replace(path="/".join(segs)).geturl()
+            elif location in ("json", "form") and param:
+                body_text = str(body) if body is not None else ""
+                ctype = ""
+                for hk, hv in headers:
+                    if hk.lower() == "content-type":
+                        ctype = hv.lower()
+                if location == "json" or "json" in ctype or body_text.lstrip().startswith(("{", "[")):
+                    try:
+                        obj = json.loads(body_text) if body_text.strip() else {}
+                    except Exception:
+                        obj = None
+                    if isinstance(obj, dict):
+                        obj[param] = keyword
+                        body = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+                    else:
+                        body = body_text + ("" if not body_text or body_text.endswith("&") else "&") + f"{param}={keyword}"
+                    if not any(hk.lower() == "content-type" for hk, _ in headers):
+                        headers.append(("Content-Type", "application/json"))
+                else:
+                    pairs = [x for x in body_text.split("&") if x]
+                    pairs = [x for x in pairs if unquote_plus(x.split("=", 1)[0]) != param]
+                    pairs.append(f"{param}={keyword}")
+                    body = "&".join(pairs)
+            elif qparams:
+                chosen = param if param in qparams else qparams[0]
+                url = _replace_query_param(url, chosen, keyword)
+                param = chosen
+                location = "query"
+            elif body is not None:
+                body = str(body) + ("" if str(body).endswith("&") else "&") + f"{param or 'q'}={keyword}"
+                location = "form"
+            else:
+                chosen = param or "q"
+                url = _replace_query_param(url, chosen, keyword)
+                param = chosen
+                location = "query"
+        label = str(data.get("label") or f"{method} {urlparse(url).path or '/'}")
+        return FuzzTarget(
+            id=str(data.get("id") or data.get("target_id") or "intent"),
+            template=RequestTemplate(url=url, method=method, headers=headers, data=body, keyword=keyword),
+            label=label,
+            endpoint=str(data.get("endpoint") or f"{urlparse(url).scheme}://{urlparse(url).netloc}{urlparse(url).path or '/'}"),
+            param=param,
+            location=location,
+            source=str(data.get("source") or "agent-intent"),
+            endpoint_id=str(data.get("endpoint_id") or ""),
+            risk_tags=[str(t) for t in (data.get("risk_tags") or data.get("tags") or [])],
+            risk_score=int(data.get("risk_score") or 0) if str(data.get("risk_score") or "0").isdigit() else 0,
+        )
+
+    def _send_raw(
+        self,
+        method: str,
+        url: str,
+        headers: Dict[str, str],
+        body: Optional[str],
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        request = {"method": method, "url": url, "headers": dict(headers), "body": body}
+        try:
+            r = requests.request(
+                method,
+                url,
+                headers=headers,
+                data=body,
+                timeout=self.args.timeout,
+                allow_redirects=False,
+                verify=self.verify_tls,
+            )
+            text = r.text if r.text is not None else (r.content or b"").decode("utf-8", "replace")
+            response = {
+                "status": r.status_code,
+                "headers": {k.lower(): v for k, v in r.headers.items()},
+                "body": text,
+                "length": len(r.content or b""),
+                "content_type": r.headers.get("content-type", ""),
+                "error": "",
+            }
+        except requests.RequestException as exc:
+            response = {
+                "status": 0,
+                "headers": {},
+                "body": "",
+                "length": 0,
+                "content_type": "",
+                "error": str(exc)[:300],
+            }
+        return request, response
+
+    def _apply_multi_values(
+        self,
+        method: str,
+        url: str,
+        headers: Dict[str, str],
+        body: Optional[str],
+        specs: List[Dict[str, str]],
+        values: Dict[str, str],
+    ) -> Tuple[str, Dict[str, str], Optional[str]]:
+        from urllib.parse import parse_qsl, urlencode
+
+        headers = dict(headers)
+        p = urlparse(url)
+        query_pairs = parse_qsl(p.query, keep_blank_values=True)
+        json_obj: Optional[Dict[str, Any]] = None
+        form_pairs: Optional[List[Tuple[str, str]]] = None
+        ctype = ""
+        for k, v in headers.items():
+            if k.lower() == "content-type":
+                ctype = v.lower()
+        if body and ("json" in ctype or body.lstrip().startswith(("{", "["))):
+            try:
+                obj = json.loads(body)
+                if isinstance(obj, dict):
+                    json_obj = obj
+            except Exception:
+                json_obj = None
+        elif body:
+            form_pairs = parse_qsl(body, keep_blank_values=True)
+        for spec in specs:
+            name = str(spec.get("name") or "")
+            loc = str(spec.get("location") or "query").lower()
+            value = str(values.get(name) if name in values else "1")
+            if not name:
+                continue
+            if loc in ("query", "url"):
+                found = False
+                for i, (k, _v) in enumerate(query_pairs):
+                    if k == name:
+                        query_pairs[i] = (k, value)
+                        found = True
+                if not found:
+                    query_pairs.append((name, value))
+            elif loc == "path":
+                segs = (p.path or "/").split("/")
+                for i in range(len(segs) - 1, -1, -1):
+                    if segs[i]:
+                        segs[i] = quote(value, safe="")
+                        break
+                p = p._replace(path="/".join(segs))
+            elif loc == "header":
+                matched = False
+                for hk in list(headers):
+                    if hk.lower() == name.lower():
+                        headers[hk] = value
+                        matched = True
+                if not matched:
+                    headers[name] = value
+            elif loc == "cookie":
+                cookie = headers.get("Cookie") or headers.get("cookie") or ""
+                parts = [x for x in cookie.split(";") if x.strip() and not x.strip().startswith(name + "=")]
+                parts.append(f"{name}={value}")
+                headers["Cookie"] = "; ".join(parts)
+            elif loc == "json":
+                if json_obj is None:
+                    json_obj = {}
+                json_obj[name] = value
+            elif loc in ("form", "body"):
+                if form_pairs is None:
+                    form_pairs = []
+                found = False
+                for i, (k, _v) in enumerate(form_pairs):
+                    if k == name:
+                        form_pairs[i] = (k, value)
+                        found = True
+                if not found:
+                    form_pairs.append((name, value))
+        if json_obj is not None:
+            body = json.dumps(json_obj, ensure_ascii=False, separators=(",", ":"))
+            if not any(k.lower() == "content-type" for k in headers):
+                headers["Content-Type"] = "application/json"
+        elif form_pairs is not None and body is not None:
+            body = urlencode(form_pairs)
+            if not any(k.lower() == "content-type" for k in headers):
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+        new_url = p._replace(query=urlencode(query_pairs)).geturl() if query_pairs else p._replace(query="").geturl()
+        return new_url, headers, body
+
+    def _run_multi_param(self, intent: Dict[str, Any], worker: Any) -> Dict[str, Any]:
+        intent_id = intent["id"]
+        data = intent.get("data") or {}
+        started = time.monotonic()
+        target = self._make_template(intent)
+        template = target.template
+        raw_specs = data.get("parameters") if isinstance(data.get("parameters"), list) else []
+        specs: List[Dict[str, str]] = []
+        for item in raw_specs:
+            if isinstance(item, dict) and item.get("name"):
+                specs.append({"name": str(item.get("name")), "location": str(item.get("location") or "query")})
+            elif isinstance(item, str) and item:
+                specs.append({"name": item, "location": "query"})
+        if len(specs) < 2:
+            return self._run_fuzz(intent, worker)
+        specs = specs[:6]
+        names = [s["name"] for s in specs]
+        base_url = template.url.replace(template.keyword, "1")
+        method = template.method
+        base_headers = {k: v.replace(template.keyword, "1") for k, v in effective_headers(template, self.primary, self.base_cookie)}
+        base_body = template.data.replace(template.keyword, "1") if template.data is not None else None
+        baseline = probe_baseline(template, self.primary, self.base_cookie, self.args.timeout, self.verify_tls)
+        worker.activity(
+            intent_id,
+            "multi_param_start",
+            target=base_url,
+            summary=f"bounded multi-parameter probes for {', '.join(names)} on {base_url}",
+            extra={"parameters": specs},
+        )
+        # Benign baseline with all parameters present.
+        b_req, b_resp = self._send_raw(
+            method,
+            *self._apply_multi_values(
+                method, base_url, base_headers, base_body, specs, {n: "1" for n in names}
+            ),
+        )
+        baseline_norm = canonicalize_body(str(b_resp.get("body") or ""), ["1"])
+        baseline_status = b_resp.get("status")
+        baseline_len = b_resp.get("length") or 0
+        canaries = [p for p, _cat, _tech in GENERIC_CANARY_FALLBACK]
+        combos: List[Dict[str, str]] = []
+        # Rotate canary values across parameters; bounded to 5 combined probes.
+        for i in range(min(5, max(3, len(canaries)))):
+            vals = {}
+            for j, spec in enumerate(specs):
+                vals[spec["name"]] = canaries[(i * len(specs) + j) % len(canaries)]
+            if vals not in combos:
+                combos.append(vals)
+        hits: List[Dict[str, Any]] = []
+        captured: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
+        for combo_idx, vals in enumerate(combos):
+            url, headers, body = self._apply_multi_values(method, base_url, base_headers, base_body, specs, vals)
+            req, resp = self._send_raw(method, url, headers, body)
+            resp_body = str(resp.get("body") or "")
+            if not resp.get("status"):
+                continue
+            payloads = [vals[n] for n in names]
+            signals: List[str] = []
+            for pv in payloads:
+                for sig in canary_signals(pv, resp_body, headers=resp.get("headers") or {}, location=str(resp.get("headers", {}).get("location") or ""), target_url=template.url):
+                    if sig not in signals:
+                        signals.append(sig)
+            signal_markers = extract_signal_markers(resp_body)
+            norm = canonicalize_body(resp_body, payloads)
+            baseline_like = bool(
+                resp.get("status") == baseline_status and norm == baseline_norm and not signals
+            )
+            if norm == baseline_norm:
+                signals = [
+                    s
+                    for s in signals
+                    if s not in DETERMINISTIC_CONTENT_SIGNALS
+                    and not s.startswith(BODY_CANARY_SIGNAL_PREFIXES)
+                    and s != "possible_unescaped_xss_reflection"
+                ]
+            hit = {
+                "payload": payloads[0],
+                "extra_payloads": payloads[1:],
+                "category": "multi-parameter",
+                "technique": f"pairwise/multi-parameter probe ({'+'.join(names)})",
+                "rationale": f"combined values for {', '.join(names)}",
+                "status": resp.get("status"),
+                "length": resp.get("length"),
+                "words": len(resp_body.split()),
+                "lines": resp_body.count("\n") + 1,
+                "content_type": resp.get("content_type") or "",
+                "location": resp.get("headers", {}).get("location", ""),
+                "url": url,
+                "baseline_status": baseline_status,
+                "baseline_length": baseline_len,
+                "delta_length": int(resp.get("length") or 0) - int(baseline_len or 0),
+                "signals": signals,
+                "signal_markers": signal_markers,
+                "baseline_like": baseline_like,
+                "reflected": any(p in resp_body or unquote(p) in resp_body for p in payloads if len(p) >= 3),
+                "norm_hash": body_hash(norm),
+                "shape_signature": response_shape_signature(resp_body, resp.get("content_type") or ""),
+                "body_snippet": clean_body_snippet(resp_body, 320),
+                "target_method": method,
+                "target_label": target.label,
+                "endpoint": target.endpoint,
+                "param": f"{'+'.join(names)}",
+                "target_location": "multi",
+                "pairwise": {
+                    "params": specs,
+                    "values": vals,
+                    "param_a": names[0],
+                    "param_b": names[1],
+                    "payload_a": payloads[0],
+                    "payload_b": payloads[1],
+                },
+            }
+            hit["score"] = ffuf_result_score(hit, {"status": baseline_status, "length": baseline_len})
+            hits.append(hit)
+            captured[payloads[0]] = (req, resp)
+            worker.activity(
+                intent_id,
+                "multi_param_probe",
+                target=url,
+                payload=payloads[0][:120],
+                status="signal" if signals else "no_signal",
+                summary=f"combo {combo_idx + 1}/{len(combos)} HTTP {resp.get('status')} {resp.get('length')}B signals={','.join(signals)[:100]}",
+            )
+        enriched = sorted(hits, key=lambda h: h.get("score") or 0, reverse=True)
+        anomalous = [h for h in enriched if not h.get("baseline_like") or h.get("signals")]
+        findings_raw = promote_deterministic_findings(enriched, [], template.url)
+        analysis_summary = ""
+        if self.brain is not None and anomalous:
+            try:
+                selected = select_hits_for_brain(enriched, min(6, int(getattr(self.args, "max_analyze_hits", 8) or 8)))
+                ctx = self._base_context(template, baseline, intent)
+                ctx["multi_parameter"] = {"parameters": specs, "count": len(combos)}
+                analysis, _ = self.brain.analyze_round(
+                    ctx,
+                    round_num=1,
+                    hits=[hit_for_brain(h) for h in selected],
+                    next_count=0,
+                    avoid=[],
+                    reasoning_tier="cheap",
+                )
+                analysis_summary = str(analysis.get("summary") or "")
+                confirmed, _leads = split_model_findings(analysis.get("findings") or [])
+                findings_raw = merge_findings(findings_raw, merge_findings([], confirmed))
+                findings_raw = promote_deterministic_findings(enriched, findings_raw, template.url)
+            except BrainError:
+                pass
+        findings_payload: List[Dict[str, Any]] = []
+        for f in findings_raw[:6]:
+            if not isinstance(f, dict):
+                continue
+            f_payload = str(f.get("payload") or "")
+            hit = next((h for h in enriched if str(h.get("payload") or "") == f_payload), None)
+            req_resp = captured.get(f_payload) or next(iter(captured.values()), (None, None))
+            if req_resp[0] is None:
+                continue
+            req, resp = req_resp
+            body = str(resp.get("body") or "")
+            flag = (FLAG_RE.findall(body) or [""])[0]
+            markers = [flag] if flag else []
+            if hit:
+                for val in (hit.get("signal_markers") or {}).values():
+                    if isinstance(val, str) and 4 <= len(val) <= 200 and val not in markers:
+                        markers.append(val)
+            reproduce = {"status": resp.get("status"), "length": resp.get("length")}
+            if markers:
+                reproduce["contains"] = markers[:8]
+            evidence_text = redact_sensitive_text(str(f.get("evidence") or ""))
+            snippet = clean_body_snippet(body, 260)
+            if flag and flag not in evidence_text:
+                evidence_text += f" observed_flag={flag}"
+            if snippet and snippet not in evidence_text:
+                evidence_text += f" response_snippet={snippet[:200]}"
+            findings_payload.append(
+                {
+                    "title": f.get("title") or "Multi-parameter vulnerability",
+                    "severity": f.get("severity") or "info",
+                    "category": f.get("category") or "generic",
+                    "summary": str(f.get("evidence") or f.get("title") or "")[:600],
+                    "payload": f.get("payload") or "",
+                    "evidence_text": evidence_text[:1800],
+                    "recommendation": f.get("recommendation") or "",
+                    "confidence": f.get("confidence", 0.8),
+                    "owasp_refs": f.get("owasp_refs") or derive_owasp_refs(str(f.get("category") or ""), str(f.get("title") or "")),
+                    "verified": bool(resp.get("status")),
+                    "poe": bool(flag or (hit and hit.get("signals"))),
+                    "traffic": [
+                        {
+                            "request": req,
+                            "response": resp,
+                            "purpose": "proof",
+                            "verified": bool(resp.get("status")),
+                            "reproduce": reproduce,
+                        }
+                    ],
+                    "reproduce": reproduce,
+                    "reproduce_markers": markers,
+                    "data": {"signals": list((hit or {}).get("signals") or []), "parameters": specs, **({"flag": flag} if flag else {})},
+                    "flag": flag,
+                }
+            )
+        endpoint_url = f"{urlparse(base_url).scheme}://{urlparse(base_url).netloc}{urlparse(base_url).path or '/'}"
+        fact_summary = (
+            f"Multi-parameter probes on {target.label} ({', '.join(names)}): "
+            f"{len(combos)} combined probes, {len(anomalous)} anomalous, {len(findings_payload)} finding(s)"
+        )
+        fact = {
+            "summary": fact_summary,
+            "source": "observed",
+            "verified": True,
+            "data": {
+                "surface_map": False,
+                "target": template.url,
+                "multi_parameter": True,
+                "parameters": specs,
+                "payload_count": len(combos),
+                "anomalous_responses": len(anomalous),
+                "finding_count": len(findings_payload),
+                "analysis_summary": analysis_summary[:400],
+                "top_hits": [
+                    {
+                        "payload": h.get("payload"),
+                        "extra_payloads": h.get("extra_payloads"),
+                        "status": h.get("status"),
+                        "length": h.get("length"),
+                        "signals": (h.get("signals") or [])[:5],
+                    }
+                    for h in enriched[:4]
+                ],
+            },
+        }
+        elapsed = round(time.monotonic() - started, 3)
+        worker.activity(
+            intent_id,
+            "multi_param",
+            target=base_url,
+            status="completed",
+            summary=f"multi-param {len(combos)} probes on {base_url} findings={len(findings_payload)} in {elapsed}s",
+        )
+        return {
+            "status": "completed",
+            "summary": fact_summary,
+            "facts": [fact],
+            "findings": findings_payload,
+            "assets": [
+                {
+                    "url": endpoint_url,
+                    "method": method,
+                    "params": specs,
+                    "tested": True,
+                    "source": "multi-parameter",
+                    "status": baseline_status,
+                }
+            ],
+            "params_tested": specs,
+            "payloads_tested": len(combos),
+            "responses": len(combos),
+            "signals": sum(1 for h in enriched if h.get("signals")),
+            "duration_seconds": elapsed,
+        }
+
+    def _materialize(self, template: RequestTemplate, payload: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        keyword = template.keyword
+        url = template.url.replace(keyword, payload) if keyword in template.url else template.url
+        headers = {
+            k: v.replace(keyword, payload) if keyword in v else v
+            for k, v in effective_headers(template, self.primary, self.base_cookie)
+        }
+        data = template.data.replace(keyword, payload) if template.data is not None and keyword in str(template.data) else template.data
+        resp = perform_request(
+            template,
+            self.primary,
+            self.base_cookie,
+            payload,
+            timeout=self.args.timeout,
+            verify_tls=self.verify_tls,
+            result_url=url if template.fuzz_in_url() else None,
+        )
+        request = {
+            "method": template.method,
+            "url": url,
+            "headers": headers,
+            "body": data,
+        }
+        response = {
+            "status": resp.get("status"),
+            "headers": resp.get("headers") or {},
+            "body": resp.get("body") or "",
+            "length": resp.get("length"),
+            "content_type": resp.get("content_type") or "",
+            "error": resp.get("error") or "",
+        }
+        return request, response
+
+    def _payload_plan(
+        self,
+        template: RequestTemplate,
+        baseline: Dict[str, Any],
+        intent: Dict[str, Any],
+        worker: Any,
+        intent_id: str,
+    ) -> Tuple[List[Dict[str, Any]], float, str]:
+        data = intent.get("data") or {}
+        keyword = template.keyword
+        count = max(3, min(12, int(getattr(self.args, "count", 8) or 8)))
+        raw_payloads = data.get("payloads") if isinstance(data.get("payloads"), list) else []
+        normalized: List[Dict[str, Any]] = []
+        if raw_payloads:
+            enriched_raw: List[Any] = []
+            for item in raw_payloads:
+                if isinstance(item, str) and item.strip():
+                    cat, tech = _payload_classify(item)
+                    enriched_raw.append([item.strip(), cat, tech])
+                elif isinstance(item, dict) and item.get("payload"):
+                    cat = str(item.get("category") or "")
+                    tech = str(item.get("technique") or "")
+                    if not cat or cat in ("generic", "unknown"):
+                        cat, default_tech = _payload_classify(str(item.get("payload")))
+                        tech = tech or default_tech
+                    enriched_raw.append(
+                        {
+                            "payload": str(item.get("payload")),
+                            "category": cat,
+                            "technique": tech,
+                            "rationale": str(item.get("rationale") or ""),
+                        }
+                    )
+                elif isinstance(item, (list, tuple)) and item:
+                    cat = str(item[1]) if len(item) > 1 and item[1] else _payload_classify(str(item[0]))[0]
+                    tech = str(item[2]) if len(item) > 2 and item[2] else _payload_classify(str(item[0]))[1]
+                    enriched_raw.append([str(item[0]), cat, tech])
+            try:
+                normalized = normalize_payloads(
+                    enriched_raw or raw_payloads,
+                    count=count,
+                    keyword=keyword,
+                    url_position=template.fuzz_in_url(),
+                    avoid=[],
+                )
+            except Exception:
+                normalized = []
+        source = "intent_payloads" if normalized else ""
+        brain_seconds = 0.0
+        if not normalized and self.brain is not None:
+            focus = str(data.get("focus") or intent.get("label") or "broad web vulnerability discovery")[:500]
+            ctx = self._base_context(template, baseline, intent)
+            t0 = time.monotonic()
+            try:
+                generated, _ = self.brain.generate_payloads(
+                    ctx,
+                    count=count,
+                    focus=focus,
+                    avoid=[],
+                    extra_rules="Stay non-destructive; verify with observable response evidence.",
+                )
+                normalized = generated
+                source = "brain"
+            except BrainError as exc:
+                worker.activity(
+                    intent_id,
+                    "payload_generation_fallback",
+                    target=template.url,
+                    status="warning",
+                    summary=f"brain payload generation failed: {sanitize_error_message(exc)}",
+                )
+            brain_seconds += time.monotonic() - t0
+        if not normalized:
+            normalized = normalize_payloads(
+                [[p, cat, tech] for p, cat, tech in GENERIC_CANARY_FALLBACK],
+                count=count,
+                keyword=keyword,
+                url_position=template.fuzz_in_url(),
+                avoid=[],
+            )
+            source = "generic_canaries"
+        # Deduplicate payloads already tested on this URL by another worker.
+        with self._payload_lock:
+            seen = self._seen_payloads.setdefault(template.url, set())
+            filtered = [p for p in normalized if str(p.get("payload") or "") not in seen]
+            if not filtered:
+                filtered = normalized
+            for p in filtered:
+                seen.add(str(p.get("payload") or ""))
+        return filtered[:count], brain_seconds, source
+
+    def _capture_finding(
+        self,
+        template: RequestTemplate,
+        finding: Dict[str, Any],
+        hit: Optional[Dict[str, Any]],
+        enriched: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        payload = str(finding.get("payload") or (hit or {}).get("payload") or "")
+        if not payload and enriched:
+            payload = str(enriched[0].get("payload") or "")
+        request, response = self._materialize(template, payload)
+        body = str(response.get("body") or "")
+        flags = FLAG_RE.findall(body)
+        flag = flags[0] if flags else ""
+        markers: List[str] = []
+        if flag:
+            markers.append(flag)
+        if hit:
+            for val in (hit.get("signal_markers") or {}).values():
+                if isinstance(val, str) and 4 <= len(val) <= 200 and val not in markers:
+                    markers.append(val)
+            for sig in hit.get("signals") or []:
+                if isinstance(sig, str) and sig.startswith("possible_template_math_eval"):
+                    markers.append("49")
+        snippet = clean_body_snippet(body, 320)
+        base_evidence = str(finding.get("evidence") or "")
+        evidence_text = redact_sensitive_text(base_evidence)
+        if flag and flag not in evidence_text:
+            evidence_text = (evidence_text + f" observed_flag={flag}").strip()
+        if snippet and snippet not in evidence_text:
+            evidence_text = (evidence_text + f" response_snippet={snippet[:240]}").strip()
+        reproduce: Dict[str, Any] = {
+            "status": response.get("status"),
+            "length": response.get("length"),
+        }
+        if markers:
+            reproduce["contains"] = markers[:8]
+        data = {"signals": list((hit or {}).get("signals") or [])}
+        if flag:
+            data["flag"] = flag
+        verified = bool(response.get("status"))
+        return {
+            "title": finding.get("title") or "Confirmed vulnerability",
+            "severity": finding.get("severity") or "info",
+            "category": finding.get("category") or "generic",
+            "summary": str(finding.get("evidence") or finding.get("title") or "")[:600],
+            "payload": payload,
+            "evidence_text": evidence_text[:1800],
+            "recommendation": finding.get("recommendation") or "",
+            "confidence": finding.get("confidence", 0.8),
+            "owasp_refs": finding.get("owasp_refs") or derive_owasp_refs(
+                str(finding.get("category") or ""), str(finding.get("title") or "")
+            ),
+            "verified": verified,
+            "poe": bool(flag or (hit and (hit.get("signals") or not hit.get("baseline_like")))),
+            "traffic": [
+                {
+                    "request": request,
+                    "response": response,
+                    "purpose": "proof",
+                    "verified": verified,
+                    "reproduce": reproduce,
+                }
+            ],
+            "reproduce": reproduce,
+            "reproduce_markers": markers[:8],
+            "data": data,
+            "flag": flag,
+        }
+
+    # ------------------------------------------------------------------
+    # map intent
+    # ------------------------------------------------------------------
+    def _run_map(self, intent: Dict[str, Any], worker: Any) -> Dict[str, Any]:
+        intent_id = intent["id"]
+        started = time.monotonic()
+        if getattr(self.args, "no_map", False):
+            baseline = probe_baseline(self.tmpl, self.primary, self.base_cookie, self.args.timeout, self.verify_tls)
+            specs: List[Dict[str, Any]] = []
+            if self.tmpl.keyword in self.tmpl.url or self.tmpl.data is not None and self.tmpl.keyword in str(self.tmpl.data) or any(
+                self.tmpl.keyword in v for _, v in self.tmpl.headers
+            ):
+                specs = [_template_spec_from_target(seed_fuzz_target(self.tmpl))]
+            fact = {
+                "summary": f"Mapping disabled; seed target prepared ({len(specs)} target)",
+                "source": "worker",
+                "verified": True,
+                "data": {"surface_map": True, "targets": specs, "summary": {"endpoints": 1 if specs else 0, "parameters": len(specs)}},
+            }
+            assets = []
+            if specs:
+                assets.append(
+                    {
+                        "url": specs[0]["url"].replace(self.tmpl.keyword, "test"),
+                        "method": specs[0].get("method") or "GET",
+                        "tested": False,
+                        "source": "seed",
+                    }
+                )
+            worker.activity(intent_id, "map", target=self.tmpl.url, summary="mapping disabled by --no-map")
+            return {
+                "status": "completed",
+                "summary": "mapping disabled; seed target prepared",
+                "facts": [fact],
+                "assets": assets,
+                "duration_seconds": round(time.monotonic() - started, 3),
+            }
+        seed = {
+            "url": self.tmpl.url,
+            "method": self.tmpl.method,
+            "headers": [list(h) for h in self.tmpl.headers],
+            "data": self.tmpl.data,
+            "keyword": self.tmpl.keyword,
+        }
+        request_headers = dict(effective_headers(self.tmpl, self.primary, self.base_cookie))
+        worker.activity(intent_id, "map_start", target=self.tmpl.url, summary="mapping target surface (OpenAPI, links/forms, JS, robots/sitemap)")
+        t0 = time.monotonic()
+        try:
+            em = map_target_surface(
+                seed,
+                request_headers,
+                timeout=max(3, min(int(self.args.timeout or 10), 12)),
+                verify_tls=self.verify_tls,
+                max_depth=max(0, int(getattr(self.args, "map_depth", 2) or 0)),
+                max_pages=max(1, int(getattr(self.args, "map_max_pages", 20) or 20)),
+                max_endpoints=max(1, int(getattr(self.args, "map_max_endpoints", 25) or 25)),
+                max_targets=max(1, int(getattr(self.args, "map_max_targets", 20) or 20)),
+                max_params_per_endpoint=max(1, int(getattr(self.args, "map_max_params", 8) or 8)),
+                max_js_assets=max(0, int(getattr(self.args, "map_max_js_assets", 8) or 0)),
+                pairwise_max=max(0, int(getattr(self.args, "pairwise_max", 6) or 0)),
+            )
+        except Exception as exc:
+            msg = sanitize_error_message(exc)
+            worker.activity(intent_id, "map_error", target=self.tmpl.url, status="error", summary=msg)
+            return {
+                "status": "failed",
+                "summary": f"mapping failed: {msg}",
+                "facts": [
+                    {
+                        "summary": f"Mapping failed: {msg}",
+                        "source": "worker",
+                        "verified": True,
+                        "data": {"surface_map": True, "error": msg, "targets": []},
+                    }
+                ],
+                "assets": [],
+                "duration_seconds": round(time.monotonic() - started, 3),
+            }
+        self._surface_cache = em
+        specs = list(em.get("targets") or [])
+        if not specs and (
+            self.tmpl.keyword in self.tmpl.url
+            or self.tmpl.data is not None and self.tmpl.keyword in str(self.tmpl.data)
+            or any(self.tmpl.keyword in v for _, v in self.tmpl.headers)
+        ):
+            specs = [_template_spec_from_target(seed_fuzz_target(self.tmpl))]
+        summary = em.get("summary") or {}
+        endpoints = em.get("endpoints") or []
+        assets: List[Dict[str, Any]] = []
+        for ep in endpoints:
+            if not isinstance(ep, dict):
+                continue
+            url = str(ep.get("url") or "")
+            if not url:
+                origin = str(em.get("origin") or "")
+                path = str(ep.get("path") or "/")
+                url = origin.rstrip("/") + (path if path.startswith("/") else "/" + path)
+            url = url.replace(self.tmpl.keyword, "test")
+            assets.append(
+                {
+                    "url": url,
+                    "method": str(ep.get("method") or "GET").upper(),
+                    "params": ep.get("params") or [],
+                    "tested": ep.get("status") is not None,
+                    "source": "map",
+                    "status": ep.get("status"),
+                    "risk_tags": list(ep.get("tags") or []),
+                    "risk_score": ep.get("risk_score") or 0,
+                }
+            )
+        if not assets and specs:
+            for spec in specs[:10]:
+                spec_url = str(spec.get("url") or "").replace(self.tmpl.keyword, "test")
+                if spec_url:
+                    assets.append(
+                        {
+                            "url": spec_url,
+                            "method": str(spec.get("method") or "GET").upper(),
+                            "params": [{"name": spec.get("param"), "location": spec.get("location")}]
+                            if spec.get("param")
+                            else [],
+                            "tested": False,
+                            "source": "map-target",
+                        }
+                    )
+        compact_endpoints = [
+            {
+                "id": ep.get("id"),
+                "method": ep.get("method"),
+                "path": ep.get("path"),
+                "url": ep.get("url"),
+                "status": ep.get("status"),
+                "tags": (ep.get("tags") or [])[:8],
+                "params": [
+                    {
+                        "name": p.get("name"),
+                        "location": p.get("location"),
+                        "tags": (p.get("tags") or [])[:6],
+                    }
+                    for p in (ep.get("params") or [])[:12]
+                    if isinstance(p, dict)
+                ],
+            }
+            for ep in endpoints[:40]
+            if isinstance(ep, dict)
+        ]
+        compact_specs = []
+        for spec in specs:
+            if not isinstance(spec, dict):
+                continue
+            s = dict(spec)
+            compact_specs.append(
+                {
+                    "id": s.get("id"),
+                    "label": s.get("label"),
+                    "method": s.get("method"),
+                    "url": s.get("url"),
+                    "headers": s.get("headers"),
+                    "data": s.get("data"),
+                    "keyword": s.get("keyword") or self.tmpl.keyword,
+                    "endpoint": s.get("endpoint"),
+                    "endpoint_id": s.get("endpoint_id"),
+                    "param": s.get("param"),
+                    "location": s.get("location"),
+                    "source": s.get("source"),
+                    "tags": s.get("tags") or s.get("risk_tags") or [],
+                    "risk_score": s.get("risk_score") or 0,
+                }
+            )
+        fact = {
+            "summary": (
+                f"Mapped target surface: {summary.get('urls', len(em.get('urls') or []))} URL(s), "
+                f"{summary.get('endpoints', len(endpoints))} endpoint(s), "
+                f"{summary.get('url_parameters', len(em.get('url_parameters') or []))} URL parameter(s), "
+                f"{summary.get('parameters', 0)} parameter(s), {len(compact_specs)} fuzz target(s)"
+            ),
+            "source": "worker",
+            "verified": True,
+            "data": {
+                "surface_map": True,
+                "origin": em.get("origin"),
+                "summary": summary,
+                "endpoints": compact_endpoints,
+                "urls": (em.get("urls") or [])[:60],
+                "url_parameters": (em.get("url_parameters") or [])[:40],
+                "parameters": (em.get("parameters") or [])[:60],
+                "custom_headers": (em.get("custom_headers") or [])[:20],
+                "relationships": (em.get("relationships") or [])[:20],
+                "targets": compact_specs,
+            },
+        }
+        elapsed = round(time.monotonic() - started, 3)
+        worker.activity(
+            intent_id,
+            "map",
+            target=self.tmpl.url,
+            summary=f"mapped urls={len(em.get('urls') or [])} endpoints={len(endpoints)} params={summary.get('parameters', 0)} targets={len(compact_specs)} in {elapsed}s",
+            extra={"elapsed_seconds": elapsed, "origins": [em.get("origin")]},
+        )
+        return {
+            "status": "completed",
+            "summary": fact["summary"],
+            "facts": [fact],
+            "assets": assets,
+            "responses": len(endpoints),
+            "payloads_tested": 0,
+            "duration_seconds": elapsed,
+        }
+
+    # ------------------------------------------------------------------
+    # authz intent
+    # ------------------------------------------------------------------
+    def _run_authz(self, intent: Dict[str, Any], worker: Any) -> Dict[str, Any]:
+        if not self.secondary or not (self.secondary.authenticated or self.secondary.cookies or self.secondary.headers):
+            return self._run_fuzz(intent, worker)
+        intent_id = intent["id"]
+        started = time.monotonic()
+        data = intent.get("data") or {}
+        target = str(data.get("target") or data.get("url") or self.tmpl.url or "")
+        keyword = str(data.get("keyword") or self.tmpl.keyword or "FUZZ")
+        raw_ids = data.get("payloads") if isinstance(data.get("payloads"), list) else []
+        ids = [str(x) for x in raw_ids if str(x).strip()][:3] or ["1", "2"]
+        base_method = str(data.get("method") or self.tmpl.method or "GET").upper()
+        base_headers = [(str(k), str(v)) for k, v in (data.get("headers") if isinstance(data.get("headers"), list) else self.tmpl.headers)]
+        assets: List[Dict[str, Any]] = []
+        findings: List[Dict[str, Any]] = []
+        tested = 0
+        for candidate in ids:
+            if keyword in target:
+                url = target.replace(keyword, candidate)
+            else:
+                # Allow concrete resource URLs: replace a numeric path segment for each candidate.
+                p_url = urlparse(target)
+                segs = (p_url.path or "/").split("/")
+                replaced = False
+                for i in range(len(segs) - 1, -1, -1):
+                    if segs[i].isdigit():
+                        segs[i] = str(candidate)
+                        replaced = True
+                        break
+                if replaced:
+                    url = p_url._replace(path="/".join(segs)).geturl()
+                elif candidate == ids[0]:
+                    url = target
+                else:
+                    continue
+            req_primary_headers = dict(base_headers)
+            for k, v in self.primary.headers.items():
+                req_primary_headers[k] = v
+            cookie = merge_cookie_header(self.base_cookie, self.primary)
+            if cookie:
+                req_primary_headers["Cookie"] = cookie
+            req_secondary_headers = dict(base_headers)
+            for k, v in self.secondary.headers.items():
+                req_secondary_headers[k] = v
+            cookie2 = merge_cookie_header(self.base_cookie, self.secondary)
+            if cookie2:
+                req_secondary_headers["Cookie"] = cookie2
+
+            def send(headers: Dict[str, str]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+                try:
+                    r = requests.request(
+                        base_method,
+                        url,
+                        headers=headers,
+                        data=data.get("data"),
+                        timeout=self.args.timeout,
+                        allow_redirects=False,
+                        verify=self.verify_tls,
+                    )
+                    body = r.text if r.text is not None else (r.content or b"").decode("utf-8", "replace")
+                    resp = {
+                        "status": r.status_code,
+                        "headers": {k.lower(): v for k, v in r.headers.items()},
+                        "body": body,
+                        "length": len(r.content or b""),
+                        "content_type": r.headers.get("content-type", ""),
+                        "error": "",
+                    }
+                except requests.RequestException as exc:
+                    resp = {"status": 0, "headers": {}, "body": "", "length": 0, "content_type": "", "error": str(exc)[:300]}
+                req = {"method": base_method, "url": url, "headers": dict(headers), "body": data.get("data")}
+                return req, resp
+
+            p_req, p_resp = send(req_primary_headers)
+            s_req, s_resp = send(req_secondary_headers)
+            anon_req, anon_resp = send(dict(base_headers))
+            tested += 1
+            denied_p = response_is_denied(int(p_resp.get("status") or 0), str(p_resp.get("body") or ""))
+            denied_s = response_is_denied(int(s_resp.get("status") or 0), str(s_resp.get("body") or ""))
+            denied_a = response_is_denied(int(anon_resp.get("status") or 0), str(anon_resp.get("body") or ""))
+            p_body = str(p_resp.get("body") or "")
+            s_body = str(s_resp.get("body") or "")
+            similar_secondary = bool(
+                s_body and p_body and (abs(len(s_body) - len(p_body)) <= max(32, int(0.1 * max(1, len(p_body)))) or token_jaccard(p_body[:4000], s_body[:4000]) >= 0.55)
+            )
+            if not denied_p and not denied_s and similar_secondary:
+                flag = (FLAG_RE.findall(s_body) or FLAG_RE.findall(p_body) or [""])[0]
+                markers = [flag] if flag else []
+                reproduce = {"status": s_resp.get("status"), "length": s_resp.get("length")}
+                if markers:
+                    reproduce["contains"] = markers
+                findings.append(
+                    {
+                        "title": f"Cross-user accessible resource at {urlparse(url).path or url}",
+                        "severity": "high",
+                        "category": "broken-access-control",
+                        "summary": f"Secondary identity accessed the same resource as primary (HTTP {s_resp.get('status')}, {s_resp.get('length')}B)",
+                        "payload": str(candidate),
+                        "evidence_text": (
+                            f"primary HTTP {p_resp.get('status')} {p_resp.get('length')}B; "
+                            f"secondary HTTP {s_resp.get('status')} {s_resp.get('length')}B; "
+                            f"similar_body={similar_secondary}"
+                            + (f" observed_flag={flag}" if flag else "")
+                        ),
+                        "recommendation": "Enforce object-level authorization server-side for every request.",
+                        "confidence": 0.9,
+                        "verified": True,
+                        "poe": True,
+                        "traffic": [
+                            {"request": p_req, "response": p_resp, "purpose": "proof", "verified": True, "reproduce": reproduce},
+                            {"request": s_req, "response": s_resp, "purpose": "proof", "verified": True, "reproduce": reproduce},
+                        ],
+                        "reproduce": reproduce,
+                        "reproduce_markers": markers,
+                        "data": {"flag": flag} if flag else {},
+                        "flag": flag,
+                    }
+                )
+                worker.activity(intent_id, "authz_finding", target=url, summary=f"cross-user access confirmed on {url}", status="finding")
+            else:
+                worker.activity(
+                    intent_id,
+                    "authz_probe",
+                    target=url,
+                    status="no_finding",
+                    summary=f"primary={p_resp.get('status')} secondary={s_resp.get('status')} anonymous={anon_resp.get('status')}",
+                )
+            assets.append({"url": url, "method": base_method, "tested": True, "source": "authz"})
+        fact = {
+            "summary": f"Authorization differential tested {tested} URL(s): {len(findings)} finding(s)",
+            "source": "observed",
+            "verified": True,
+            "data": {"target": target, "tested": tested, "findings": len(findings), "surface_map": False},
+        }
+        return {
+            "status": "completed",
+            "summary": fact["summary"],
+            "facts": [fact],
+            "findings": findings,
+            "assets": assets,
+            "payloads_tested": tested * 3,
+            "responses": tested * 3,
+            "signals": len(findings),
+            "duration_seconds": round(time.monotonic() - started, 3),
+        }
+
+    # ------------------------------------------------------------------
+    # fuzz / probe / verify / exploit / enumerate intent
+    # ------------------------------------------------------------------
+    def _run_fuzz(self, intent: Dict[str, Any], worker: Any) -> Dict[str, Any]:
+        intent_id = intent["id"]
+        data = intent.get("data") or {}
+        started = time.monotonic()
+        target = self._make_template(intent)
+        template = target.template
+        out_dir = os.path.join(self.work_root, "workers", _safe_label(worker.worker_id), _safe_label(intent_id))
+        os.makedirs(out_dir, exist_ok=True)
+        worker.activity(
+            intent_id,
+            "probe_start",
+            target=template.url,
+            summary=f"executing {data.get('direction') or 'fuzz'} intent: {str(intent.get('label') or '')[:200]}",
+        )
+        baseline = probe_baseline(template, self.primary, self.base_cookie, self.args.timeout, self.verify_tls)
+        if not baseline.get("status"):
+            msg = f"baseline failed for {template.url}: {baseline.get('error') or 'no status'}"
+            worker.activity(intent_id, "baseline_error", target=template.url, status="error", summary=msg)
+            return {
+                "status": "failed",
+                "summary": msg,
+                "facts": [
+                    {
+                        "summary": msg,
+                        "source": "observed",
+                        "verified": True,
+                        "data": {"target": template.url, "error": baseline.get("error") or "baseline failed", "surface_map": False},
+                    }
+                ],
+                "assets": [{"url": template.url.replace(template.keyword, "test"), "method": template.method, "tested": False}],
+                "duration_seconds": round(time.monotonic() - started, 3),
+            }
+        payloads, brain_seconds, payload_source = self._payload_plan(template, baseline, intent, worker, intent_id)
+        worker.activity(
+            intent_id,
+            "payload_plan",
+            target=template.url,
+            summary=f"prepared {len(payloads)} payload(s) source={payload_source}",
+            extra={"payload_source": payload_source},
+        )
+        label = f"{_safe_label(worker.worker_id)}_{_safe_label(intent_id)}"
+        ffuf_seconds = 0.0
+        raw_results: List[Dict[str, Any]] = []
+        try:
+            raw_results, ffuf_seconds = run_ffuf_once(
+                self.args, template, self.primary, self.base_cookie, out_dir, label, payloads
+            )
+        except Exception as exc:
+            msg = sanitize_error_message(exc)
+            worker.activity(intent_id, "ffuf_error", target=template.url, status="error", summary=msg)
+            return {
+                "status": "failed",
+                "summary": f"ffuf failed: {msg}",
+                "facts": [
+                    {
+                        "summary": f"ffuf failed on {template.url}: {msg}",
+                        "source": "observed",
+                        "verified": True,
+                        "data": {"target": template.url, "error": msg, "surface_map": False},
+                    }
+                ],
+                "assets": [{"url": template.url.replace(template.keyword, "test"), "method": template.method, "tested": False}],
+                "payloads_tested": len(payloads),
+                "ffuf_seconds": round(ffuf_seconds, 3),
+                "duration_seconds": round(time.monotonic() - started, 3),
+            }
+        meta = target.meta()
+        enriched = enrich_ffuf_results(
+            self.args, template, self.primary, self.base_cookie, baseline, raw_results, target_meta=meta
+        )
+        anomalous = [h for h in enriched if not h.get("baseline_like") or h.get("signals")]
+        selected = select_hits_for_brain(enriched, max(1, min(int(getattr(self.args, "max_analyze_hits", 8) or 8), 8)))
+        brain_hits = [hit_for_brain(h) for h in selected]
+        findings_raw: List[Dict[str, Any]] = promote_deterministic_findings(enriched, [], template.url)
+        analysis_summary = ""
+        analysis_error = ""
+        if self.brain is not None and anomalous:
+            analysis_ctx = self._base_context(template, baseline, intent)
+            prior_findings = self.findings_snapshot_for_context()
+            if prior_findings:
+                analysis_ctx["prior_findings"] = prior_findings
+            t_brain = time.monotonic()
+            try:
+                analysis, _ = self.brain.analyze_round(
+                    analysis_ctx,
+                    round_num=int(str(intent_id).split(":")[-1] or 1) if str(intent_id).split(":")[-1].isdigit() else 1,
+                    hits=brain_hits,
+                    next_count=0,
+                    avoid=[str(p.get("payload") or "") for p in payloads],
+                    reasoning_tier="cheap",
+                )
+                analysis_summary = str(analysis.get("summary") or "")
+                confirmed, _leads = split_model_findings(analysis.get("findings") or [])
+                model_norm = merge_findings([], confirmed)
+                findings_raw = merge_findings(findings_raw, model_norm)
+                findings_raw = promote_deterministic_findings(enriched, findings_raw, template.url)
+            except BrainError as exc:
+                analysis_error = sanitize_error_message(exc)
+                worker.activity(
+                    intent_id,
+                    "analysis_fallback",
+                    target=template.url,
+                    status="warning",
+                    summary=f"brain analysis failed: {analysis_error}",
+                )
+            finally:
+                brain_seconds += time.monotonic() - t_brain
+        findings_payload: List[Dict[str, Any]] = []
+        for f in findings_raw[:8]:
+            if not isinstance(f, dict):
+                continue
+            f_payload = str(f.get("payload") or "")
+            hit = next((h for h in enriched if str(h.get("payload") or "") == f_payload), None)
+            if hit is None and anomalous:
+                hit = anomalous[0]
+            try:
+                item = self._capture_finding(template, f, hit, enriched)
+                if item.get("verified"):
+                    findings_payload.append(item)
+            except Exception as exc:
+                worker.activity(intent_id, "evidence_error", target=template.url, status="error", summary=str(exc)[:300])
+        top_hits = [
+            {
+                "payload": str(h.get("payload") or "")[:180],
+                "status": h.get("status"),
+                "length": h.get("length"),
+                "signals": (h.get("signals") or [])[:6],
+                "category": h.get("category"),
+                "body_snippet": str(h.get("body_snippet") or "")[:180],
+            }
+            for h in selected[:5]
+        ]
+        fact_summary = (
+            f"Tested {target.label} with {len(payloads)} payload(s): "
+            f"{len(anomalous)} anomalous, {len(findings_payload)} confirmed finding(s)"
+        )
+        fact = {
+            "summary": fact_summary,
+            "source": "observed",
+            "verified": True,
+            "data": {
+                "surface_map": False,
+                "target": template.url,
+                "method": template.method,
+                "param": target.param,
+                "location": target.location,
+                "payload_count": len(payloads),
+                "anomalous_responses": len(anomalous),
+                "finding_count": len(findings_payload),
+                "analysis_summary": analysis_summary[:500],
+                "analysis_error": analysis_error,
+                "top_hits": top_hits,
+                "signals": sorted({s for h in enriched for s in (h.get("signals") or [])})[:20],
+            },
+        }
+        endpoint_url = f"{urlparse(template.url).scheme}://{urlparse(template.url).netloc}{urlparse(template.url).path or '/'}"
+        params_testing = []
+        if target.param:
+            params_testing.append({"name": target.param, "location": target.location or "query"})
+        for name in _query_param_names(template.url):
+            if not any(p["name"] == name for p in params_testing):
+                params_testing.append({"name": name, "location": "query"})
+        assets = [
+            {
+                "url": endpoint_url,
+                "method": template.method,
+                "params": params_testing,
+                "tested": True,
+                "source": "agent-intent",
+                "status": baseline.get("status"),
+            }
+        ]
+        elapsed = round(time.monotonic() - started, 3)
+        signals_count = sum(1 for h in enriched if h.get("signals"))
+        worker.activity(
+            intent_id,
+            "probe",
+            target=template.url,
+            status="completed",
+            summary=f"ffuf={len(payloads)} payloads responses={len(enriched)} anomalies={len(anomalous)} findings={len(findings_payload)} in {elapsed}s",
+            extra={
+                "payloads_tested": len(payloads),
+                "responses": len(enriched),
+                "signals": signals_count,
+                "ffuf_seconds": round(ffuf_seconds, 3),
+                "brain_seconds": round(brain_seconds, 3),
+            },
+        )
+        return {
+            "status": "completed",
+            "summary": fact_summary,
+            "facts": [fact],
+            "findings": findings_payload,
+            "assets": assets,
+            "params_tested": params_testing,
+            "payloads_tested": len(payloads),
+            "responses": len(enriched),
+            "signals": signals_count,
+            "anomalous_responses": len(anomalous),
+            "baseline_like_responses": max(0, len(enriched) - len(anomalous)),
+            "hits_sent_to_brain": len(brain_hits),
+            "ffuf_seconds": round(ffuf_seconds, 3),
+            "brain_seconds": round(brain_seconds, 3),
+            "duration_seconds": elapsed,
+        }
+
+    def findings_snapshot_for_context(self) -> List[Dict[str, Any]]:
+        # Workers see compact prior findings through the shared findings store only.
+        try:
+            store = getattr(self, "_findings_store_ref", None)
+            if store:
+                return [
+                    {"category": f.get("category"), "title": str(f.get("title") or "")[:100]}
+                    for f in store.list_findings()[:8]
+                ]
+        except Exception:
+            pass
+        return []
+
+    def __call__(self, intent: Dict[str, Any], worker: Any) -> Dict[str, Any]:
+        data = intent.get("data") or {}
+        direction = str(data.get("direction") or "fuzz").lower()
+        if direction == "map":
+            return self._run_map(intent, worker)
+        if direction == "authz":
+            return self._run_authz(intent, worker)
+        if isinstance(data.get("parameters"), list) and len(data.get("parameters") or []) >= 2:
+            return self._run_multi_param(intent, worker)
+        return self._run_fuzz(intent, worker)
+
+
+def _derive_company_name(url: str) -> str:
+    host = (urlparse(url).hostname or "default").lower().strip(".")
+    parts = [p for p in host.split(".") if p]
+    if not parts:
+        return "default"
+    if len(parts) >= 2 and not host.replace(".", "").isdigit():
+        return ".".join(parts[-2:])
+    return host
+
+
+def _company_dir_default(company: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", company or "default").strip("-.") or "default"
+    return os.path.join(os.getcwd(), "runs", "_companies", safe)
+
+
+def run_task_command(args: argparse.Namespace) -> int:
+    """CLI entrypoint for `zipia task`: event-driven planner/worker run."""
+    started = time.monotonic()
+    tmpl, base_cookie = build_template(args, require_keyword=False)
+    if not getattr(tmpl, "keyword", None):
+        tmpl.keyword = "FUZZ"
+    if not args.silent:
+        print(f"zipia {TOOL_VERSION} :: planner/worker agent task (black-box, authorized testing only)", file=sys.stderr)
+        print(f":: Goal   : {args.goal}", file=sys.stderr)
+        print(f":: Target : {tmpl.method} {tmpl.url}", file=sys.stderr)
+        print(f":: Team   : planner + up to {args.workers} concurrent single-intent worker(s), debounce={args.planner_debounce}s", file=sys.stderr)
+    brain = Brain(
+        model=args.model,
+        timeout=args.brain_timeout,
+        cwd=None,
+        verbose=bool(args.verbose and not args.silent),
+        api_base=getattr(args, "api_base", None),
+        api_key=getattr(args, "llm_api_key", None),
+        api_model=getattr(args, "api_model", None),
+        max_retries=getattr(args, "model_retries", 3),
+        escalation_model=getattr(args, "escalation_model", None),
+        free_mode=bool(getattr(args, "free", False)),
+    )
+    try:
+        primary, secondary = setup_identities(args, tmpl, brain)
+    except SystemExit as exc:
+        if exc.code == 2:
+            return 2
+        raise
+    validation_error = authz_validation_error(args, primary, secondary)
+    if validation_error:
+        print(f"[!] {validation_error}", file=sys.stderr)
+        return 2
+    company = str(getattr(args, "company", "") or _derive_company_name(tmpl.url))
+    company_dir = str(getattr(args, "company_dir", "") or _company_dir_default(company))
+    engine = ZipiaTaskEngine(args, tmpl, primary, secondary, base_cookie, brain, args.output)
+    config = TaskConfig(
+        goal=str(args.goal),
+        target_url=tmpl.url,
+        work_dir=args.output,
+        task_id=str(getattr(args, "task_id", "") or ""),
+        company=company,
+        company_dir=company_dir,
+        max_workers=max(1, int(args.workers or 1)),
+        max_planner_rounds=max(1, int(args.max_planner_rounds or 8)),
+        max_intents_per_round=max(1, int(args.max_intents or 4)),
+        max_idle_wakes=max(1, int(args.max_idle_wakes or 2)),
+        timeout_sec=float(args.task_timeout or 300),
+        planner_debounce=max(0.0, float(args.planner_debounce or 0.25)),
+        worker_grace_sec=max(0.0, float(getattr(args, "worker_grace", 5.0) or 5.0)),
+        retest=not bool(getattr(args, "no_retest", False)),
+        retest_delay=max(0.0, float(getattr(args, "retest_delay", 0.0) or 0.0)),
+        retest_timeout=float(getattr(args, "timeout", 10) or 10),
+        verify_tls=not bool(getattr(args, "insecure", False)),
+        verbose=bool(getattr(args, "verbose", False) and not args.silent),
+        user_instructions=str(getattr(args, "user_prompt", None) or getattr(args, "prompt_extra", None) or "")[:1200],
+        task_context=str(getattr(args, "context", None) or "")[:4000],
+        tool_version=TOOL_VERSION,
+        auth_public={
+            "primary": primary.public(),
+            "secondary": secondary.public() if secondary else None,
+            "anonymous_used": True,
+        },
+    )
+    runner = TaskRunner(config, engine, brain=brain)
+    engine._findings_store_ref = runner.findings_store
+    summary = runner.run()
+    if not args.silent:
+        print(
+            f":: Task    : status={summary.get('status')} ({summary.get('closed_reason') or 'n/a'}) "
+            f"planner_rounds={summary.get('planner_rounds')} workers={summary.get('workers')} "
+            f"intents={summary.get('intents')} in {summary.get('elapsed_seconds')}s",
+            file=sys.stderr,
+        )
+        mapping = summary.get("mapping") or {}
+        print(
+            f":: Coverage: urls={mapping.get('urls_tested', 0)}/{mapping.get('urls_mapped', 0)} "
+            f"endpoints={mapping.get('endpoints_tested', 0)}/{mapping.get('endpoints_mapped', 0)} "
+            f"url_params={mapping.get('url_parameters_tested', 0)}/{mapping.get('url_parameters_mapped', 0)} "
+            f"params={mapping.get('parameters_tested', 0)}/{mapping.get('parameters_mapped', 0)} "
+            f"asset_cov={mapping.get('asset_test_coverage_pct', 0)}%",
+            file=sys.stderr,
+        )
+        print(
+            f":: Findings: {summary.get('findings', 0)} total, {summary.get('verified_findings', 0)} verified; "
+            f"retest={json.dumps((summary.get('retest') or {}).get('by_status') or {})}",
+            file=sys.stderr,
+        )
+        if args.verbose:
+            for f in (summary.get("report") or {}).get("findings") or []:
+                print(
+                    f"  [{str(f.get('severity') or 'info').upper()}] {f.get('title')} "
+                    f"(verified={f.get('verified')}, retest={f.get('retest_display')})",
+                    file=sys.stderr,
+                )
+        print(f":: Report  : {summary.get('artifacts', {}).get('report_md')}", file=sys.stderr)
+        print(f":: Graph   : {summary.get('artifacts', {}).get('exploration_graph')}", file=sys.stderr)
+        print(f":: Assets  : {summary.get('artifacts', {}).get('asset_graph')} (shared: {summary.get('artifacts', {}).get('shared_asset_graph')})", file=sys.stderr)
+        print(f":: Tokens  : {_token_summary_line(brain.usage_summary())}", file=sys.stderr)
+    status = summary.get("status")
+    if status == "done":
+        return 0
+    if status == "timeout":
+        return 3
+    return 4
+
+
+def run_retest_command(args: argparse.Namespace) -> int:
+    """CLI entrypoint for `zipia retest`: re-run earlier findings later."""
+    run_dir = os.path.abspath(args.run_dir)
+    store = FindingsStore(run_dir)
+    if not store.list_findings():
+        print(f"[!] no findings found in {run_dir}", file=sys.stderr)
+        return 2
+    base_report = None
+    report_path = os.path.join(run_dir, "report.json")
+    if os.path.exists(report_path):
+        try:
+            base_report = json.load(open(report_path, "r", encoding="utf-8"))
+        except Exception:
+            base_report = None
+    retester = Retester(
+        store,
+        timeout=float(args.timeout),
+        verify_tls=not bool(args.insecure),
+        delay=max(0.0, float(args.delay or 0.0)),
+    )
+    summary = retester.retest_all(verified_only=not bool(args.all_findings))
+    if base_report is not None:
+        base_report["retest"] = summary
+        store.write_exports(base_report=base_report)
+    else:
+        store.write_exports(extra={"retest": summary, "target": "", "goal": ""})
+    if not args.silent:
+        print(
+            f":: Retest  : retested={summary.get('retested')} by_status={json.dumps(summary.get('by_status') or {})}",
+            file=sys.stderr,
+        )
+        for r in summary.get("results") or []:
+            print(f"  {r.get('finding_id')}: {r.get('display')} — {r.get('note')}", file=sys.stderr)
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
 def run_self_tests() -> None:
     """Unit-style regression checks for canary gating, dedupe and static taxonomy."""
     xss_payload = "{{7*7}}<svg/onload=alert(1)>"
@@ -8333,75 +9953,51 @@ EXAMPLES_TEXT = """zipia examples - copy/paste friendly
 Tips: add -v for detail, --silent for clean automation, run `zipia doctor` to check your setup, and read runs/<timestamp>/report.md when done.
 """
 
-BEGINNER_EPILOG = """Examples (start here):
+BEGINNER_EPILOG = """Start here:
   zipia -u 'http://target/search?q=FUZZ'
-  zipia -u 'http://target/FUZZ' -prompt "focus on IDOR; avoid logout and admin writes"
-  zipia fuzz -u 'http://target/profile?x=FUZZ' --register --authz
-  zipia fuzz -u 'http://target/api/notes/FUZZ' --user alice --password pass --authz
   zipia fuzz -u 'http://target/search?q=FUZZ' --try-harder
+  zipia fuzz -u 'http://target/FUZZ' --register --authz
 
 Good to know:
-  - Mapping, deep discovery, feedback mutation, oracles and the state graph are ON by default.
-  - --register creates test accounts; --user/--password uses an existing account.
-  - --try-harder = deeper run; -prompt "..." = custom AI instruction (follow or avoid).
-  - Reports are saved in runs/<timestamp>/report.md; add --silent for automation.
-  - Full option list: zipia fuzz --help-all
-  - Check your setup anytime: zipia doctor
-  - Free models: --free / --model opencode / --model opencode-go; list all with: zipia models
-  - More examples: zipia examples
+  - One URL with FUZZ is enough; mapping, discovery and reports are automatic.
+  - Live graph auto-starts on a free localhost port (no setup): :: Graph : live at http://127.0.0.1:<port>/graph.html
+  - Reports: runs/<timestamp>/report.md · More help: zipia fuzz --help | zipia task --help | zipia doctor
+  - Every flag: zipia fuzz --help-all
 """
 
-FUZZ_HELP = """ZIPIA FUZZ - automatically map the target, test it, verify and report
+FUZZ_HELP = """ZIPIA FUZZ - map, fuzz, verify and report
 
-Usage:
-  zipia <target-with-FUZZ> [options]
-  zipia fuzz -u <target-with-FUZZ> [options]
+Usage: zipia -u <url-with-FUZZ> [options]   (or: zipia fuzz -u <url-with-FUZZ>)
 
 Start here:
   zipia -u 'http://target.local/search?q=FUZZ'
   zipia -u 'http://target.local/search?q=FUZZ' --try-harder
+  zipia fuzz -u 'http://target.local/profile?x=FUZZ' --register --authz
   zipia -u 'http://target.local/FUZZ' -prompt "focus on IDOR; avoid admin writes"
-  zipia fuzz -u 'http://target.local/FUZZ' --register --authz
-  zipia fuzz -u 'http://target.local/search?q=FUZZ' --dry-run
 
-Common options:
+Key options:
   -u, --url URL          Target URL containing FUZZ
   -X, --method METHOD    HTTP method (default GET)
-  -d, --data DATA        Request body containing FUZZ
-  -H, --header HEADER    Extra request header, repeatable
+  -d, --data DATA / -H, --header H   Body / extra header (repeatable)
   -prompt "..."          Custom AI instruction (focus or avoid)
-  --try-harder           Deeper run with more rounds and payloads
-  --dry-run              Preview the payload plan without sending requests
-  --rounds N             Number of AI rounds (default 2)
-  --count N              AI payloads per round (default 12)
-  --no-map               Skip automatic mapping and fuzz only the seed FUZZ point
+  --try-harder           Deeper run (more rounds/payloads)
+  --dry-run              Preview plan without sending requests
   --register             Auto-create test account(s)
-  --user/--password      Log in with an existing account
+  --user/--password      Existing account login
   --authz                Test IDOR/BOLA between two accounts
-  --free                 Auto-pick a free model
-  --model NAME           Choose a specific model
+  --free / --model NAME  Use a free model or pick one
   --output DIR           Output folder (default runs/<timestamp>)
-  -q, --silent           Quiet progress; reports are still written
-  -v, --verbose          Show detailed, colorful progress
+  -q, --silent / -v      Quiet / colorful detailed output
 
 Good to know:
-  - Mapping runs automatically first (URLs, endpoints, URL parameters, parameters, custom headers), feeds the AI coverage intake, then fuzzing begins.
-  - Deep discovery (novelty, feedback, oracles, state graph) is ON by default.
-  - Reports: report.md, report.json, report.html and report.pdf in the output folder.
-  - Live graph starts automatically: open the Graph URL printed at run start (also saved as graph.html).
-  - Recon map inventory: URLs, endpoints, URL parameters, all parameters, custom headers.
-  - Saved to hits/surface_map.json and given to the AI first for coverage.
-  - Need wordlists, OWASP modes, SSRF, cookies or tuning flags? See all flags:
-      zipia fuzz --help-all
-  - More copy/paste examples: zipia examples
-  - Verbose mode (-v) uses bright terminal colors; NO_COLOR=1 or ZIPIA_COLOR=0 disables.
-  - Check setup: zipia doctor
+  - Mapping (URLs, endpoints, URL parameters, parameters, custom headers) runs first automatically.
+  - Live graph auto-starts on a free port (no setup): :: Graph : live at http://127.0.0.1:<port>/graph.html
+  - Reports: report.md/json/html/pdf + graph.html/json   |   All flags: zipia fuzz --help-all
 """
 
 AUTH_HELP = """ZIPIA AUTH - test automatic login and registration
 
-Usage:
-  zipia auth -u <url> [options]
+Usage: zipia auth -u <url> [options]
 
 Start here:
   zipia auth -u http://target.local --user alice --password pass
@@ -8409,26 +10005,73 @@ Start here:
   zipia auth -u http://target.local --cookie 'session=abc'
   zipia auth -u http://target.local --bearer @token.txt
 
-Common options:
+Key options:
   -u, --url URL          Target URL or base URL
-  -X, --method METHOD    HTTP method (default GET)
-  -d, --data DATA        Request body
-  -H, --header HEADER    Extra request header, repeatable
   --user/--password      Existing account
   --register             Auto-register an account
-  --cookie/--bearer      Raw session credential (@file, env:VAR, $VAR)
+  --cookie/--bearer      Raw credential (@file, env:VAR, $VAR)
   --user2/--password2    Second account for authz checks
-  --authz                Verify the two-account authorization flow
+  --authz                Verify two-account authorization
   --show-credentials     Show generated passwords
-  --timeout N            HTTP timeout seconds (default 10)
-  --insecure             Disable TLS verification
-  -q, --silent           Quiet output
-  -v, --verbose          Show detailed auth steps
+  --timeout N / --insecure   Timeout / skip TLS verification
+  -q, --silent / -v      Quiet / detailed output
 
 Good to know:
   - Secrets are redacted unless --show-credentials is set.
-  - The output JSON is safe to copy into your own tests.
-  - Need all flags? zipia auth --help-all
+  - All flags: zipia auth --help-all
+"""
+
+TASK_HELP = """ZIPIA TASK - planner + workers prove a goal
+
+Usage: zipia task -u <target-url> --goal "<what to prove>" [options]
+
+Start here:
+  zipia task -u 'http://target.local/' --goal "Find and prove the vulnerability with verified evidence"
+  zipia task -u 'http://target.local/search?q=FUZZ' --goal "Test /search parameter q and prove the finding"
+  zipia task -u 'http://target.local/' --goal "Test endpoint /api/items, URL parameter id, header X-Debug"
+
+Goal examples (endpoints, parameters, headers, users):
+  "Test /api/items and URL parameter id"
+  "Test form parameter username on /login and header X-Forwarded-For"
+  "Test JSON parameter role on /api/users and cookie session"
+  "Test parameters id and role together with two user cookies"
+
+Key options:
+  -u, --url URL          Target URL (with or without FUZZ)
+  --goal "..."           What to prove; may name endpoints/params/URL params/headers/users
+  --workers N            Concurrent workers (default 3)
+  --max-planner-rounds N Planner wake-up budget (default 8)
+  --task-timeout SEC     Wall-clock timeout (default 300)
+  --no-retest            Skip retester pass
+  --user/--user2, --cookie/--user2-cookie, --bearer/--user2-bearer   Identities
+  --free / --model NAME  Use a free model or pick one
+  --output DIR           Output folder (default runs/task_<timestamp>)
+  -q, --silent / -v      Quiet / colorful detailed view
+
+Good to know:
+  - Planner wakes on graph changes; workers claim one intent each and write results back.
+  - Findings bind request/response evidence and retest later; reports + graphs are saved.
+  - Retest later: zipia retest --run-dir <run>   |   All flags: zipia task --help-all
+"""
+
+RETEST_HELP = """ZIPIA RETEST - re-run saved findings later
+
+Usage:
+  zipia retest --run-dir <task-run-dir> [options]
+
+Classifies each finding as: Still reproducible / Fixed / Cannot confirm.
+
+Options:
+  --run-dir DIR          Task run folder (contains findings/findings_workflow.json)
+  --timeout SEC          HTTP timeout seconds (default 10)
+  --delay SEC            Delay before each replay (default 0)
+  --all-findings         Retest all findings, not only verified ones
+  --insecure             Disable TLS verification
+  --json                 Print results as JSON
+  -q, --silent / -v      Quiet / verbose output
+
+Good to know:
+  - Updates report.json / report.md and findings history in place.
 """
 
 
@@ -8583,7 +10226,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(EXAMPLES_TEXT)
         return 0
     # Beginner-friendly shorthand: `zipia -u URL` or `zipia https://site/FUZZ`
-    subcommands = {"fuzz", "auth", "doctor", "models"}
+    subcommands = {"fuzz", "auth", "task", "retest", "doctor", "models"}
     if (
         len(raw_args) > 1
         and raw_args[0] in ("-v", "--verbose", "-q", "--silent")
@@ -8601,10 +10244,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         prog="zipia",
         description=(
-            "Zipia - beginner-friendly smart fuzzing agent: ffuf + a DeepSeek V4.1 Flash 1214 AI brain. "
-            "Give it a URL with FUZZ and it maps the surface automatically first, then tests, adapts, "
-            "logs in when asked, and writes a clear report. Mapping and deep discovery are on by default; "
-            "run `zipia examples` for a short guided list."
+            "Zipia - smart fuzzing agent (ffuf + AI brain). Give it one URL with FUZZ; "
+            "it maps, tests, verifies and writes a report automatically."
         ),
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -8612,12 +10253,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--version", action="version", version=f"zipia {TOOL_VERSION}")
     sub = ap.add_subparsers(dest="command")
 
-    sub.add_parser("doctor", help="check installation & dependencies (Python, ffuf, opencode, SecLists, interactsh, browser)")
-    sub.add_parser("models", help="list configured OpenCode models and free-model shortcuts")
+    sub.add_parser("doctor", help="check installation and dependencies")
+    sub.add_parser("models", help="list models and free options")
 
     fuzz_p = sub.add_parser(
         "fuzz",
-        help="run map-first fuzzing with authentication and authorization testing",
+        help="map, fuzz, verify and report",
         usage="zipia fuzz -u <target-with-FUZZ> [options]",
     )
     add_scan_options(fuzz_p)
@@ -8628,7 +10269,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     auth_p = sub.add_parser(
         "auth",
-        help="test automatic authentication and registration only",
+        help="test login and registration",
         usage="zipia auth -u <url> [options]",
     )
     auth_p.add_argument("-u", "--url", required=True, help="target URL containing FUZZ or base URL")
@@ -8656,16 +10297,65 @@ def main(argv: Optional[List[str]] = None) -> int:
 """
     auth_p.formatter_class = argparse.RawDescriptionHelpFormatter
 
+    task_p = sub.add_parser(
+        "task",
+        help="planner + workers prove a --goal",
+        usage="zipia task -u <target-url> --goal '<goal>' [options]",
+        description="Planner dispatches intents; workers run Zipia and write back facts, findings and graphs.",
+    )
+    add_scan_options(task_p)
+    add_auth_options(task_p)
+    task_p.add_argument("--goal", required=True, help="task goal the planner must prove with verified evidence")
+    task_p.add_argument("--workers", type=int, default=3, help="max concurrent single-intent workers (default: 3)")
+    task_p.add_argument("--max-planner-rounds", type=int, default=8, help="planner wake-up/round budget (default: 8)")
+    task_p.add_argument("--max-intents", type=int, default=4, help="max intents emitted per planner wake-up (default: 4)")
+    task_p.add_argument("--max-idle-wakes", type=int, default=2, help="max idle planner retries before blocking (default: 2)")
+    task_p.add_argument("--task-timeout", type=float, default=300.0, help="wall-clock task timeout seconds (default: 300)")
+    task_p.add_argument("--planner-debounce", type=float, default=0.25, help="debounce seconds before planner wakes on graph changes (default: 0.25)")
+    task_p.add_argument("--worker-grace", type=float, default=5.0, help="grace seconds to let active workers finish after closure (default: 5)")
+    task_p.add_argument("--no-retest", action="store_true", help="skip retester agent pass on verified findings")
+    task_p.add_argument("--retest-delay", type=float, default=0.0, help="delay seconds before retesting each finding (default: 0)")
+    task_p.add_argument("--company", default="", help="shared company asset graph name (default: derived from target host)")
+    task_p.add_argument("--company-dir", default="", help="directory storing the shared company asset graph (default: runs/_companies/<company>)")
+    task_p.add_argument("--task-id", default="", help="optional explicit task id")
+    task_p.epilog = """Examples:
+  zipia task -u 'http://target/' --goal 'Find and prove the vulnerability with verified evidence'
+  zipia task -u 'http://target/search?q=FUZZ' --goal 'Identify and verify the vulnerability' --workers 3
+  zipia task -u 'http://target/' --goal 'Find the flag and prove it with bound evidence' --max-planner-rounds 6
+"""
+    task_p.formatter_class = argparse.RawDescriptionHelpFormatter
+
+    retest_p = sub.add_parser(
+        "retest",
+        help="re-test saved findings",
+        usage="zipia retest --run-dir <task-run-dir> [options]",
+    )
+    retest_p.add_argument("--run-dir", required=True, help="task run directory containing findings/findings_workflow.json")
+    retest_p.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout seconds for replay (default: 10)")
+    retest_p.add_argument("--delay", type=float, default=0.0, help="delay seconds before each replay (default: 0)")
+    retest_p.add_argument("--insecure", action="store_true", help="disable TLS verification")
+    retest_p.add_argument("--all-findings", action="store_true", help="retest every finding, not only verified ones")
+    retest_p.add_argument("--json", action="store_true", help="print retest results JSON to stdout")
+    retest_p.add_argument("-q", "--silent", action="store_true")
+    retest_p.add_argument("-v", "--verbose", action="store_true")
+
     # Beginner-friendly help: short curated text by default, complete argparse
     # reference only when explicitly requested with --help-all.
-    if raw_args and raw_args[0] in ("fuzz", "auth") and any(
+    if raw_args and raw_args[0] in ("fuzz", "auth", "task", "retest") and any(
         flag in raw_args for flag in ("-h", "--help", "--help-all")
     ):
         cmd = raw_args[0]
-        if "--help-all" in raw_args:
-            {"fuzz": fuzz_p, "auth": auth_p}[cmd].print_help()
+        if "--help-all" in raw_args and cmd in ("fuzz", "auth", "task"):
+            {"fuzz": fuzz_p, "auth": auth_p, "task": task_p}[cmd].print_help()
         else:
-            print({"fuzz": FUZZ_HELP, "auth": AUTH_HELP}[cmd])
+            print(
+                {
+                    "fuzz": FUZZ_HELP,
+                    "auth": AUTH_HELP,
+                    "task": TASK_HELP,
+                    "retest": RETEST_HELP,
+                }[cmd]
+            )
         return 0
 
     args = ap.parse_args(raw_args)
@@ -8705,6 +10395,58 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 raise
             return 2
+        finally:
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
+            sys.stderr = orig_stderr
+
+    if args.command == "task":
+        if not args.url and not args.request:
+            task_p.error("either -u/--url or --request is required")
+        if not args.output:
+            stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+            args.output = os.path.join(os.getcwd(), "runs", f"task_{stamp}")
+        orig_stderr = sys.stderr
+        if getattr(args, "silent", False):
+            sys.stderr = open(os.devnull, "w")
+        elif _should_color(bool(getattr(args, "verbose", False))):
+            sys.stderr = _ColorizingStream(orig_stderr)
+        try:
+            return run_task_command(args)
+        except KeyboardInterrupt:
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
+            sys.stderr = orig_stderr
+            print("\n[!] Interrupted", file=sys.stderr)
+            return 130
+        except Exception as exc:
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
+            sys.stderr = orig_stderr
+            if getattr(args, "silent", False):
+                print(f"[!] Error: {sanitize_error_message(exc)}", file=sys.stderr)
+            else:
+                raise
+            return 2
+        finally:
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
+            sys.stderr = orig_stderr
+
+    if args.command == "retest":
+        orig_stderr = sys.stderr
+        if getattr(args, "silent", False):
+            sys.stderr = open(os.devnull, "w")
+        try:
+            return run_retest_command(args)
         finally:
             try:
                 sys.stderr.flush()

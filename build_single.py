@@ -27,6 +27,7 @@ FILES = [
     "zipia_discovery.py",
     "zipia_input.py",
 ]
+PACKAGES = ["agent"]
 MAIN = "from zipia import main\nraise SystemExit(main())\n"
 
 
@@ -38,6 +39,16 @@ def main() -> int:
             dst = os.path.join(tmp, rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(src, dst)
+        for pkg in PACKAGES:
+            src_dir = os.path.join(ROOT, pkg)
+            if not os.path.isdir(src_dir):
+                continue
+            for name in os.listdir(src_dir):
+                if not name.endswith(".py"):
+                    continue
+                dst_dir = os.path.join(tmp, pkg)
+                os.makedirs(dst_dir, exist_ok=True)
+                shutil.copy2(os.path.join(src_dir, name), os.path.join(dst_dir, name))
         with open(os.path.join(tmp, "__main__.py"), "w", encoding="utf-8") as fh:
             fh.write(MAIN)
         zipapp.create_archive(tmp, target=OUT, interpreter="/usr/bin/env python3", compressed=True)

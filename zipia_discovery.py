@@ -1167,6 +1167,34 @@ def build_state_graph(
     mapped_ep_count = sum(1 for n in nodes.values() if n.get("mapped") and n.get("type") == "endpoint")
     mapped_param_count = sum(1 for n in nodes.values() if n.get("type") == "parameter" and n.get("id", "").startswith("parameter:ep"))
     mapped_rel_count = sum(1 for e in edges if e.get("hypothesis"))
+    mapped_ids = {n.get("id") for n in nodes.values() if n.get("mapped") and n.get("type") == "endpoint"}
+    adj: Dict[str, List[str]] = {str(i): [] for i in mapped_ids}
+    for e in edges:
+        if not e.get("hypothesis"):
+            continue
+        a, b = str(e.get("from") or ""), str(e.get("to") or "")
+        if a in adj and b in adj:
+            if b not in adj[a]:
+                adj[a].append(b)
+            if a not in adj[b]:
+                adj[b].append(a)
+
+    def _longest_mapped_chain() -> int:
+        best = 0
+        for start in adj:
+            stack = [(start, {start})]
+            while stack:
+                node, seen = stack.pop()
+                if len(seen) > best:
+                    best = len(seen)
+                if len(seen) >= 25:
+                    continue
+                for nxt in adj.get(node) or []:
+                    if nxt not in seen:
+                        stack.append((nxt, seen | {nxt}))
+        return best
+
+    mapped_chain_depth = max(1 if mapped_ep_count else 0, _longest_mapped_chain())
     # Pattern summary helper for brain/prompt use.
     summary = {
         "nodes": len(nodes),
@@ -1175,6 +1203,7 @@ def build_state_graph(
         "mapped_endpoints": mapped_ep_count,
         "mapped_parameters": mapped_param_count,
         "mapped_relationships": mapped_rel_count,
+        "mapped_chain_depth": mapped_chain_depth,
         "identities": sum(1 for n in nodes.values() if n.get("type") == "identity"),
         "responses": sum(1 for n in nodes.values() if n.get("type") == "response"),
         "observations": sum(1 for n in nodes.values() if n.get("type") == "observation"),
