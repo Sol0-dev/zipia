@@ -102,8 +102,8 @@ python3 build_single.py
 # 5) Install zipia + ffuf-ai alias
 install_into() {
   target="$1"
-  if [ "$(id -u)" = "0" ] || [ -w "$target" ]; then
-    [ "$(id -u)" = "0" ] && mkdir -p "$target"
+  if [ "$(id -u)" = "0" ] || [ -w "$target" ] || [ -w "$(dirname "$target")" ]; then
+    mkdir -p "$target" 2>/dev/null || true
     cp dist/zipia "$target/zipia"
     cp dist/zipia "$target/ffuf-ai"
     chmod 0755 "$target/zipia" "$target/ffuf-ai"
