@@ -113,7 +113,7 @@ def resolve_model_choice(model: str, free: bool = False) -> Tuple[str, List[str]
     """Resolve aliases: free, opencode, opencode-go, default -> concrete model + fallback list."""
     raw = str(model or "").strip()
     low = raw.lower()
-    free = free or os.environ.get("FFUF_AI_FREE", "").strip().lower() in ("1", "true", "yes", "on")
+    free = free or os.environ.get("ZIPIA_FREE", "").strip().lower() in ("1", "true", "yes", "on")
 
     def with_cache(cands: List[str]) -> List[str]:
         cached = _cached_free_model()
@@ -397,10 +397,10 @@ class Brain:
         escalation_model: Optional[str] = None,
         free_mode: bool = False,
     ) -> None:
-        if not api_base and not (api_base or os.environ.get("FFUF_AI_API_BASE")):
+        if not api_base and not (api_base or os.environ.get("ZIPIA_API_BASE")):
             if not shutil.which("opencode") and str(model).lower() in ("free", "auto-free", "opencode", "opencode/default", "default", "opencode-go", "opencode-go/default"):
                 raise BrainError("`opencode` CLI not found in PATH for OpenCode free/default models (or use --api-base)")
-        if api_base or os.environ.get("FFUF_AI_API_BASE"):
+        if api_base or os.environ.get("ZIPIA_API_BASE"):
             resolved_model, model_candidates, auto_free = model, [model], False
         else:
             resolved_model, model_candidates, auto_free = resolve_model_choice(model, free=free_mode)
@@ -414,7 +414,7 @@ class Brain:
         # deeper escalation variant (same pinned model, default reasoning).
         if escalation_model:
             self.escalation_model = escalation_model
-        elif api_base or os.environ.get("FFUF_AI_API_BASE"):
+        elif api_base or os.environ.get("ZIPIA_API_BASE"):
             self.escalation_model = api_model or model
         elif model.endswith("-fast"):
             self.escalation_model = model[: -len("-fast")]
@@ -424,11 +424,11 @@ class Brain:
         self.timeout = timeout
         self.cwd = cwd or os.getcwd()
         self.verbose = verbose
-        self.api_base = (api_base or os.environ.get("FFUF_AI_API_BASE") or "").rstrip("/")
-        self.api_key = api_key or os.environ.get("FFUF_AI_API_KEY") or ""
+        self.api_base = (api_base or os.environ.get("ZIPIA_API_BASE") or "").rstrip("/")
+        self.api_key = api_key or os.environ.get("ZIPIA_API_KEY") or ""
         self.api_model = (
             api_model
-            or os.environ.get("FFUF_AI_API_MODEL")
+            or os.environ.get("ZIPIA_API_MODEL")
             or (self.model.split("/", 1)[-1] if self.api_base else self.model)
         )
         try:
@@ -455,32 +455,24 @@ class Brain:
             "models_tried": [],
             "model_switches": 0,
         }
-        self.agent = "ffuf-brain"
+        self.agent = "zipia-brain"
         if not self.api_base:
             if not shutil.which("opencode"):
                 raise BrainError("`opencode` CLI not found in PATH (or use --api-base for a custom OpenAI-compatible provider)")
             self._ensure_minimal_agent()
 
     def _ensure_minimal_agent(self) -> None:
-        """Install the tiny JSON-only agent used to avoid OpenCode's large default tool prompt."""
-        agent_path = os.path.expanduser("~/.config/opencode/agents/ffuf-brain.md")
+        """Install the tiny inline JSON-only agent to avoid OpenCode's large default tool prompt."""
+        agent_path = os.path.expanduser("~/.config/opencode/agents/zipia-brain.md")
         if os.path.exists(agent_path):
             return
-        bundled = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agents", "ffuf-brain.md")
-        content = ""
-        if os.path.exists(bundled):
-            try:
-                content = open(bundled, "r", encoding="utf-8").read()
-            except OSError:
-                content = ""
-        if not content:
-            content = (
-                "---\ndescription: Minimal JSON-only security fuzzing brain for zipia\n"
-                "mode: primary\nmodel: opencode-go/deepseek-v4.1-flash\nsteps: 1\n"
-                "permissions:\n  - action: \"*\"\n    resource: \"*\"\n    effect: deny\n---\n"
-                "You are a JSON-only web security fuzzing brain. Never call tools. "
-                "Return exactly the requested JSON payload.\n"
-            )
+        content = (
+            "---\ndescription: Minimal JSON-only security fuzzing brain for zipia\n"
+            "mode: primary\nmodel: opencode-go/deepseek-v4.1-flash\nsteps: 1\n"
+            "permissions:\n  - action: \"*\"\n    resource: \"*\"\n    effect: deny\n---\n"
+            "You are a JSON-only web security fuzzing brain. Never call tools. "
+            "Return exactly the requested JSON payload.\n"
+        )
         try:
             os.makedirs(os.path.dirname(agent_path), exist_ok=True)
             with open(agent_path, "w", encoding="utf-8") as fh:

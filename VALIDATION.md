@@ -1,6 +1,6 @@
-# Zipia Validation & Capability Matrix (v2.4.0 / v5)
+# Zipia Validation & Capability Matrix (v2.5.0 / v6)
 
-Validated in December 2026 against current web/API security testing references and an OWASP Juice Shop v20.5.0 local benchmark. The benchmark table below covers v0-v5. v5 builds on v4 detection optimization with anomaly-escalated two-tier reasoning, feedback-guided mutation, known-corpus novelty scoring plus a 25% exploration budget, a stateful session graph and verification oracles beyond SSRF (timing / DOM-XSS / optional race & second-order). Beginner usage stays one command: all v5 layers are automatic by default, `-prompt "..."` gives custom follow/avoid direction, and `zipia examples` prints a short guided list.
+Validated in December 2026 against current web/API security testing references and an OWASP Juice Shop v20.5.0 local benchmark. The benchmark table below covers v0-v5; v6 adds the map-first, relationship-driven discovery layer and records mapping coverage, map completeness, pairwise probing, chain depth and time-to-map metrics. v5 builds on v4 detection optimization with anomaly-escalated two-tier reasoning, feedback-guided mutation, known-corpus novelty scoring plus a 25% exploration budget, a stateful session graph and verification oracles beyond SSRF (timing / DOM-XSS / optional race & second-order). Beginner usage stays one command: all new layers are automatic by default, `-prompt "..."` gives custom follow/avoid direction, and `zipia examples` prints a short guided list.
 
 ## Reference sources checked
 
@@ -49,6 +49,17 @@ Legend: **Native** = deterministic implementation in `zipia`; **AI-guided** = mo
 | Stateful session graph / chaining | `hits/state_graph.json` captures endpoint, parameter, identity, response, resource, observation, finding nodes and fixed-URL/adaptive-round sequences; summary exposed in report/chaining | **Native** |
 | Custom AI instruction | `-prompt "..."` / `--prompt` passes follow/avoid instructions into payload generation, analysis and authz prompts; recorded in report overview and `report.json` | **Native** |
 | Beginner UX / examples | Default `--help` shows only 5 copy/paste starter examples + "Good to know"; `zipia examples` prints grouped start-here → advanced commands; all depth features default ON | **Native** |
+
+## v6 validation updates (map-first, relationship-driven discovery)
+
+- **Map-first phase (ON by default)**: OpenAPI/Swagger documents are probed before crawling, followed by same-origin links/forms, JS bundle route extraction, robots/sitemap and bounded GET confirmation. `--no-map` restores seed-only behavior.
+- **Risk ranking before fuzzing**: mapped endpoints/parameters receive deterministic tags (`bola-candidate`, `ssrf-candidate`, `lfi-candidate`, `injection-candidate`, `sqli-candidate`, `xss-candidate`, `state-changing`, `admin-surface`, `auth-surface`, `error-anomaly`) and a 0-100 risk score used to order fuzz targets.
+- **Reusable `surface_map.json`**: versioned artifact with endpoints, parameters, risk tags, relationship hypotheses and a bounded pairwise test plan. `zipia map <target>` writes it; `zipia fuzz --map surface_map.json` reuses it; `hits/endpoint_map.json` remains for compatibility.
+- **State graph integration**: mapped endpoints/parameters are seeded as nodes/edges in the existing `state_graph.json`; relationship edges are explicitly marked `verified: false` until exercised. Cross-endpoint chain depth is computed from verified sequences only.
+- **Bounded multi-parameter testing**: risk/dependency-guided pairwise probes (`--pairwise-max`, default 6; `--no-pairwise`) vary two parameters together on the same endpoint and merge results into the normal enrichment/analysis path instead of an exhaustive Cartesian product.
+- **New report metrics**: `endpoint_coverage`, `testable_endpoint_coverage`, `parameter_coverage`, `map_completeness`, `cross_endpoint_chain_depth`, `multi_parameter_findings`, `time_to_map_seconds` and `pairwise_seconds` under `report.mapping`, `report.coverage`, `report.chaining` and `report.surface_map`.
+- **Benchmark metadata**: `benchmark/bench.py` exposes a `v6` version entry and carries mapping metadata/capabilities in discovery results while keeping the existing scorecard dimensions unchanged.
+- **Validation performed**: `python3 zipia.py --self-test`, `python3 dist/zipia --self-test`, full compilation of all modules, `zipia map` + authenticated map smoke run against `lab/vuln_lab.py`, map-reuse dry run, and a full v6 fuzz run against the local lab (7/7 mapped parameters covered, 1.0 endpoint/parameter coverage, 3 bounded pairwise probes executed, `surface_map.json` emitted).
 
 ## v5 validation updates (adaptive depth & discovery)
 
@@ -138,8 +149,8 @@ Notes: v3 dedupes the SQLi root cause into 1 finding with 3 occurrences (v0-v2 c
 
 ## Automated tests run (v2.2.0 code changes)
 
-- `python3 -m py_compile ffuf_ai.py ffuf_ai_auth.py ffuf_ai_brain.py ffuf_ai_frameworks.py ffuf_ai_wordlists.py ffuf_ai_discovery.py ffuf_ai_input.py` - all modules compile.
-- `./ffuf_ai.py --self-test` - covers canary gating, merge/dedupe/occurrences, static OWASP/CWE mapping, credential fingerprint/redaction, ownership-claim sanitization, directory-listing/private-key/sensitive-credential detection + deterministic promotion, baseline SPA non-promotion, normal `"token"` API non-flagging, snippet CSS/secret redaction, error sanitization and observed-hit dedupe.
+- `python3 -m py_compile zipia.py zipia_auth.py zipia_brain.py zipia_frameworks.py zipia_wordlists.py zipia_discovery.py zipia_input.py` - all modules compile.
+- `./zipia.py --self-test` - covers canary gating, merge/dedupe/occurrences, static OWASP/CWE mapping, credential fingerprint/redaction, ownership-claim sanitization, directory-listing/private-key/sensitive-credential detection + deterministic promotion, baseline SPA non-promotion, normal `"token"` API non-flagging, snippet CSS/secret redaction, error sanitization and observed-hit dedupe.
 - Wordlist tests: SecLists auto-detection/category sampling and custom `-w` list integration verified with mock model + local Juice Shop; dry-run and report wordlists summary verified.
 - Local lab (`lab/vuln_lab.py`): CSRF + cookie login, auto-registration, SSTI `{{7*7}}` → 49, SQL error, unescaped SVG XSS, LFI fake `/etc/passwd`, and IDOR notes endpoint (historical validation).
 - Juice Shop benchmark (`benchmark/bench.py`): 5 scenarios × 6 versions (v0-v5), artifacts under `benchmark/runs/v0|v1|v2|v3|v4|v5/`, v5 complete with 16/16 core capabilities and 4/4 deep-discovery capabilities.

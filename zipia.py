@@ -3,7 +3,7 @@
 
 - Uses ffuf as the fuzzing engine (never modifies the ffuf binary).
 - Feeds AI-generated weird payloads into ffuf via `-input-cmd` and
-  `ffuf_ai_input.py`.
+  `zipia_input.py`.
 - Uses OpenCode Go DeepSeek V4.1 Flash 1214 as the brain through `opencode run`.
 - Authenticates automatically (login form discovery, CSRF, cookies, tokens,
   optional auto-registration) and performs differential authorization testing
@@ -37,7 +37,7 @@ from urllib.parse import quote, unquote, unquote_plus, urljoin, urlparse
 
 import requests
 
-from ffuf_ai_auth import (
+from zipia_auth import (
     Identity,
     authenticate,
     credential_fingerprint,
@@ -49,7 +49,7 @@ from ffuf_ai_auth import (
     register_identity,
     verify_identity,
 )
-from ffuf_ai_brain import (
+from zipia_brain import (
     Brain,
     BrainError,
     DEFAULT_MODEL,
@@ -61,7 +61,7 @@ from ffuf_ai_brain import (
     normalize_payloads,
     resolve_model_choice,
 )
-from ffuf_ai_frameworks import (
+from zipia_frameworks import (
     API_BY_ID,
     OWASP_BY_ID,
     build_deep_focus,
@@ -70,8 +70,16 @@ from ffuf_ai_frameworks import (
     resolve_selection,
     selection_active,
 )
-from ffuf_ai_wordlists import collect_wordlists, find_seclists_dir
-from ffuf_ai_discovery import (
+from zipia_wordlists import collect_wordlists, find_seclists_dir
+from zipia_mapping import (
+    analyze_html_page,
+    build_mapped_targets,
+    extract_paths_from_text,
+    load_surface_map,
+    map_target_surface,
+    parse_openapi_document,
+)
+from zipia_discovery import (
     NOVELTY_HIGH_THRESHOLD,
     NoveltyScorer,
     TIME_BASED_RE,
@@ -95,8 +103,8 @@ from ffuf_ai_discovery import (
 )
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-PROVIDER_PATH = os.path.join(SCRIPT_DIR, "ffuf_ai_input.py")
-TOOL_VERSION = "2.4.0"
+PROVIDER_PATH = os.path.join(SCRIPT_DIR, "zipia_input.py")
+TOOL_VERSION = "2.5.0"
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 SQL_ERROR_RE = re.compile(
@@ -240,6 +248,230 @@ class RequestTemplate:
 
     def fuzz_in_url(self) -> bool:
         return self.keyword in self.url
+
+
+@dataclass
+class FuzzTarget:
+    id: str
+    template: RequestTemplate
+    label: str = ""
+    endpoint: str = ""
+    param: str = ""
+    location: str = ""
+    source: str = ""
+    endpoint_id: str = ""
+    sample: str = ""
+    risk_tags: List[str] = field(default_factory=list)
+    risk_score: int = 0
+
+    def meta(self) -> Dict[str, Any]:
+        return {
+            "target_id": self.id,
+            "target_label": self.label,
+            "endpoint": self.endpoint,
+            "endpoint_id": self.endpoint_id,
+            "param": self.param,
+            "location": self.location,
+            "target_source": self.source,
+            "target_sample": self.sample,
+            "target_method": self.template.method,
+            "url_template": self.template.url,
+            "risk_tags": list(self.risk_tags),
+            "risk_score": self.risk_score,
+        }
+
+
+def target_from_spec(spec: Dict[str, Any], fallback_headers: Optional[Iterable[Tuple[str, str]]] = None) -> FuzzTarget:
+    headers = spec.get("headers")
+    if headers is None:
+        hdr = list(fallback_headers or [])
+    else:
+        hdr = [(str(k), str(v)) for k, v in headers]
+    tmpl = RequestTemplate(
+        url=str(spec.get("url") or ""),
+        method=str(spec.get("method") or "GET").upper(),
+        headers=hdr,
+        data=spec.get("data"),
+        keyword=str(spec.get("keyword") or "FUZZ"),
+    )
+    return FuzzTarget(
+        id=str(spec.get("id") or "t1"),
+        template=tmpl,
+        label=str(spec.get("label") or f"{tmpl.method} {urlparse(tmpl.url).path or '/'}"),
+        endpoint=str(spec.get("endpoint") or urlparse(tmpl.url).path or "/"),
+        param=str(spec.get("param") or ""),
+        location=str(spec.get("location") or ""),
+        source=str(spec.get("source") or ""),
+        endpoint_id=str(spec.get("endpoint_id") or ""),
+        sample=str(spec.get("sample") or ""),
+        risk_tags=[str(t) for t in (spec.get("tags") or spec.get("risk_tags") or [])],
+        risk_score=int(spec.get("risk_score") or 0) if str(spec.get("risk_score") or "0").isdigit() else 0,
+    )
+
+
+def seed_fuzz_target(tmpl: RequestTemplate) -> FuzzTarget:
+    path = urlparse(tmpl.url).path or "/"
+    param, location = "", ""
+    if tmpl.keyword in tmpl.url:
+        if tmpl.keyword in path:
+            location, param = "path", "path"
+        else:
+            for k, v in [x.split("=", 1) for x in urlparse(tmpl.url).query.split("&") if "=" in x]:
+                if tmpl.keyword in v:
+                    param, location = unquote_plus(k), "query"
+                    break
+            if not location:
+                location, param = "query", "q"
+    elif any(tmpl.keyword in v for _, v in tmpl.headers):
+        for k, v in tmpl.headers:
+            if tmpl.keyword in v:
+                location, param = "header", k
+                break
+    elif tmpl.data is not None and tmpl.keyword in str(tmpl.data):
+        location, param = "body", "body"
+    label = f"{tmpl.method} {path}"
+    if param and location == "query":
+        label += f"?{param}={tmpl.keyword}"
+    elif param:
+        label += f" [{location}:{param}]"
+    return FuzzTarget(
+        id="t0",
+        template=tmpl,
+        label=label,
+        endpoint=urlparse(tmpl.url).scheme + "://" + urlparse(tmpl.url).netloc + path if urlparse(tmpl.url).netloc else path,
+        param=param,
+        location=location,
+        source="seed",
+    )
+
+
+def _target_location_label(hit: Dict[str, Any], fallback: str = "") -> str:
+    endpoint = str(hit.get("endpoint") or hit.get("url_template") or fallback or "")
+    path = urlparse(endpoint).path if endpoint.startswith(("http://", "https://")) else endpoint
+    path = path or "/"
+    param = str(hit.get("param") or "")
+    loc = str(hit.get("location") or "")
+    if param:
+        if loc == "query":
+            return f"{path}?{param}="
+        if loc == "path":
+            return f"{path} [path {param}]"
+        return f"{path} [{loc or 'body'}:{param}]"
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Verbose terminal colour support
+# ---------------------------------------------------------------------------
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_C_RESET = "\x1b[0m"
+_C_BOLD = "\x1b[1m"
+_C_DIM = "\x1b[2m"
+_C_RED = "\x1b[1;31m"
+_C_GREEN = "\x1b[1;32m"
+_C_YELLOW = "\x1b[1;33m"
+_C_BLUE = "\x1b[1;34m"
+_C_MAGENTA = "\x1b[1;35m"
+_C_CYAN = "\x1b[1;36m"
+_C_BRIGHT_GREEN = "\x1b[1;38;5;46m"
+_C_ORANGE = "\x1b[1;38;5;208m"
+_C_PINK = "\x1b[1;38;5;201m"
+_C_SKY = "\x1b[1;38;5;51m"
+
+
+def _should_color(verbose: bool) -> bool:
+    if not verbose:
+        return False
+    env = os.environ.get("ZIPIA_COLOR", "").strip().lower()
+    if env in ("1", "true", "yes", "on", "always", "force"):
+        return True
+    if os.environ.get("NO_COLOR") is not None or env in ("0", "false", "no", "off", "never"):
+        return False
+    try:
+        return bool(sys.stderr.isatty())
+    except Exception:
+        return False
+
+
+def _colorize_line(line: str) -> str:
+    if not line or "\x1b[" in line:
+        return line
+    stripped = line.strip()
+    low = stripped.lower()
+    code = ""
+    if stripped.startswith("[!]") or low.startswith("error:"):
+        code = _C_RED
+    elif stripped.startswith("[hint]"):
+        code = _C_CYAN
+    elif stripped.startswith(":: Stage"):
+        code = _C_BOLD + _C_SKY
+    elif stripped.startswith(":: Round"):
+        code = _C_BOLD + _C_BLUE
+    elif stripped.startswith(":: Map") or stripped.startswith("[map]"):
+        code = _C_BRIGHT_GREEN
+    elif stripped.startswith(":: Findings") or stripped.startswith("[findings]"):
+        code = _C_BRIGHT_GREEN
+    elif stripped.startswith("::"):
+        code = _C_CYAN
+    elif stripped.startswith("[brain]"):
+        code = _C_PINK
+    elif stripped.startswith("[ffuf]"):
+        code = _C_BLUE
+    elif stripped.startswith("[hits]") or stripped.startswith("[state]"):
+        code = _C_GREEN
+    elif stripped.startswith("[plan]") or stripped.startswith("[anomaly]") or stripped.startswith("[oracles]"):
+        code = _C_YELLOW if stripped.startswith(("[plan]", "[oracles]")) else _C_MAGENTA
+    elif stripped.startswith("[authz]") or stripped.startswith("[auth]"):
+        code = _C_CYAN
+    elif stripped.startswith("[*]"):
+        code = _C_BOLD + _C_YELLOW
+    elif re.match(r"^\s*\[?(?:\d+\.\s*)?\[?CRITICAL\]?", stripped):
+        code = _C_RED
+    elif stripped.startswith("[HIGH]"):
+        code = _C_ORANGE
+    elif stripped.startswith("[MEDIUM]"):
+        code = _C_YELLOW
+    elif stripped.startswith("[LOW]"):
+        code = _C_CYAN
+    elif stripped.startswith("[INFO]"):
+        code = _C_DIM
+    if not code:
+        return line
+    return f"{code}{line}{_C_RESET}"
+
+
+class _ColorizingStream:
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+        self._buf = ""
+
+    def write(self, text: str) -> int:
+        if not isinstance(text, str):
+            text = str(text)
+        if not text:
+            return 0
+        self._buf += text
+        if "\n" in self._buf:
+            parts = self._buf.split("\n")
+            self._buf = parts.pop()
+            for part in parts:
+                self._stream.write(_colorize_line(part) + "\n")
+        return len(text)
+
+    def flush(self) -> None:
+        if self._buf:
+            self._stream.write(_colorize_line(self._buf))
+            self._buf = ""
+        try:
+            self._stream.flush()
+        except Exception:
+            pass
+
+    def isatty(self) -> bool:
+        return bool(getattr(self._stream, "isatty", lambda: False)())
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
 
 
 def parse_raw_request(path: str) -> Tuple[str, str, List[Tuple[str, str]], Optional[str]]:
@@ -951,17 +1183,17 @@ def ffuf_result_score(entry: Dict[str, Any], baseline: Dict[str, Any]) -> float:
 # ffuf execution (fast bash-builtin input provider + concurrent enrichment)
 # ---------------------------------------------------------------------------
 def provider_script_path() -> str:
-    """Return a runnable path to ffuf_ai_input.py (also works from the single-file zipapp)."""
+    """Return a runnable path to zipia_input.py (also works from the single-file zipapp)."""
     if os.path.exists(PROVIDER_PATH):
         return PROVIDER_PATH
     try:
         import zipfile
         zip_path = os.path.abspath(sys.argv[0])
         with zipfile.ZipFile(zip_path) as zf:
-            data = zf.read("ffuf_ai_input.py")
+            data = zf.read("zipia_input.py")
         cache_dir = os.path.expanduser("~/.cache/zipia")
         os.makedirs(cache_dir, exist_ok=True)
-        out = os.path.join(cache_dir, "ffuf_ai_input.py")
+        out = os.path.join(cache_dir, "zipia_input.py")
         if not os.path.exists(out) or open(out, "rb").read() != data:
             with open(out, "wb") as fh:
                 fh.write(data)
@@ -1823,6 +2055,7 @@ def enrich_ffuf_results(
     base_cookie: str,
     baseline: Dict[str, Any],
     raw_results: List[Dict[str, Any]],
+    target_meta: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     verify_tls = not args.insecure
     fetch_limit = min(max(args.max_analyze_hits * 2, 30), 50)
@@ -1851,12 +2084,20 @@ def enrich_ffuf_results(
         fetch_ms = round((time.perf_counter() - t_fetch) * 1000.0, 2)
         body = fetched.get("body", "")
         payload = r["payload"]
-        norm = canonicalize_body(body, [payload])
+        all_payloads = [payload]
+        for extra_payload in r.get("extra_payloads") or []:
+            if extra_payload and extra_payload not in all_payloads:
+                all_payloads.append(str(extra_payload))
+        norm = canonicalize_body(body, all_payloads)
         status = r["status"] or fetched["status"]
         headers = fetched.get("headers") or {}
         location = r["location"] or fetched.get("location", "")
-        content_type = r["content_type"] or fetched["content_type"]
-        signals = canary_signals(payload, body, headers=headers, location=location, target_url=tmpl.url)
+        content_type = r["content_type"] or fetched.get("content_type")
+        signals = []
+        for probe_payload in all_payloads:
+            for sig in canary_signals(probe_payload, body, headers=headers, location=location, target_url=tmpl.url):
+                if sig not in signals:
+                    signals.append(sig)
         signal_markers = extract_signal_markers(body)
         # Body-derived signals must not fire on an identical baseline response (e.g. an
         # app that legitimately renders the same page for every payload). Header/location
@@ -1878,7 +2119,10 @@ def enrich_ffuf_results(
             and norm == base_norm
             and not signals
         )
-        reflected = len(payload) >= 3 and (payload in body or unquote(payload) in body)
+        reflected = any(
+            len(p) >= 3 and (p in body or unquote(p) in body)
+            for p in all_payloads
+        )
         item = {
             "payload": payload,
             "category": r["meta"].get("category", ""),
@@ -1908,6 +2152,29 @@ def enrich_ffuf_results(
             "body_snippet": clean_body_snippet(body, 320),
             "fetch_error": fetched.get("error", ""),
         }
+        if target_meta:
+            for key in (
+                "target_id",
+                "target_label",
+                "endpoint",
+                "endpoint_id",
+                "param",
+                "location",
+                "target_source",
+                "target_method",
+                "risk_tags",
+                "risk_score",
+            ):
+                if key not in target_meta:
+                    continue
+                # Keep the HTTP response Location header in "location" and
+                # store the mapped parameter location separately.
+                dest = "target_location" if key == "location" else key
+                item[dest] = target_meta[key]
+        if r.get("pairwise"):
+            item["pairwise"] = r["pairwise"]
+        if len(all_payloads) > 1:
+            item["extra_payloads"] = all_payloads[1:]
         item["score"] = ffuf_result_score(item, baseline)
         return item
 
@@ -3724,9 +3991,122 @@ def run_oracle_phase(
     return result
 
 
+def run_pairwise_phase(
+    args: argparse.Namespace,
+    endpoint_map: Dict[str, Any],
+    primary: Optional[Identity],
+    base_cookie: str,
+    verify_tls: bool,
+) -> List[Dict[str, Any]]:
+    """Execute a bounded, risk/dependency-guided pairwise probe plan.
+
+    A pair varies two parameters on the same endpoint together.  This is
+    intentionally not a Cartesian product; the mapper stores at most a handful
+    of high-value pairs in the surface map.
+    """
+    if getattr(args, "no_pairwise", False):
+        return []
+    max_pairs = max(0, int(getattr(args, "pairwise_max", 6) or 0))
+    plan = list(((endpoint_map.get("test_plan") or {}).get("pairwise") or [])[:max_pairs])
+    if not plan:
+        return []
+    hits: List[Dict[str, Any]] = []
+    started = time.monotonic()
+    for item in plan:
+        req = item
+        base = item.get("baseline") or item
+        if not req.get("url"):
+            continue
+        method = str(item.get("method") or "GET").upper()
+        probe_tmpl = RequestTemplate(
+            url=str(req.get("url") or ""),
+            method=method,
+            headers=[(str(k), str(v)) for k, v in (req.get("headers") or [])],
+            data=req.get("data"),
+            keyword="__ZIPIA_PAIR_PROBE__",
+        )
+        base_tmpl = RequestTemplate(
+            url=str(base.get("url") or req.get("url") or ""),
+            method=method,
+            headers=[(str(k), str(v)) for k, v in (base.get("headers") or req.get("headers") or [])],
+            data=base.get("data"),
+            keyword="__ZIPIA_PAIR_BASE__",
+        )
+        try:
+            t_baseline = probe_baseline(
+                base_tmpl, primary, base_cookie, args.timeout, verify_tls
+            )
+            raw = [
+                {
+                    "url": probe_tmpl.url,
+                    "payload": str(item.get("payload_a") or ""),
+                    "extra_payloads": [str(item.get("payload_b") or "")],
+                    "status": 0,
+                    "length": 0,
+                    "words": 0,
+                    "lines": 0,
+                    "location": "",
+                    "content_type": "",
+                    "meta": {
+                        "category": "pairwise",
+                        "technique": "risk/dependency-guided pairwise parameter probe",
+                        "rationale": str(item.get("reason") or ""),
+                    },
+                    "pairwise": {
+                        "plan_id": item.get("id"),
+                        "param_a": item.get("param_a"),
+                        "location_a": item.get("location_a"),
+                        "payload_a": item.get("payload_a"),
+                        "param_b": item.get("param_b"),
+                        "location_b": item.get("location_b"),
+                        "payload_b": item.get("payload_b"),
+                    },
+                }
+            ]
+            meta = {
+                "target_id": str(item.get("id") or "pair"),
+                "target_label": (
+                    f"{method} {item.get('path') or ''} "
+                    f"[pairwise:{item.get('param_a')}+{item.get('param_b')}]"
+                ).strip(),
+                "endpoint": str(item.get("endpoint") or item.get("path") or ""),
+                "endpoint_id": str(item.get("endpoint_id") or ""),
+                "param": f"{item.get('param_a')}+{item.get('param_b')}",
+                "location": "pairwise",
+                "target_source": "pairwise",
+                "target_method": method,
+                "risk_tags": list(item.get("tags") or []),
+                "risk_score": int(item.get("risk_score") or 0),
+            }
+            enriched = enrich_ffuf_results(
+                args,
+                probe_tmpl,
+                primary,
+                base_cookie,
+                t_baseline,
+                raw,
+                target_meta=meta,
+            )
+            for h in enriched:
+                h["pairwise"] = dict(h.get("pairwise") or {})
+                h["pairwise"].update(meta)
+            hits.extend(enriched)
+        except Exception as exc:
+            print(
+                f"[pairwise] probe failed for {item.get('id')}: {sanitize_error_message(exc)}",
+                file=sys.stderr,
+            )
+    elapsed = round(time.monotonic() - started, 3)
+    print(
+        f":: Stage  : 3b/7 pairwise multi-parameter probes ({len(hits)} hit(s) from {len(plan)} pair(s)) in {elapsed}s",
+        file=sys.stderr,
+    )
+    return hits
+
+
 def run_fuzz(args: argparse.Namespace) -> int:
     run_started = time.monotonic()
-    timings: Dict[str, float] = {"ffuf": 0.0, "enrich": 0.0, "auth": 0.0}
+    timings: Dict[str, float] = {"ffuf": 0.0, "enrich": 0.0, "auth": 0.0, "mapping": 0.0}
     errors: List[str] = []
     warnings: List[str] = []
     if getattr(args, "authz_only", False):
@@ -3771,7 +4151,10 @@ def run_fuzz(args: argparse.Namespace) -> int:
             effective_prompt_extra
             + " For each payload, set category to the relevant vulnerability class or selected framework ID; ensure every selected framework category is represented."
         ).strip()
-    tmpl, base_cookie = build_template(args)
+    map_surface_arg = getattr(args, "map_surface", True)
+    map_reuse_path = map_surface_arg if isinstance(map_surface_arg, str) else None
+    map_enabled = bool(map_surface_arg)
+    tmpl, base_cookie = build_template(args, require_keyword=not map_enabled)
     preflight_error = preflight_authz_identities(args)
     if preflight_error:
         print(f"[!] {preflight_error}", file=sys.stderr)
@@ -3816,13 +4199,15 @@ def run_fuzz(args: argparse.Namespace) -> int:
     if framework_mode:
         print(f":: Scan   : {selection.get('banner')}", file=sys.stderr)
     print(f":: Output : {args.output}", file=sys.stderr)
+    if args.verbose:
+        print(":: Mode   : VERBOSE :: color ON :: buckled up for endpoint mapping -> multi-target fuzzing -> deep analysis", file=sys.stderr)
     print(
-        f":: Stages : auth -> baseline -> payload-plan -> fuzz x{args.rounds} -> "
+        f":: Stages : auth -> map -> baseline -> payload-plan -> fuzz x{args.rounds} -> "
         f"analyze/adapt -> " + ("authz -> " if args.authz else "") + "report",
         file=sys.stderr,
     )
 
-    print(":: Stage  : 1/6 authentication & session setup", file=sys.stderr)
+    print(":: Stage  : 1/7 authentication & session setup", file=sys.stderr)
     t0 = time.monotonic()
     try:
         primary, secondary = setup_identities(args, tmpl, brain)
@@ -3892,8 +4277,147 @@ def run_fuzz(args: argparse.Namespace) -> int:
         print(f"[!] {msg}", file=sys.stderr)
         errors.append(msg)
 
+    # ------------------------------------------------------------------
+    # Endpoint & parameter mapping (before vulnerability fuzzing)
+    # ------------------------------------------------------------------
     verify_tls = not args.insecure
-    print(":: Stage  : 2/6 baseline characterisation", file=sys.stderr)
+    print(":: Stage  : 2/7 endpoint & parameter mapping", file=sys.stderr)
+    map_started = time.monotonic()
+    endpoint_map: Dict[str, Any]
+    targets: List[FuzzTarget] = []
+    if map_enabled and map_reuse_path and not getattr(args, "authz_only", False):
+        try:
+            endpoint_map = load_surface_map(map_reuse_path)
+            endpoint_map["reused_from"] = map_reuse_path
+            endpoint_map["status"] = "reused"
+            endpoint_map.setdefault("mode", "reused")
+            targets = [
+                target_from_spec(s, fallback_headers=tmpl.headers)
+                for s in endpoint_map.get("targets") or []
+            ]
+            print(f":: Map    : reusing surface map {map_reuse_path}", file=sys.stderr)
+        except Exception as exc:
+            msg = f"failed to load surface map {map_reuse_path}: {sanitize_error_message(exc)}"
+            print(f"[!] {msg}", file=sys.stderr)
+            errors.append(msg)
+            endpoint_map = {
+                "schema_version": 1,
+                "kind": "zipia_surface_map",
+                "enabled": True,
+                "status": "failed",
+                "seed_url": tmpl.url,
+                "origin": "",
+                "endpoints": [],
+                "targets": [],
+                "summary": {"endpoints": 0, "parameters": 0, "targets": 0},
+                "warnings": [],
+                "errors": [sanitize_error_message(exc)],
+                "elapsed_seconds": round(time.monotonic() - map_started, 3),
+            }
+    elif map_enabled and not getattr(args, "authz_only", False):
+        try:
+            map_request_headers = dict(effective_headers(tmpl, primary, base_cookie))
+            endpoint_map = map_target_surface(
+                {
+                    "url": tmpl.url,
+                    "method": tmpl.method,
+                    "headers": [list(h) for h in tmpl.headers],
+                    "data": tmpl.data,
+                    "keyword": tmpl.keyword,
+                },
+                map_request_headers,
+                timeout=max(3, min(int(args.timeout or 10), 12)),
+                verify_tls=verify_tls,
+                max_depth=max(0, int(getattr(args, "map_depth", 2) or 0)),
+                max_pages=max(1, int(getattr(args, "map_max_pages", 20) or 20)),
+                max_endpoints=max(1, int(getattr(args, "map_max_endpoints", 25) or 25)),
+                max_targets=max(1, int(getattr(args, "map_max_targets", 20) or 20)),
+                max_params_per_endpoint=max(1, int(getattr(args, "map_max_params", 8) or 8)),
+                max_js_assets=max(0, int(getattr(args, "map_max_js_assets", 8) or 0)),
+                pairwise_max=max(0, int(getattr(args, "pairwise_max", 6) or 0)),
+            )
+            targets = [target_from_spec(s, fallback_headers=tmpl.headers) for s in endpoint_map.get("targets") or []]
+        except Exception as exc:
+            endpoint_map = {
+                "schema_version": 1,
+                "kind": "zipia_surface_map",
+                "enabled": True,
+                "status": "failed",
+                "seed_url": tmpl.url,
+                "origin": "",
+                "endpoints": [],
+                "targets": [],
+                "summary": {"endpoints": 0, "parameters": 0, "targets": 0},
+                "warnings": [],
+                "errors": [sanitize_error_message(exc)],
+                "elapsed_seconds": round(time.monotonic() - map_started, 3),
+            }
+            warnings.append(f"endpoint mapping failed, falling back to seed target: {exc}")
+        if not targets and any(
+            tmpl.keyword in tmpl.url
+            or tmpl.data is not None and tmpl.keyword in str(tmpl.data)
+            or any(tmpl.keyword in v for _, v in tmpl.headers)
+        ):
+            targets = [seed_fuzz_target(tmpl)]
+            endpoint_map.setdefault("warnings", []).append("mapping produced no targets; using original seed FUZZ target")
+    else:
+        reason = "authz-only run" if getattr(args, "authz_only", False) else "disabled by --no-map"
+        endpoint_map = {
+            "enabled": False,
+            "status": "skipped",
+            "reason": reason,
+            "seed_url": tmpl.url,
+            "origin": "",
+            "endpoints": [],
+            "targets": [],
+            "summary": {"endpoints": 0, "parameters": 0, "targets": 0},
+            "warnings": [],
+            "errors": [],
+            "elapsed_seconds": 0.0,
+        }
+        if any(
+            tmpl.keyword in tmpl.url
+            or tmpl.data is not None and tmpl.keyword in str(tmpl.data)
+            or any(tmpl.keyword in v for _, v in tmpl.headers)
+        ):
+            targets = [seed_fuzz_target(tmpl)]
+    timings["mapping"] = round(time.monotonic() - map_started, 3)
+    endpoint_map_path = os.path.join(dirs["hits"], "endpoint_map.json")
+    with open(endpoint_map_path, "w", encoding="utf-8") as fh:
+        json.dump(endpoint_map, fh, ensure_ascii=False, indent=2)
+    surface_map_path = os.path.join(dirs["hits"], "surface_map.json")
+    with open(surface_map_path, "w", encoding="utf-8") as fh:
+        json.dump(endpoint_map, fh, ensure_ascii=False, indent=2)
+    map_summary = endpoint_map.get("summary") or {}
+    if endpoint_map.get("status") in ("completed", "reused"):
+        print(
+            f":: Map    : {endpoint_map.get('status')} endpoints={map_summary.get('endpoints', 0)} "
+            f"params={map_summary.get('parameters', 0)} targets={len(targets)} "
+            f"risk_tags={len(map_summary.get('risk_tags') or {})} "
+            f"pairs={map_summary.get('pairwise_probes_planned', len((endpoint_map.get('test_plan') or {}).get('pairwise') or []))} "
+            f"relations={map_summary.get('relationships', len(endpoint_map.get('relationships') or []))} "
+            f"in {timings['mapping']}s",
+            file=sys.stderr,
+        )
+        if args.verbose:
+            by_loc = map_summary.get("by_location") or {}
+            by_src = map_summary.get("by_source") or {}
+            print(f"           locations={by_loc} sources={by_src}", file=sys.stderr)
+            for t in targets[:30]:
+                tag_txt = f" tags={','.join(t.risk_tags)} risk={t.risk_score}" if t.risk_tags else ""
+                print(f"           target {t.id}: {t.label}  [{t.source}]{tag_txt}", file=sys.stderr)
+            for wmsg in (endpoint_map.get("warnings") or [])[:5]:
+                print(f"           map note: {wmsg}", file=sys.stderr)
+    else:
+        print(f":: Map    : {endpoint_map.get('status')} ({endpoint_map.get('reason') or (endpoint_map.get('errors') or ['n/a'])[0]})", file=sys.stderr)
+    if not targets:
+        msg = "no fuzzable endpoint parameters discovered; provide a URL containing FUZZ or allow deeper mapping (--map-depth/--map-max-pages)"
+        print(f"[!] {msg}", file=sys.stderr)
+        warnings.append(msg)
+    target_by_id: Dict[str, FuzzTarget] = {t.id: t for t in targets}
+    fuzz_url_mode = bool(tmpl.fuzz_in_url() or any(t.template.fuzz_in_url() for t in targets))
+
+    print(":: Stage  : 3/7 baseline characterisation", file=sys.stderr)
     baseline = probe_baseline(tmpl, primary, base_cookie, args.timeout, verify_tls)
     print(
         f":: Baseline : HTTP {baseline['status']} | {baseline['length']}B | "
@@ -3921,12 +4445,71 @@ def run_fuzz(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
+    # Bounded risk/dependency-guided pairwise probes from the surface map.
+    pairwise_started = time.monotonic()
+    pairwise_hits: List[Dict[str, Any]] = []
+    if (
+        not baseline_failed
+        and not getattr(args, "dry_run", False)
+        and not getattr(args, "authz_only", False)
+        and map_enabled
+        and not getattr(args, "no_pairwise", False)
+    ):
+        pairwise_hits = run_pairwise_phase(
+            args, endpoint_map, primary, base_cookie, verify_tls
+        )
+    timings["pairwise"] = round(time.monotonic() - pairwise_started, 3)
+
     pub_ids = identities_public(primary, secondary)
     base_extra: Dict[str, Any] = {}
     if user_prompt:
         base_extra["user_instruction"] = user_prompt[:600]
     if args.techniques:
         base_extra["techniques_hint"] = args.techniques
+    if targets:
+        base_extra["mapped_surface"] = {
+            "summary": map_summary,
+            "test_plan": {
+                "single": len(targets),
+                "pairwise": [
+                    {
+                        "id": p.get("id"),
+                        "endpoint": p.get("path"),
+                        "param_a": p.get("param_a"),
+                        "param_b": p.get("param_b"),
+                        "risk_score": p.get("risk_score"),
+                        "tags": p.get("tags"),
+                    }
+                    for p in ((endpoint_map.get("test_plan") or {}).get("pairwise") or [])[:8]
+                ],
+            },
+            "relationships": (endpoint_map.get("relationships") or [])[:12],
+            "targets": [
+                {
+                    "id": t.id,
+                    "label": t.label,
+                    "method": t.template.method,
+                    "endpoint": t.endpoint,
+                    "param": t.param,
+                    "location": t.location,
+                    "source": t.source,
+                    "risk_tags": t.risk_tags,
+                    "risk_score": t.risk_score,
+                }
+                for t in targets[:30]
+            ],
+            "endpoints": [
+                {
+                    "method": ep.get("method"),
+                    "path": ep.get("path"),
+                    "params": [
+                        f"{p.get('location')}:{p.get('name')}" for p in (ep.get("params") or [])[:8]
+                    ],
+                    "sources": (ep.get("sources") or [])[:3],
+                }
+                for ep in (endpoint_map.get("endpoints") or [])[:25]
+            ],
+        }
     if framework_mode:
         base_extra["selected_frameworks"] = {
             "modes": selection.get("modes"),
@@ -3934,6 +4517,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "apisec": selection.get("apisec"),
         }
     context = brain_context(tmpl, baseline, pub_ids, base_extra)
+    context["fuzz_in_url"] = fuzz_url_mode
     if args.context:
         context["user_context"] = args.context
 
@@ -3975,7 +4559,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
     wordlist_queue = normalize_payloads(
         wordlist_data.get("payloads") or [],
         keyword=tmpl.keyword,
-        url_position=tmpl.fuzz_in_url(),
+        url_position=fuzz_url_mode,
         avoid=seen,
     )
     if novelty_scorer is not None and wordlist_queue:
@@ -3993,12 +4577,17 @@ def run_fuzz(args: argparse.Namespace) -> int:
         "broad web vulnerability discovery with weird payloads, parser differentials, "
         "encoding bypasses and reliable canaries"
     )
+    if targets:
+        focus += (
+            f" Mapped surface: {len(targets)} endpoint/parameter target(s); payloads are applied across "
+            "every mapped endpoint and parameter, so prioritize high-signal cross-context probes."
+        )
     if framework_mode:
         deep_focus = build_deep_focus(selection)
         focus = deep_focus + ((" USER FOCUS: " + args.techniques) if args.techniques else "")
 
     pending: List[Dict[str, Any]] = []
-    print(":: Stage  : 3/6 payload planning (AI + wordlists)", file=sys.stderr)
+    print(":: Stage  : 4/7 payload planning (AI + wordlists)", file=sys.stderr)
     if baseline_failed:
         pending = []
     elif getattr(args, "authz_only", False):
@@ -4020,7 +4609,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
                     pending,
                     novelty_scorer,
                     budget=float(getattr(args, "exploration_budget", 0.25) or 0.0),
-                    url_position=tmpl.fuzz_in_url(),
+                    url_position=fuzz_url_mode,
                 )
                 exploration_summaries.append({"phase": "initial", **expl})
             print(
@@ -4034,7 +4623,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
             print(f"[!] Brain error generating payloads: {sanitize_error_message(exc)}", file=sys.stderr)
             warnings.append(f"payload generation fell back to deterministic exploration set: {exc}")
             pending = annotate_payloads(
-                synthetic_novel_payloads(count=args.count, url_position=tmpl.fuzz_in_url()),
+                synthetic_novel_payloads(count=args.count, url_position=fuzz_url_mode),
                 novelty_scorer,
             )[: args.count]
             print(
@@ -4051,6 +4640,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "elapsed_seconds": elapsed,
             "brain_seconds": usage.get("wall_seconds", 0),
             "auth_seconds": round(timings["auth"], 3),
+            "mapping_seconds": round(timings.get("mapping", 0.0), 3),
             "ffuf_seconds": round(timings["ffuf"], 3),
             "enrich_seconds": round(timings["enrich"], 3),
             "total_payloads_tested": 0,
@@ -4075,6 +4665,23 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "method": tmpl.method,
             "model": args.model,
             "user_prompt": user_prompt,
+            "endpoint_map": {
+                "status": endpoint_map.get("status"),
+                "summary": endpoint_map.get("summary") or {},
+                "targets": [
+                    {
+                        "id": t.id,
+                        "label": t.label,
+                        "method": t.template.method,
+                        "endpoint": t.endpoint,
+                        "param": t.param,
+                        "location": t.location,
+                        "source": t.source,
+                    }
+                    for t in targets
+                ],
+                "endpoints": endpoint_map.get("endpoints") or [],
+            },
             "payloads": pending,
             "wordlists": {
                 "loaded": len(wordlist_queue),
@@ -4120,6 +4727,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
         if (
             baseline_failed
             or getattr(args, "authz_only", False)
+            or not targets
             or (not pending and not initial_generation_ok and not wordlist_queue)
         )
         else args.rounds
@@ -4153,44 +4761,77 @@ def run_fuzz(args: argparse.Namespace) -> int:
         if round_num > 1 and pending_source.startswith("analysis"):
             chained_rounds += 1
         print(
+            f":: Stage  : 5/7 adaptive fuzzing (round {round_num}/{args.rounds})",
+            file=sys.stderr,
+        )
+        print(
             f":: Round {round_num}/{args.rounds} : {len(ai_round)} AI + {len(wl_round)} wordlist payloads "
-            f"({len(round_payloads)} total) -> ffuf (-input-cmd {getattr(args, 'input_provider', 'fast')})",
+            f"x {len(targets)} mapped target(s) ({len(round_payloads)} payloads/target) -> ffuf (-input-cmd {getattr(args, 'input_provider', 'fast')})",
             file=sys.stderr,
         )
         baseline = probe_baseline(tmpl, primary, base_cookie, args.timeout, verify_tls)
         label = f"round{round_num}"
-        print(f"[ffuf] round {round_num}: launching ffuf for {len(round_payloads)} payloads...", file=sys.stderr)
-        raw_results, ffuf_seconds = run_ffuf_once(
-            args, tmpl, primary, base_cookie, args.output, label, round_payloads
-        )
+        enriched: List[Dict[str, Any]] = []
+        raw_results_all: List[Dict[str, Any]] = []
+        ffuf_seconds = 0.0
+        enrich_seconds = 0.0
+        session_refreshed = False
+        for ti, target in enumerate(targets, 1):
+            t_label = label if len(targets) == 1 else f"{label}_t{ti}"
+            t_baseline = probe_baseline(target.template, primary, base_cookie, args.timeout, verify_tls)
+            print(
+                f"[ffuf] round {round_num} target {ti}/{len(targets)} {target.label}: "
+                f"launching for {len(round_payloads)} payloads...",
+                file=sys.stderr,
+            )
+            raw_t, secs_t = run_ffuf_once(
+                args, target.template, primary, base_cookie, args.output, t_label, round_payloads
+            )
+            ffuf_seconds += secs_t
+            denied_t = sum(1 for r in raw_t if r["status"] in (401, 403))
+            if (
+                raw_t
+                and denied_t >= max(2, int(len(raw_t) * 0.6))
+                and t_baseline.get("status") not in (401, 403)
+                and primary.username
+                and primary.password
+                and not session_refreshed
+            ):
+                print("[auth] large number of 401/403 responses; attempting session refresh", file=sys.stderr)
+                if refresh_identity(primary, tmpl, args, brain):
+                    session_refreshed = True
+                    baseline = probe_baseline(tmpl, primary, base_cookie, args.timeout, verify_tls)
+                    t_baseline = probe_baseline(target.template, primary, base_cookie, args.timeout, verify_tls)
+                    raw_t, secs_retry = run_ffuf_once(
+                        args, target.template, primary, base_cookie, args.output, t_label + "_retry", round_payloads
+                    )
+                    ffuf_seconds += secs_retry
+            raw_results_all.extend(raw_t)
+            t_enrich = time.monotonic()
+            enriched_t = enrich_ffuf_results(
+                args, target.template, primary, base_cookie, t_baseline, raw_t, target_meta=target.meta()
+            )
+            enrich_seconds += time.monotonic() - t_enrich
+            enriched.extend(enriched_t)
+            if args.verbose:
+                print(
+                    f"[ffuf] round {round_num} target {ti}/{len(targets)} {target.label}: "
+                    f"raw={len(raw_t)} enriched={len(enriched_t)} time={secs_t:.2f}s",
+                    file=sys.stderr,
+                )
+        if round_num == 1 and pairwise_hits:
+            enriched.extend(pairwise_hits)
+            print(
+                f"[pairwise] round {round_num}: merged {len(pairwise_hits)} bounded pairwise probe hit(s) into analysis queue",
+                file=sys.stderr,
+            )
         timings["ffuf"] += ffuf_seconds
+        timings["enrich"] += enrich_seconds
         print(
-            f"[ffuf] round {round_num}: completed in {ffuf_seconds:.2f}s, raw results={len(raw_results)}",
+            f"[ffuf] round {round_num}: completed in {ffuf_seconds:.2f}s, raw results={len(raw_results_all)} "
+            f"across {len(targets)} target(s)",
             file=sys.stderr,
         )
-        # Detect expired session (large share of 401/403 when baseline wasn't denied).
-        denied = sum(1 for r in raw_results if r["status"] in (401, 403))
-        if (
-            raw_results
-            and denied >= max(2, int(len(raw_results) * 0.6))
-            and baseline.get("status") not in (401, 403)
-            and primary.username
-            and primary.password
-        ):
-            print("[auth] large number of 401/403 responses; attempting session refresh", file=sys.stderr)
-            if refresh_identity(primary, tmpl, args, brain):
-                baseline = probe_baseline(tmpl, primary, base_cookie, args.timeout, verify_tls)
-                raw_results, ffuf_seconds_retry = run_ffuf_once(
-                    args, tmpl, primary, base_cookie, args.output, label + "_retry", round_payloads
-                )
-                timings["ffuf"] += ffuf_seconds_retry
-
-        t_enrich = time.monotonic()
-        enriched = enrich_ffuf_results(
-            args, tmpl, primary, base_cookie, baseline, raw_results
-        )
-        enrich_seconds = time.monotonic() - t_enrich
-        timings["enrich"] += enrich_seconds
         with open(os.path.join(dirs["hits"], f"hits_{label}.json"), "w", encoding="utf-8") as fh:
             json.dump(enriched, fh, ensure_ascii=False, indent=2)
         observed_hits.extend(collect_observed_hits(enriched, source=label, round_num=round_num))
@@ -4628,6 +5269,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
         authz_report,
         all_feedback,
         round_reports,
+        surface_map=endpoint_map,
     )
     state_graph_path = os.path.join(dirs["hits"], "state_graph.json")
     save_state_graph(state_graph_path, state_graph)
@@ -4786,6 +5428,72 @@ def run_fuzz(args: argparse.Namespace) -> int:
     ]
 
     report_errors = [sanitize_error_message(e) for e in errors]
+    mapped_endpoints = [ep for ep in (endpoint_map.get("endpoints") or []) if isinstance(ep, dict)]
+    mapped_ep_ids = {str(ep.get("id")) for ep in mapped_endpoints if ep.get("id")}
+    mapped_param_keys = {
+        (str(ep.get("id")), str(p.get("name")), str(p.get("location")))
+        for ep in mapped_endpoints
+        for p in (ep.get("params") or [])
+        if isinstance(p, dict) and p.get("name")
+    }
+    tested_ep_ids = {
+        str(h.get("endpoint_id"))
+        for h in all_enriched
+        if isinstance(h, dict) and h.get("endpoint_id")
+    }
+    # Mapping GETs double as a baseline sweep across discovered endpoints.
+    tested_ep_ids.update(
+        str(ep.get("id"))
+        for ep in mapped_endpoints
+        if ep.get("id") and ep.get("status") is not None
+    )
+    tested_param_keys = {
+        (str(h.get("endpoint_id")), str(h.get("param")), str(h.get("target_location") or ""))
+        for h in all_enriched
+        if isinstance(h, dict) and h.get("endpoint_id") and h.get("param") and h.get("target_source") != "pairwise"
+    }
+    testable_ep_ids = {str(ep.get("id")) for ep in mapped_endpoints if ep.get("params")}
+    endpoints_tested_n = len(mapped_ep_ids & tested_ep_ids) if mapped_ep_ids else len(tested_ep_ids)
+    testable_tested_n = len(testable_ep_ids & tested_ep_ids)
+    params_tested_n = len(mapped_param_keys & tested_param_keys) if mapped_param_keys else len(tested_param_keys)
+    endpoints_mapped_n = len(mapped_endpoints)
+    params_mapped_n = len(mapped_param_keys)
+    map_complete_eps = sum(1 for ep in mapped_endpoints if ep.get("status") is not None or ep.get("params"))
+    pairwise_planned = ((endpoint_map.get("test_plan") or {}).get("pairwise") or [])
+    multi_param_findings_n = sum(
+        1
+        for f in findings
+        if "pairwise" in json.dumps(f, ensure_ascii=False).lower()
+    )
+    mapping_metrics = {
+        "endpoints_mapped": endpoints_mapped_n,
+        "parameters_mapped": params_mapped_n,
+        "targets_planned": len(targets),
+        "endpoints_tested": endpoints_tested_n,
+        "parameters_tested": params_tested_n,
+        "endpoint_coverage": round(endpoints_tested_n / endpoints_mapped_n, 3) if endpoints_mapped_n else 0.0,
+        "testable_endpoint_coverage": round(testable_tested_n / len(testable_ep_ids), 3) if testable_ep_ids else 0.0,
+        "parameter_coverage": round(params_tested_n / params_mapped_n, 3) if params_mapped_n else 0.0,
+        "map_completeness": round(map_complete_eps / endpoints_mapped_n, 3) if endpoints_mapped_n else 0.0,
+        "relationships_hypothesized": len(endpoint_map.get("relationships") or []),
+        "pairwise_probes_planned": len(pairwise_planned),
+        "pairwise_probes_executed": sum(1 for h in all_enriched if isinstance(h, dict) and h.get("pairwise")),
+        "cross_endpoint_chain_depth": int(sg_summary.get("chain_depth") or 0),
+        "multi_parameter_findings": multi_param_findings_n,
+        "time_to_map_seconds": round(timings.get("mapping", 0.0), 3),
+        "pairwise_seconds": round(timings.get("pairwise", 0.0), 3),
+    }
+    surface_map_report = {
+        "schema_version": endpoint_map.get("schema_version", 1),
+        "kind": endpoint_map.get("kind", "zipia_surface_map"),
+        "status": endpoint_map.get("status"),
+        "mode": endpoint_map.get("mode") or ("reused" if endpoint_map.get("reused_from") else "fresh"),
+        "artifact": "hits/surface_map.json",
+        "compatibility_artifact": "hits/endpoint_map.json",
+        "summary": map_summary,
+        "metrics": mapping_metrics,
+        "reused_from": endpoint_map.get("reused_from"),
+    }
     report = {
         "tool": "zipia",
         "version": TOOL_VERSION,
@@ -4836,6 +5544,8 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "summary": sg_summary,
             "artifact": "hits/state_graph.json",
         },
+        "surface_map": surface_map_report,
+        "mapping": mapping_metrics,
         "findings": findings,
         "leads": leads,
         "observed_hits": observed_hits_report,
@@ -4848,6 +5558,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "elapsed_seconds": elapsed,
             "brain_seconds": usage.get("wall_seconds", 0),
             "auth_seconds": round(timings["auth"], 3),
+            "mapping_seconds": round(timings.get("mapping", 0.0), 3),
             "ffuf_seconds": round(timings["ffuf"], 3),
             "enrich_seconds": round(timings["enrich"], 3),
             "oast_seconds": round(timings.get("oast", 0.0), 3),
@@ -4879,11 +5590,19 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "state_graph_nodes": sg_summary.get("nodes", 0),
             "state_graph_edges": sg_summary.get("edges", 0),
             "state_graph_sequences": sg_summary.get("sequences", 0),
+            "mapping_seconds": round(timings.get("mapping", 0.0), 3),
+            "pairwise_seconds": round(timings.get("pairwise", 0.0), 3),
         },
         "coverage": {
             "categories_tested": categories_tested,
             "categories_count": len(categories_tested),
             "techniques_count": techniques_count,
+            "endpoint_coverage": mapping_metrics["endpoint_coverage"],
+            "testable_endpoint_coverage": mapping_metrics["testable_endpoint_coverage"],
+            "parameter_coverage": mapping_metrics["parameter_coverage"],
+            "map_completeness": mapping_metrics["map_completeness"],
+            "cross_endpoint_chain_depth": mapping_metrics["cross_endpoint_chain_depth"],
+            "multi_parameter_findings": mapping_metrics["multi_parameter_findings"],
             "capabilities": {
                 "ffuf_input_cmd_integration": ffuf_executed,
                 "ai_payload_generation": bool(all_metas),
@@ -4912,6 +5631,9 @@ def run_fuzz(args: argparse.Namespace) -> int:
                 "feedback_guided_mutation": bool(chained_rounds > 0 and mutation_loop_report.get("feedback_items_total", 0) > 0),
                 "stateful_session_graph": bool(sg_summary.get("sequences", 0) > 0 and sg_summary.get("edges", 0) > 0),
                 "verification_oracles": bool(oracle_results and oracle_results.get("status") == "completed"),
+                "surface_mapping": endpoint_map.get("status") in ("completed", "reused"),
+                "risk_ranked_mapping": bool(map_summary.get("risk_tags")),
+                "pairwise_multi_parameter_testing": timings.get("pairwise", 0.0) > 0,
             },
         },
         "chaining": {
@@ -4922,6 +5644,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "state_graph_nodes": sg_summary.get("nodes", 0),
             "state_graph_edges": sg_summary.get("edges", 0),
             "state_graph_sequences": sg_summary.get("sequences", 0),
+            "cross_endpoint_chain_depth": mapping_metrics["cross_endpoint_chain_depth"],
             "authz_after_fuzz": bool(args.authz),
             "ssrf_oast_after_fuzz": bool(
                 ssrf_oast_results
@@ -4959,6 +5682,8 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "oracles_dir": dirs.get("oracles"),
             "oracle_results": os.path.join(dirs["oracles"], "oracles_results.json") if dirs.get("oracles") else None,
             "state_graph": state_graph_path,
+            "surface_map": surface_map_path,
+            "endpoint_map": endpoint_map_path,
             "oast_dir": (oast_preview or {}).get("artifacts", {}).get("dir") if oast_preview else None,
             "oast_results": (oast_preview or {}).get("artifacts", {}).get("results") if oast_preview else None,
             "oast_interactions": (oast_preview or {}).get("artifacts", {}).get("interactions_raw") if oast_preview else None,
@@ -6735,16 +7460,34 @@ def add_scan_options(ap: argparse.ArgumentParser) -> None:
     g.add_argument("--request", help="raw HTTP request file")
     g.add_argument("--request-proto", default="https", help="scheme for --request (default https)")
 
+    g = ap.add_argument_group("endpoint & parameter mapping (runs before fuzzing, ON by default)")
+    g.add_argument(
+        "--map", "--map-surface", dest="map_surface", nargs="?", const=True, default=True, metavar="SURFACE_MAP",
+        help="map reachable endpoints and parameters first (default: ON); pass a surface_map.json path to reuse a prior map",
+    )
+    g.add_argument(
+        "--no-map", dest="map_surface", action="store_false",
+        help="disable endpoint/parameter mapping and only fuzz the seed FUZZ location",
+    )
+    g.add_argument("--map-depth", type=int, default=2, help="same-origin crawl depth for endpoint mapping (default: 2)")
+    g.add_argument("--map-max-pages", type=int, default=20, help="max pages fetched while mapping (default: 20)")
+    g.add_argument("--map-max-endpoints", type=int, default=25, help="max endpoints kept in the mapped surface (default: 25)")
+    g.add_argument("--map-max-targets", type=int, default=20, help="max endpoint/parameter fuzz targets to test (default: 20)")
+    g.add_argument("--map-max-params", type=int, default=8, help="max testable parameters per mapped endpoint (default: 8)")
+    g.add_argument("--map-max-js-assets", type=int, default=8, help="max same-origin JS bundles parsed for hidden endpoints (default: 8)")
+    g.add_argument("--pairwise-max", type=int, default=6, help="bounded risk/dependency-guided pairwise parameter probes (default: 6; 0 disables)")
+    g.add_argument("--no-pairwise", action="store_true", help="disable bounded pairwise multi-parameter probing")
+
     g = ap.add_argument_group("AI brain / ffuf")
     g.add_argument(
         "--model",
-        default=os.environ.get("FFUF_AI_MODEL", DEFAULT_MODEL),
-        help=f"OpenCode model provider/model#variant, or API model name. Aliases: free, opencode (OpenCode default provider), opencode-go (OpenCode Go free first). Default {DEFAULT_MODEL}; env FFUF_AI_MODEL",
+        default=os.environ.get("ZIPIA_MODEL", DEFAULT_MODEL),
+        help=f"OpenCode model provider/model#variant, or API model name. Aliases: free, opencode (OpenCode default provider), opencode-go (OpenCode Go free first). Default {DEFAULT_MODEL}; env ZIPIA_MODEL",
     )
-    g.add_argument("--free", "--free-model", dest="free", action="store_true", help="use any available free OpenCode/OpenCode Go model (auto-failover, env FFUF_AI_FREE=1)")
-    g.add_argument("--api-base", help="custom OpenAI-compatible API base URL (overrides OpenCode CLI backend; env FFUF_AI_API_BASE)")
-    g.add_argument("--llm-api-key", "--provider-api-key", dest="llm_api_key", help="API key for --api-base (env FFUF_AI_API_KEY)")
-    g.add_argument("--api-model", help="model name for --api-base (env FFUF_AI_API_MODEL)")
+    g.add_argument("--free", "--free-model", dest="free", action="store_true", help="use any available free OpenCode/OpenCode Go model (auto-failover, env ZIPIA_FREE=1)")
+    g.add_argument("--api-base", help="custom OpenAI-compatible API base URL (overrides OpenCode CLI backend; env ZIPIA_API_BASE)")
+    g.add_argument("--llm-api-key", "--provider-api-key", dest="llm_api_key", help="API key for --api-base (env ZIPIA_API_KEY)")
+    g.add_argument("--api-model", help="model name for --api-base (env ZIPIA_API_MODEL)")
     g.add_argument("--rounds", type=int, default=None, help="adaptive AI rounds (default: 2; explicit value overrides deep-mode expansion)")
     g.add_argument("--count", type=int, default=12, help="AI payloads per round (default: 12)")
     g.add_argument("--techniques", help="focus hint for the AI payload generator")
@@ -7475,7 +8218,7 @@ def run_models() -> int:
     print("  zipia -u 'http://target/search?q=FUZZ' --model opencode-go    # OpenCode Go free models first")
     print("  zipia -u 'http://target/search?q=FUZZ' --model opencode/deepseek-v4.1-flash-free")
     print("  zipia -u 'http://target/search?q=FUZZ' --model opencode-go/subq-savant-1.4-free")
-    print("  FFUF_AI_MODEL=free zipia -u 'http://target/search?q=FUZZ'")
+    print("  ZIPIA_MODEL=free zipia -u 'http://target/search?q=FUZZ'")
     return 0
 
 
@@ -7520,15 +8263,15 @@ def run_doctor() -> int:
         add("FAIL", "ffuf engine", "not found in PATH", "sudo apt-get install -y ffuf")
     # OpenCode / custom provider
     opencode_path = shutil.which("opencode")
-    api_base = os.environ.get("FFUF_AI_API_BASE") or ""
+    api_base = os.environ.get("ZIPIA_API_BASE") or ""
     if opencode_path:
         add("OK", "opencode CLI", opencode_path)
     elif api_base:
-        add("OK", "OpenCode CLI", "not found, but FFUF_AI_API_BASE is set (custom provider mode)")
+        add("OK", "OpenCode CLI", "not found, but ZIPIA_API_BASE is set (custom provider mode)")
     else:
         add("WARN", "opencode CLI", "not found", "install OpenCode or use --api-base/--api-model with an OpenAI-compatible provider")
     # Agent definition
-    agent_path = os.path.expanduser("~/.config/opencode/agents/ffuf-brain.md")
+    agent_path = os.path.expanduser("~/.config/opencode/agents/zipia-brain.md")
     if os.path.exists(agent_path):
         add("OK", "JSON-only agent", agent_path)
     else:
@@ -7583,6 +8326,67 @@ def run_doctor() -> int:
     return 0
 
 
+def run_map(args: argparse.Namespace) -> int:
+    """Map an authorized target surface only and save a reusable surface_map.json."""
+    if getattr(args, "target", None) and not getattr(args, "url", None):
+        args.url = getattr(args, "target")
+    if not getattr(args, "url", None) and not getattr(args, "request", None):
+        print("[!] target URL is required: zipia map <target>", file=sys.stderr)
+        return 2
+    tmpl, base_cookie = build_template(args, require_keyword=False)
+    verify_tls = not getattr(args, "insecure", False)
+    primary, _secondary = setup_identities(args, tmpl, None)
+    map_headers = dict(effective_headers(tmpl, primary, base_cookie))
+    print(":: Map    : mapping authorized target surface (GET-only discovery)", file=sys.stderr)
+    endpoint_map = map_target_surface(
+        {
+            "url": tmpl.url,
+            "method": tmpl.method,
+            "headers": [list(h) for h in tmpl.headers],
+            "data": tmpl.data,
+            "keyword": tmpl.keyword,
+        },
+        map_headers,
+        timeout=max(3, min(int(getattr(args, "timeout", 10) or 10), 12)),
+        verify_tls=verify_tls,
+        max_depth=max(0, int(getattr(args, "map_depth", 2) or 0)),
+        max_pages=max(1, int(getattr(args, "map_max_pages", 20) or 20)),
+        max_endpoints=max(1, int(getattr(args, "map_max_endpoints", 25) or 25)),
+        max_targets=max(1, int(getattr(args, "map_max_targets", 20) or 20)),
+        max_params_per_endpoint=max(1, int(getattr(args, "map_max_params", 8) or 8)),
+        max_js_assets=max(0, int(getattr(args, "map_max_js_assets", 8) or 0)),
+        pairwise_max=max(0, int(getattr(args, "pairwise_max", 6) or 0)),
+    )
+    out = getattr(args, "output", None)
+    if not out:
+        stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        out = os.path.join(os.getcwd(), "runs", f"map_{stamp}")
+    out_path = out if out.endswith(".json") else os.path.join(out, "surface_map.json")
+    parent = os.path.dirname(os.path.abspath(out_path))
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(endpoint_map, fh, ensure_ascii=False, indent=2)
+    summary = endpoint_map.get("summary") or {}
+    print(
+        f":: Map    : discovered {summary.get('endpoints', 0)} endpoint(s), "
+        f"{summary.get('parameters', 0)} parameter(s), "
+        f"{summary.get('relationships', 0)} relationship hint(s), "
+        f"{summary.get('pairwise_probes_planned', 0)} bounded pairwise probe(s) "
+        f"in {endpoint_map.get('elapsed_seconds', 0)}s -> {out_path}",
+        file=sys.stderr,
+    )
+    if getattr(args, "verbose", False):
+        for ep in (endpoint_map.get("endpoints") or [])[:40]:
+            print(
+                f"           {ep.get('method')} {ep.get('path')} risk={ep.get('risk_score')} "
+                f"tags={','.join(ep.get('tags') or []) or '-'} "
+                f"params={','.join(p.get('name', '') for p in (ep.get('params') or []))}",
+                file=sys.stderr,
+            )
+    return 0 if endpoint_map.get("status") == "completed" else 3
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if "--self-test" in raw_args:
@@ -7593,7 +8397,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(EXAMPLES_TEXT)
         return 0
     # Beginner-friendly shorthand: `zipia -u URL` or `zipia https://site/FUZZ`
-    subcommands = {"fuzz", "auth", "doctor", "models"}
+    subcommands = {"fuzz", "map", "auth", "doctor", "models"}
     if (
         len(raw_args) > 1
         and raw_args[0] in ("-v", "--verbose", "-q", "--silent")
@@ -7631,6 +8435,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     fuzz_p.epilog = epilog
     fuzz_p.formatter_class = argparse.RawDescriptionHelpFormatter
 
+    map_p = sub.add_parser("map", help="map endpoints/parameters only and save a reusable surface_map.json")
+    map_p.add_argument("target", nargs="?", help="target URL (alias for -u/--url; FUZZ is not required)")
+    add_scan_options(map_p)
+    add_auth_options(map_p)
+    map_p.epilog = """Examples:
+  zipia map http://target.local
+  zipia map -u 'http://target.local/search?q=test' --user alice --password pass --output surface_map.json
+  zipia fuzz -u 'http://target.local' --map surface_map.json
+  zipia fuzz --map surface_map.json   # uses seed_url saved in the map
+"""
+    map_p.formatter_class = argparse.RawDescriptionHelpFormatter
+
     auth_p = sub.add_parser("auth", help="test automatic authentication/registration only")
     auth_p.add_argument("-u", "--url", required=True, help="target URL containing FUZZ or base URL")
     auth_p.add_argument("-X", "--method", help="HTTP method (default GET)")
@@ -7638,7 +8454,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     auth_p.add_argument("-H", "--header", action="append", help="request header (repeatable)")
     auth_p.add_argument("--request", help="raw HTTP request file")
     auth_p.add_argument("--request-proto", default="https")
-    auth_p.add_argument("--model", default=os.environ.get("FFUF_AI_MODEL", DEFAULT_MODEL), help="OpenCode model/provider#variant or alias: free, opencode, opencode-go")
+    auth_p.add_argument("--model", default=os.environ.get("ZIPIA_MODEL", DEFAULT_MODEL), help="OpenCode model/provider#variant or alias: free, opencode, opencode-go")
     auth_p.add_argument("--free", "--free-model", dest="free", action="store_true", help="use any available free OpenCode/OpenCode Go model")
     auth_p.add_argument("--api-base", help="custom OpenAI-compatible API base URL")
     auth_p.add_argument("--llm-api-key", "--provider-api-key", dest="llm_api_key", help="API key for --api-base")
@@ -7663,6 +8479,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     if args.command == "fuzz":
+        map_arg = getattr(args, "map_surface", True)
+        if isinstance(map_arg, str):
+            if not os.path.isfile(map_arg):
+                fuzz_p.error(f"surface map file not found: {map_arg}")
+            if not args.url and not args.request:
+                try:
+                    loaded_map = load_surface_map(map_arg)
+                    seed = str(loaded_map.get("seed_url") or "")
+                    if not seed:
+                        eps = loaded_map.get("endpoints") or []
+                        seed = str((eps[0] or {}).get("url") or "") if eps else ""
+                    if seed:
+                        args.url = seed
+                except Exception as exc:
+                    fuzz_p.error(f"could not read surface map {map_arg}: {exc}")
         if not args.url and not args.request:
             fuzz_p.error("either -u/--url or --request is required")
         if not args.output:
@@ -7671,13 +8502,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         orig_stderr = sys.stderr
         if getattr(args, "silent", False):
             sys.stderr = open(os.devnull, "w")
+        elif _should_color(bool(getattr(args, "verbose", False))):
+            sys.stderr = _ColorizingStream(orig_stderr)
         try:
             return run_fuzz(args)
         except KeyboardInterrupt:
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
             sys.stderr = orig_stderr
             print("\n[!] Interrupted", file=sys.stderr)
             return 130
         except Exception as exc:
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
             sys.stderr = orig_stderr
             if getattr(args, "silent", False):
                 print(f"[!] Error: {sanitize_error_message(exc)}", file=sys.stderr)
@@ -7685,10 +8526,38 @@ def main(argv: Optional[List[str]] = None) -> int:
                 raise
             return 2
         finally:
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
             sys.stderr = orig_stderr
 
     if args.command == "doctor":
         return run_doctor()
+
+    if args.command == "map":
+        if getattr(args, "target", None) and not getattr(args, "url", None):
+            args.url = getattr(args, "target")
+        if not args.url and not args.request:
+            map_p.error("target URL is required: zipia map <target>")
+        orig_stderr = sys.stderr
+        if getattr(args, "silent", False):
+            sys.stderr = open(os.devnull, "w")
+        elif _should_color(bool(getattr(args, "verbose", False))):
+            sys.stderr = _ColorizingStream(orig_stderr)
+        try:
+            return run_map(args)
+        except SystemExit:
+            raise
+        except Exception as exc:
+            print(f"[!] Error: {sanitize_error_message(exc)}", file=sys.stderr)
+            return 2
+        finally:
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
+            sys.stderr = orig_stderr
 
     if args.command == "models":
         return run_models()

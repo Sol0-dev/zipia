@@ -9,10 +9,14 @@
 
 ![zipia banner](assets/banner.svg)
 
-Zipia is a smart fuzzing tool that keeps **ffuf** as the fuzzing engine and adds an AI brain on top. The brain plans payloads, reviews results across several rounds, removes noise, authenticates when needed, and tests authorization differences between accounts. It ships as one executable and is also installed as `zipia`.
+Zipia is a smart fuzzing tool that maps the target surface first, keeps **ffuf** as the fuzzing engine and adds an AI brain on top. The brain plans payloads, reviews results across several rounds, removes noise, authenticates when needed, and tests authorization differences between accounts. It ships as one executable and is also installed as `zipia`.
 
 ## What it does
 
+- Maps the authorized endpoint/parameter surface first and saves a reusable `surface_map.json`
+- Risk-ranks targets before fuzzing (BOLA/object-id, SSRF, LFI, injection, state-changing, admin/auth)
+- Seeds the state graph with mapped endpoints, parameters and relationship hypotheses
+- Runs bounded pairwise multi-parameter probes without combinatorial explosion
 - Uses ffuf for the actual HTTP fuzzing through `-input-cmd`
 - Generates context aware payloads and chains follow up rounds
 - Reduces false positives with baseline comparison, canaries and deterministic checks
@@ -79,6 +83,29 @@ zipia -u 'http://target.local/search?q=FUZZ' --silent --rounds 2 --count 8
 
 Reports are written to `runs/<timestamp>/report.md` and `report.json`.
 
+## Endpoint and parameter mapping
+
+Zipia maps the authorized attack surface before fuzzing (on by default). Discovery checks OpenAPI/Swagger documents first, then same-origin links/forms, JavaScript bundles, robots/sitemap and bounded GET confirmation. The map risk-tags parameters (BOLA/object-id, SSRF, LFI, injection/SQLi/XSS, state-changing, admin/auth) before spending fuzzing or LLM budget.
+
+```bash
+# Map only and save a reusable surface_map.json.
+zipia map http://target.local --output surface_map.json
+
+# Map with an authenticated session before saving.
+zipia map http://target.local --user alice --password pass --output surface_map.json
+
+# Normal run: map first, then fuzz the mapped endpoints/parameters.
+zipia 'http://target.local/search?q=FUZZ'
+
+# Reuse an existing surface map (no browser/crawl needed).
+zipia fuzz --map surface_map.json
+
+# Disable mapping or pairwise interaction probes for a focused run.
+zipia 'http://target.local/search?q=FUZZ' --no-map --no-pairwise
+```
+
+The run directory keeps `hits/surface_map.json` (versioned endpoint/parameter inventory, risk tags, relationship hypotheses and bounded pairwise test plan), plus `hits/endpoint_map.json` for compatibility. Reports include endpoint/parameter coverage, map completeness, cross-endpoint chain depth and time-to-map metrics. Relationship edges are hypotheses until a verified test exercises them.
+
 ## Login and two account testing
 
 ```bash
@@ -122,8 +149,8 @@ zipia models
 Free options:
 - `--free`
 - `--model free`
-- `FFUF_AI_MODEL=free`
-- `FFUF_AI_FREE=1`
+- `ZIPIA_MODEL=free`
+- `ZIPIA_FREE=1`
 
 Free aliases only use official OpenCode and OpenCode Go providers. Custom providers such as anonrouter are never selected by default, `--free`, or the `opencode` aliases. You can still use any configured provider explicitly with `--model provider/model`.
 
@@ -183,7 +210,7 @@ zipia -u 'http://target.local/FUZZ' \
   --api-model my-model
 ```
 
-Environment variables: `FFUF_AI_API_BASE`, `FFUF_AI_API_KEY`, `FFUF_AI_API_MODEL`.
+Environment variables: `ZIPIA_API_BASE`, `ZIPIA_API_KEY`, `ZIPIA_API_MODEL`.
 
 ## Output folders
 
@@ -227,11 +254,11 @@ If `opencode` is missing, install OpenCode or use `--api-base`, `--llm-api-key`,
 - Reproduce the benchmark against local OWASP Juice Shop:
 
 ```bash
-python3 benchmark/bench.py --version v5
+python3 benchmark/bench.py --version v6
 python3 benchmark/build_dashboard.py
 ```
 
-Benchmark code, Juice Shop scripts, and the local lab are separate from the executable. They are not bundled into `dist/zipia`.
+The dashboard keeps the v0-v5 baseline series and adds v6 mapping, coverage, pairwise-probe and chain-depth metrics for new v6 runs. Benchmark code, Juice Shop scripts, and the local lab are separate from the executable. They are not bundled into `dist/zipia`.
 
 ## Safety
 
@@ -242,15 +269,15 @@ No API keys, OpenCode config, or session data are stored in this repository. `.g
 ## Project layout
 
 ```text
-ffuf_ai.py              main CLI and orchestration
-ffuf_ai_brain.py        AI model client, free model failover, retries
-ffuf_ai_auth.py         login, registration and identity helpers
-ffuf_ai_frameworks.py   OWASP and API Security scan profiles
-ffuf_ai_wordlists.py    SecLists detection and wordlist sampling
-ffuf_ai_discovery.py    discovery and verification helpers
-ffuf_ai_input.py        fallback ffuf input provider
-agents/ffuf-brain.md    minimal JSON only OpenCode agent
-build_single.py         single executable builder
+zipia.py              main CLI and orchestration (installed as `zipia`)
+zipia_mapping.py      map-first endpoint/parameter discovery, risk tags and reusable surface map
+zipia_brain.py        AI model client, free model failover, retries
+zipia_auth.py         login, registration and identity helpers
+zipia_frameworks.py   OWASP and API Security scan profiles
+zipia_wordlists.py    SecLists detection and wordlist sampling
+zipia_discovery.py    discovery and verification helpers
+zipia_input.py        fallback ffuf input provider
+build_single.py       single executable builder
 install.sh              one command installer
 benchmark/              benchmark harness, configurable dashboard link and dashboard
 lab/                    local test lab

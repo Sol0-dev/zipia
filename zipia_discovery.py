@@ -157,7 +157,7 @@ def _corpus_lines(seclists_dir: Optional[str] = None, limit: int = 5000) -> Tupl
     seen = set(p.lower() for p in payloads)
     roots: List[Tuple[str, List[str]]] = []
     try:
-        from ffuf_ai_wordlists import CATEGORY_FILES, find_seclists_dir
+        from zipia_wordlists import CATEGORY_FILES, find_seclists_dir
 
         root = find_seclists_dir(seclists_dir)
         if root:
@@ -954,6 +954,7 @@ def build_state_graph(
     authz_report: Optional[Dict[str, Any]] = None,
     feedback: Optional[List[Dict[str, Any]]] = None,
     round_reports: Optional[List[Dict[str, Any]]] = None,
+    surface_map: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     nodes: Dict[str, Dict[str, Any]] = {}
     edges: List[Dict[str, Any]] = []
@@ -981,7 +982,65 @@ def build_state_graph(
     add_node("response:baseline", "response", f"HTTP {baseline.get('status')} {baseline.get('length')}B", status=baseline.get("status"), length=baseline.get("length"))
     add_edge(ep_node, "response:baseline", "baseline_response")
 
-    for idx, hit in enumerate(list(enriched_hits or [])[:80]):
+    # Seed the existing state graph with the mapped application surface.
+    mapped_ep_nodes: Dict[str, str] = {}
+    if isinstance(surface_map, dict):
+        for ep in surface_map.get("endpoints") or []:
+            if not isinstance(ep, dict):
+                continue
+            ep_id = str(ep.get("id") or "")
+            method = str(ep.get("method") or "GET").upper()
+            path = str(ep.get("path") or "/")
+            node_id = add_node(
+                f"endpoint:{ep_id or method + path}",
+                "endpoint",
+                f"{method} {path}",
+                method=method,
+                status=ep.get("status"),
+                risk_tags=list(ep.get("tags") or []),
+                risk_score=ep.get("risk_score", 0),
+                sources=list(ep.get("sources") or []),
+                mapped=True,
+            )
+            mapped_ep_nodes[ep_id] = node_id
+            for p in ep.get("params") or []:
+                if not isinstance(p, dict):
+                    continue
+                pname = str(p.get("name") or "")
+                ploc = str(p.get("location") or "")
+                if not pname:
+                    continue
+                pnode = add_node(
+                    f"parameter:{ep_id}:{ploc}:{pname}",
+                    "parameter",
+                    pname,
+                    location=ploc,
+                    risk_tags=list(p.get("tags") or []),
+                    risk_score=p.get("risk_score", 0),
+                )
+                add_edge(pnode, node_id, "injects_into", location=ploc)
+        for rel in surface_map.get("relationships") or []:
+            if not isinstance(rel, dict):
+                continue
+            src = mapped_ep_nodes.get(str(rel.get("from") or ""))
+            dst = mapped_ep_nodes.get(str(rel.get("to") or ""))
+            if src and dst:
+                add_edge(
+                    src,
+                    dst,
+                    str(rel.get("kind") or "relationship_hypothesis"),
+                    hypothesis=True,
+                    verified=False,
+                    fields=list(rel.get("fields") or []),
+                )
+
+    enriched_list = list(enriched_hits or [])
+    multi_param_hits = sum(
+        1
+        for h in enriched_list[:200]
+        if isinstance(h, dict) and (h.get("pairwise") or len(h.get("extra_payloads") or []) > 0)
+    )
+    for idx, hit in enumerate(enriched_list[:80]):
         if hit.get("baseline_like") and not hit.get("signals"):
             continue
         payload = str(hit.get("payload") or "")[:120]
@@ -1053,15 +1112,17 @@ def build_state_graph(
             if a:
                 anon_id = "identity:anonymous" if "identity:anonymous" in nodes else add_node("identity:anonymous", "identity", "anonymous")
                 add_edge(anon_id, rnode, "probe", status=a.get("status"), denied=a.get("denied"), similarity=a.get("similarity_to_primary"))
+            seq_endpoints = [urlparse(url).path or "/"] if url else []
             sequences.append(
                 {
                     "id": f"authz_fixed_{ci + 1}",
                     "kind": "create_or_use_resource_switch_identity_probe",
                     "resource": url,
+                    "endpoints": seq_endpoints,
                     "steps": [
-                        {"actor": "primary", "action": "GET", "status": p.get("status"), "denied": p.get("denied")},
-                        {"actor": "secondary", "action": "GET", "status": s.get("status") if s else None, "denied": s.get("denied") if s else None},
-                        {"actor": "anonymous", "action": "GET", "status": a.get("status"), "denied": a.get("denied")},
+                        {"actor": "primary", "action": "GET", "endpoint": (seq_endpoints or [None])[0], "status": p.get("status"), "denied": p.get("denied")},
+                        {"actor": "secondary", "action": "GET", "endpoint": (seq_endpoints or [None])[0], "status": s.get("status") if s else None, "denied": s.get("denied") if s else None},
+                        {"actor": "anonymous", "action": "GET", "endpoint": (seq_endpoints or [None])[0], "status": a.get("status"), "denied": a.get("denied")},
                     ],
                     "outcome": outcome,
                 }
@@ -1089,11 +1150,30 @@ def build_state_graph(
         }
         sequences.append(seq)
 
+    def sequence_endpoint_depth(seq: Dict[str, Any]) -> int:
+        eps = {str(e) for e in (seq.get("endpoints") or []) if e}
+        for step in seq.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            for key in ("endpoint", "url", "path"):
+                if step.get(key):
+                    eps.add(str(step.get(key)))
+        return len(eps)
+
+    verified_outcomes = ("linked", "cross-user-accessible", "denied-or-different")
+    verified_sequences = [s for s in sequences if s.get("outcome") in verified_outcomes]
+    chain_depth = max((sequence_endpoint_depth(s) for s in verified_sequences), default=(1 if findings else 0))
+    mapped_ep_count = sum(1 for n in nodes.values() if n.get("mapped") and n.get("type") == "endpoint")
+    mapped_param_count = sum(1 for n in nodes.values() if n.get("type") == "parameter" and n.get("id", "").startswith("parameter:ep"))
+    mapped_rel_count = sum(1 for e in edges if e.get("hypothesis"))
     # Pattern summary helper for brain/prompt use.
     summary = {
         "nodes": len(nodes),
         "edges": len(edges),
         "endpoints": sum(1 for n in nodes.values() if n.get("type") == "endpoint"),
+        "mapped_endpoints": mapped_ep_count,
+        "mapped_parameters": mapped_param_count,
+        "mapped_relationships": mapped_rel_count,
         "identities": sum(1 for n in nodes.values() if n.get("type") == "identity"),
         "responses": sum(1 for n in nodes.values() if n.get("type") == "response"),
         "observations": sum(1 for n in nodes.values() if n.get("type") == "observation"),
@@ -1101,6 +1181,8 @@ def build_state_graph(
         "findings": sum(1 for n in nodes.values() if n.get("type") == "finding"),
         "sequences": len(sequences),
         "sequences_executed": sum(1 for s in sequences if s.get("outcome") in ("linked", "cross-user-accessible", "denied-or-different")),
+        "chain_depth": chain_depth,
+        "multi_parameter_hits": multi_param_hits,
         "resource_values": [str(r.get("value"))[:120] for r in resources[:10]],
     }
     return {

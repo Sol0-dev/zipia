@@ -23,7 +23,7 @@ import requests
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH = os.path.join(ROOT, "benchmark")
 RUNS = os.path.join(BENCH, "runs")
-FFUF_AI = os.path.join(ROOT, "ffuf_ai.py")
+ZIPIA_CLI = os.path.join(ROOT, "zipia.py")
 BASE = "http://127.0.0.1:3000"
 ADMIN = ("admin@juice-sh.op", "admin123")
 SECOND = ("benchB@juice-sh.op", "BenchB123!")
@@ -93,6 +93,18 @@ VERSION_META = {
             "Beginner-friendly defaults: every new layer is on automatically; --try-harder remains the single deep-run flag and --no-novelty/--no-oracles/--reasoning-tier are optional tuning only",
         ],
     },
+    "v6": {
+        "label": "Map-First, Relationship-Driven Discovery",
+        "description": "Maps the authorized surface before fuzzing, risk-ranks endpoints/parameters, reuses a persistent surface_map.json, seeds the existing state graph, adds bounded pairwise multi-parameter probes, and reports coverage/chain-depth metrics.",
+        "changes": [
+            "Mandatory map-first phase (OpenAPI/Swagger probe before crawl, HTML/forms, JS bundles, robots/sitemap, bounded GET confirmation) with reusable surface_map.json schema",
+            "Risk tagging and ranking before fuzzing: BOLA/object-id, SSRF, LFI, injection/SQLi/XSS, state-changing, admin/auth and mapping error anomalies",
+            "Existing v5 state graph seeded with mapped endpoints, parameters and unverified relationship hypotheses (verified chain depth still required)",
+            "Bounded risk/dependency-guided pairwise multi-parameter probes (no Cartesian explosion) merged into analysis/evidence flow",
+            "CLI: zipia map <target>, zipia <target> (map+fuzz default), zipia fuzz --map surface_map.json, --no-map escape hatch",
+            "New short metrics: endpoint/parameter coverage, map completeness, cross-endpoint chain depth, multi-parameter findings, time-to-map vs pairwise time",
+        ],
+    },
 }
 
 
@@ -153,16 +165,16 @@ def scenario_commands(version: str, run_dir: str) -> Dict[str, Dict[str, Any]]:
     search_url = BASE + "/rest/products/search?q=FUZZ"
     basket_url = BASE + "/rest/basket/FUZZ"
     search_cmd = [
-        py, FFUF_AI, "fuzz", "-u", search_url,
+        py, ZIPIA_CLI, "fuzz", "-u", search_url,
         "--rounds", "2", "--count", "8", "--max-analyze-hits", "8", "--threads", "10",
         "--output", os.path.join(run_dir, "search", "run"),
     ]
     auth_cmd = [
-        py, FFUF_AI, "auth", "-u", search_url,
+        py, ZIPIA_CLI, "auth", "-u", search_url,
         "--user", ADMIN[0], "--password", ADMIN[1],
     ]
     authz_cmd = [
-        py, FFUF_AI, "fuzz", "-u", basket_url,
+        py, ZIPIA_CLI, "fuzz", "-u", basket_url,
         "--user", ADMIN[0], "--password", ADMIN[1],
         "--user2", SECOND[0], "--password2", SECOND[1],
         "--authz", "--authz-only", "--authz-count", "6", "--count", "6", "--max-analyze-hits", "6",
@@ -170,10 +182,10 @@ def scenario_commands(version: str, run_dir: str) -> Dict[str, Dict[str, Any]]:
         "--output", os.path.join(run_dir, "authz", "run"),
     ]
     register_cmd = [
-        py, FFUF_AI, "auth", "-u", search_url, "--register", "--authz",
+        py, ZIPIA_CLI, "auth", "-u", search_url, "--register", "--authz",
     ]
     silent_cmd = [
-        py, FFUF_AI, "fuzz", "-u", search_url,
+        py, ZIPIA_CLI, "fuzz", "-u", search_url,
         "--rounds", "1", "--count", "2", "--dry-run", "--silent",
         "--output", os.path.join(run_dir, "silent", "run"),
     ]
@@ -453,6 +465,8 @@ def analyze_search(meta: Dict[str, Any], run_dir: Optional[str], report: Optiona
     sg = report.get("state_graph") or {}
     sg_sum = sg.get("summary") if isinstance(sg, dict) else {}
     reas = report.get("reasoning") or {}
+    mapping = report.get("mapping") or {}
+    surface_map = report.get("surface_map") or {}
     extra_caps = (((report.get("coverage") or {}).get("capabilities") or {})) if report else {}
     discovery = {
         "novelty_enabled": bool(nov.get("enabled", bool(nov))),
@@ -476,11 +490,17 @@ def analyze_search(meta: Dict[str, Any], run_dir: Optional[str], report: Optiona
         "oracle_checks": oras.get("checks_count"),
         "oracle_confirmed": oras.get("confirmed_count"),
         "oracle_by_type": oras.get("by_type") or {},
+        "mapping": mapping,
+        "surface_map_status": surface_map.get("status"),
+        "surface_map_mode": surface_map.get("mode"),
         "capabilities": {
             "novelty_exploration": bool(extra_caps.get("novelty_exploration")),
             "feedback_guided_mutation": bool(extra_caps.get("feedback_guided_mutation")),
             "stateful_session_graph": bool(extra_caps.get("stateful_session_graph")),
             "verification_oracles": bool(extra_caps.get("verification_oracles")),
+            "surface_mapping": bool(extra_caps.get("surface_mapping")),
+            "risk_ranked_mapping": bool(extra_caps.get("risk_ranked_mapping")),
+            "pairwise_multi_parameter_testing": bool(extra_caps.get("pairwise_multi_parameter_testing")),
         },
     }
     return {
@@ -593,7 +613,7 @@ def analyze_authz(meta: Dict[str, Any], run_dir: Optional[str], report: Optional
 
 def analyze_help_features(version: str) -> Dict[str, bool]:
     try:
-        out = subprocess.run([sys.executable, FFUF_AI, "fuzz", "--help"], cwd=ROOT, capture_output=True, text=True, timeout=20).stdout
+        out = subprocess.run([sys.executable, ZIPIA_CLI, "fuzz", "--help"], cwd=ROOT, capture_output=True, text=True, timeout=20).stdout
         return {
             "custom_provider_support": "--api-base" in out and "--api-model" in out,
             "custom_wordlists_supported": "--wordlist" in out,

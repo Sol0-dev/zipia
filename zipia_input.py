@@ -3,7 +3,7 @@
 
 Used via ffuf's `-input-cmd`:
     ffuf -u https://target/FUZZ \
-         -input-cmd 'python3 ffuf_ai_input.py --plan plan.json --num $FFUF_NUM' \
+         -input-cmd 'python3 zipia_input.py --plan plan.json --num $FFUF_NUM' \
          -input-num 40
 
 IMPORTANT: writes the payload without a trailing newline, because ffuf uses the

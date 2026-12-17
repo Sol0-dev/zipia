@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build a single self-contained executable `dist/zipia` (Python zipapp).
 
-Includes ONLY the fuzzing tool + AI brain + auth + agent definition.
-The benchmark harness, OWASP Juice Shop code, and local lab are NOT bundled.
+Includes ONLY the fuzzing tool + AI brain + auth. The benchmark harness,
+OWASP Juice Shop code, and local lab are NOT bundled.
 """
 from __future__ import annotations
 
@@ -18,16 +18,16 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 DIST = os.path.join(ROOT, "dist")
 OUT = os.path.join(DIST, "zipia")
 FILES = [
-    "ffuf_ai.py",
-    "ffuf_ai_brain.py",
-    "ffuf_ai_auth.py",
-    "ffuf_ai_frameworks.py",
-    "ffuf_ai_wordlists.py",
-    "ffuf_ai_discovery.py",
-    "ffuf_ai_input.py",
-    "agents/ffuf-brain.md",
+    "zipia.py",
+    "zipia_brain.py",
+    "zipia_auth.py",
+    "zipia_frameworks.py",
+    "zipia_wordlists.py",
+    "zipia_mapping.py",
+    "zipia_discovery.py",
+    "zipia_input.py",
 ]
-MAIN = "from ffuf_ai import main\nraise SystemExit(main())\n"
+MAIN = "from zipia import main\nraise SystemExit(main())\n"
 
 
 def main() -> int:

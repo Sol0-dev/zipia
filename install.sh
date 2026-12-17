@@ -78,8 +78,8 @@ else
 fi
 if command -v opencode >/dev/null 2>&1; then
   say "==> opencode: $(command -v opencode)"
-elif [ -n "${FFUF_AI_API_BASE:-}" ]; then
-  say "==> opencode not found, but FFUF_AI_API_BASE is set (custom OpenAI-compatible provider mode)"
+elif [ -n "${ZIPIA_API_BASE:-}" ]; then
+  say "==> opencode not found, but ZIPIA_API_BASE is set (custom OpenAI-compatible provider mode)"
 else
   say "==> [OPTIONAL] opencode not found: install OpenCode or use --api-base/--api-model with a custom provider"
 fi
