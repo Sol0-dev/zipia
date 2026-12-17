@@ -63,6 +63,8 @@ class TaskConfig:
     continuous_idle_backoff_max: float = 30.0
     planner_debounce: float = 0.25
     worker_grace_sec: float = 5.0
+    intent_claim_ttl_sec: float = 90.0
+    intent_heartbeat_interval_sec: float = 15.0
     retest: bool = True
     retest_delay: float = 0.0
     retest_timeout: float = 10.0
@@ -370,6 +372,13 @@ class TaskRunner:
             goal="",
             company=self.company,
         )
+        try:
+            self.exploration_graph.claim_ttl_sec = max(1.0, float(config.intent_claim_ttl_sec or 90.0))
+            self.exploration_graph.heartbeat_interval_sec = max(
+                0.05, float(config.intent_heartbeat_interval_sec or 15.0)
+            )
+        except Exception:
+            pass
         # If a graph was passed in, make sure it has our task goal.
         if config.goal and not self.exploration_graph.goals():
             self.exploration_graph.add_goal(
@@ -424,7 +433,111 @@ class TaskRunner:
         self._planner_error = ""
         self._errors: List[str] = []
         self._warnings: List[str] = []
+        # Server-side proof check: a graph finding can only prove a goal when
+        # its standalone finding record has complete bound traffic evidence
+        # whose request host matches the finding's linked asset/target host.
+        try:
+            self.exploration_graph.set_finding_verifier(self._build_finding_verifier())
+        except Exception:
+            pass
         self._activate_seed_scope()
+
+    def _sync_finding_nodes(self) -> int:
+        """Mirror finding-store verification/POE/retest state onto graph nodes."""
+        synced = 0
+        try:
+            for f in self.findings_store.list_findings():
+                if self.exploration_graph.update_finding_metadata(
+                    str(f.get("id") or ""),
+                    verified=bool(f.get("verified")),
+                    poe=bool(f.get("poe")),
+                    evidence_ids=list(f.get("evidence_ids") or []),
+                    retest_status=f.get("retest_status"),
+                    retest_display=f.get("retest_display"),
+                    severity=f.get("severity"),
+                ):
+                    synced += 1
+        except Exception:
+            pass
+        return synced
+
+    def _build_finding_verifier(self) -> Callable[[Dict[str, Any]], Optional[str]]:
+        store = self.findings_store
+        asset_graph = self.asset_graph
+        target_host = (urlparse(str(self.config.target_url or "")).hostname or "").lower()
+
+        def _host_from(value: Any) -> str:
+            raw = str(value or "").strip()
+            if not raw:
+                return ""
+            try:
+                u = urlparse(raw if "://" in raw else f"//{raw}")
+                return (u.hostname or "").lower()
+            except Exception:
+                return ""
+
+        def verify(fdata: Dict[str, Any]) -> Optional[str]:
+            fid = str((fdata or {}).get("finding_id") or "")
+            if not fid:
+                return "finding node has no standalone finding_id"
+            stored = store.get(fid)
+            if not stored:
+                return f"finding record {fid} not found in findings store"
+            if not stored.get("verified"):
+                return f"finding record {fid} is not verified"
+            if not store.has_bound_proof(fid):
+                return f"finding record {fid} has no complete verified request/response proof"
+            proof_hosts: set = set()
+            for ref in stored.get("evidence_refs") or []:
+                if not (isinstance(ref, dict) and ref.get("verified")):
+                    continue
+                req = ref.get("request") if isinstance(ref.get("request"), dict) else {}
+                resp = ref.get("response") if isinstance(ref.get("response"), dict) else {}
+                if not (evidence_request_ok(req) and evidence_response_ok(resp)):
+                    continue
+                host = _host_from(req.get("url"))
+                if host:
+                    proof_hosts.add(host)
+            if not proof_hosts:
+                return "bound evidence has no request host"
+            allowed_hosts: set = set()
+            root_suffixes: set = set()
+            for aid in list(fdata.get("asset_ids") or []) + list(stored.get("asset_ids") or []):
+                node = (asset_graph.nodes.get(str(aid)) or {}) if asset_graph is not None else {}
+                for key in ("url", "host", "domain", "label"):
+                    host = _host_from(node.get(key))
+                    if host:
+                        if node.get("kind") == "root_domain" and key in ("domain", "label", "host"):
+                            root_suffixes.add(host)
+                        else:
+                            allowed_hosts.add(host)
+            for value in (
+                fdata.get("url"),
+                fdata.get("target"),
+                (stored.get("data") or {}).get("url"),
+                (stored.get("data") or {}).get("target"),
+            ):
+                host = _host_from(value)
+                if host:
+                    allowed_hosts.add(host)
+            if target_host:
+                allowed_hosts.add(target_host)
+            if not allowed_hosts and not root_suffixes:
+                return "finding has no linked asset or target host to match evidence against"
+
+            def _matches(host: str) -> bool:
+                if host in allowed_hosts:
+                    return True
+                for root in root_suffixes:
+                    if host == root or host.endswith("." + root):
+                        return True
+                return False
+
+            if not any(_matches(h) for h in proof_hosts):
+                return "bound evidence request host does not match finding asset/target host"
+            return None
+
+        return verify
 
     def _activate_seed_scope(self) -> None:
         if not self.config.target_url:
@@ -680,7 +793,23 @@ class TaskRunner:
                 result = worker.run_one_intent()
             except Exception as exc:
                 self._errors.append(f"worker {wid} crashed: {type(exc).__name__}: {exc}")
-                result = {"worker_id": wid, "status": "failed", "error": str(exc)}
+                intent_id = ""
+                try:
+                    cur = worker.current_intent if isinstance(worker.current_intent, dict) else {}
+                    intent_id = str(cur.get("id") or "")
+                    if intent_id:
+                        node = self.exploration_graph.nodes.get(intent_id) or {}
+                        if str(node.get("status") or "") == "running":
+                            self.exploration_graph.complete_intent(
+                                intent_id,
+                                status="failed",
+                                summary=f"worker {wid} crashed: {type(exc).__name__}: {exc}",
+                                result={"error": f"{type(exc).__name__}: {exc}"},
+                                source="orchestrator",
+                            )
+                except Exception:
+                    pass
+                result = {"worker_id": wid, "intent_id": intent_id, "status": "failed", "error": str(exc)}
             with self._worker_lock:
                 if result:
                     self._worker_results.append(result)
@@ -720,11 +849,22 @@ class TaskRunner:
         )
         planner_thread.start()
         active: List[threading.Thread] = []
+        last_reclaim = 0.0
         try:
             while not self._stop.is_set():
                 active = [t for t in active if t.is_alive()]
+                now_mono = time.monotonic()
+                if now_mono - last_reclaim >= 1.0:
+                    last_reclaim = now_mono
+                    try:
+                        reclaimed = graph.reclaim_expired_intents()
+                    except Exception:
+                        reclaimed = 0
+                    if reclaimed and self.config.verbose:
+                        print(f"[orchestrator] reclaimed {reclaimed} expired intent claim(s)", file=sys.stderr, flush=True)
                 if graph.status != "running":
-                    self._stop.set()
+                    # Stop dispatching new work but let already-running workers
+                    # finish their current intent before cancellation is set.
                     break
                 if time.monotonic() >= deadline:
                     if getattr(cfg, "fast_silent_verify", False):
@@ -742,7 +882,6 @@ class TaskRunner:
                     break
                 time.sleep(0.04)
                 if graph.status != "running":
-                    self._stop.set()
                     break
                 if graph.status == "running":
                     graph.wait_for_change(graph.revision, timeout=0.02)
@@ -753,13 +892,16 @@ class TaskRunner:
             if graph.status == "running":
                 graph.set_status("interrupted", reason="interrupted_by_operator", source="orchestrator")
         finally:
-            self._stop.set()
+            graceful_done = graph.status == "done" and not self._operator_interrupt
+            if not graceful_done:
+                self._stop.set()
             if (
                 getattr(cfg, "fast_silent_verify", False)
                 and graph.status in ("timeout", "blocked")
                 and not self._operator_interrupt
             ):
                 graph.set_status("done", reason="silent_verify_budget_complete")
+                graceful_done = True
             if graph.status == "running":
                 if self._operator_interrupt:
                     graph.set_status("interrupted", reason="interrupted_by_operator", source="orchestrator")
@@ -769,16 +911,34 @@ class TaskRunner:
                 graph.cancel_queued("task closed", source="orchestrator")
             if graph.queued_count() > 0 and graph.status != "done":
                 graph.cancel_queued(graph.closed_reason or graph.status, source="orchestrator")
-            # Give active workers a short grace period to finish write-back cleanly.
-            grace_deadline = time.monotonic() + max(0.0, float(cfg.worker_grace_sec or 0.0))
+            # On a graceful done transition let in-flight workers finish their
+            # current intent (including findings and passive discovery) before
+            # retesting and exporting the final snapshot.
+            base_grace = max(0.0, float(cfg.worker_grace_sec or 0.0))
+            grace_seconds = max(base_grace, 45.0) if graceful_done else base_grace
+            grace_deadline = time.monotonic() + grace_seconds
             for th in active:
                 remaining = grace_deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 th.join(timeout=remaining)
+            self._stop.set()
+            # No worker may remain active beyond this point; close any orphaned
+            # running intent so terminal state and counts are reconciled.
+            orphaned = graph.close_running(
+                status="cancelled" if graph.status == "interrupted" else "failed",
+                reason=graph.closed_reason or graph.status,
+                source="orchestrator",
+            )
+            if orphaned:
+                self._errors.append(f"{orphaned} running intent(s) closed without worker completion")
             planner_thread.join(timeout=1.0)
             if planner_thread.is_alive() and self._planner_error:
                 self._errors.append(self._planner_error)
+            # A planner round racing with the terminal transition must not
+            # leave queued intents behind in the final snapshot.
+            if graph.status != "running" and graph.queued_count() > 0:
+                graph.cancel_queued(graph.closed_reason or graph.status, source="orchestrator")
 
         # Retester agent re-runs verified findings later.
         retest_summary: Optional[Dict[str, Any]] = None
@@ -802,6 +962,9 @@ class TaskRunner:
                     self._errors.append(f"retester failed: {type(exc).__name__}: {exc}")
         if retest_summary is None:
             retest_summary = {"retested": 0, "results": [], "by_status": {}}
+        # Sync retester/verification outcomes back onto exploration finding nodes
+        # so the live/final graph and report tables agree with the findings store.
+        self._sync_finding_nodes()
 
         elapsed = round(time.monotonic() - started, 3)
         coverage_all = self.asset_graph.coverage()
@@ -846,7 +1009,28 @@ class TaskRunner:
             workflow_judge["injection_points"] = max(
                 workflow_judge["injection_points"], int(lt.get("injection_points") or 0)
             )
-        total_payloads = sum(int(r.get("payloads_tested") or 0) for r in rounds)
+        # Reconcile with the activity ledger so work performed by a worker
+        # that crashed during bookkeeping is still counted honestly.
+        trace_payloads = 0
+        trace_workflow_max = {
+            "steps_total": 0,
+            "steps_judged": 0,
+            "steps_skipped": 0,
+            "jumps": 0,
+            "branches": 0,
+            "injection_points": 0,
+        }
+        for entry in getattr(self.trace_store, "entries", []) or []:
+            extra = entry.get("extra") if isinstance(entry.get("extra"), dict) else {}
+            if entry.get("action") in ("probe", "multi_param"):
+                trace_payloads += int(extra.get("payloads_tested") or 0)
+            lt = extra.get("ledger_telemetry") if isinstance(extra.get("ledger_telemetry"), dict) else {}
+            for key in trace_workflow_max:
+                trace_workflow_max[key] = max(trace_workflow_max[key], int(lt.get(key) or 0))
+        if workflow_judge["steps_total"] == 0 and trace_workflow_max["steps_total"]:
+            for key, val in trace_workflow_max.items():
+                workflow_judge[key] = val
+        total_payloads = max(sum(int(r.get("payloads_tested") or 0) for r in rounds), trace_payloads)
         tokens_total = int(brain_usage.get("total_tokens") or 0)
         findings_public = self.findings_store.public_findings()
         verified_count = sum(1 for f in findings_public if f.get("verified"))
@@ -893,7 +1077,7 @@ class TaskRunner:
             "tokens_per_finding": tokens_per_finding,
             "planner_rounds": self.planner.rounds,
             "worker_intents_executed": sum(
-                1 for n in graph.nodes.values() if n.get("kind") == "intent" and n.get("status") in ("completed", "failed")
+                1 for n in graph.nodes.values() if n.get("kind") == "intent" and n.get("status") in ("completed", "failed", "cancelled")
             ),
             "activity_steps": self.trace_store.counts().get("entries", 0),
             "ffuf_seconds": round(sum(float(r.get("ffuf_seconds") or 0.0) for r in rounds), 3),
@@ -996,15 +1180,17 @@ class TaskRunner:
             "brain_usage": brain_usage,
             "telemetry": telemetry,
             "coverage": {
-                **coverage_all,
-                "coverage_pct": coverage_all.get("coverage_pct", 0.0),
+                **coverage_task,
+                "coverage_pct": coverage_task.get("coverage_pct", 0.0),
+                "coverage_scope": "current_task",
+                "company_coverage": copy.deepcopy(coverage_all),
                 "categories_tested": sorted(
                     {str(f.get("category")) for f in findings_public if f.get("category")}
                 ),
                 "categories_count": len({str(f.get("category")) for f in findings_public if f.get("category")}),
                 "capabilities": {
                     "ffuf_input_cmd_integration": True if total_payloads else False,
-                    "ai_payload_generation": total_payloads > 0,
+                    "ai_payload_generation": bool(int(brain_usage.get("calls") or 0) > 0 or total_payloads > 0),
                     "baseline_noise_filtering": True if rounds else False,
                     "adaptive_chaining": bool(chain_metrics.get("multi_endpoint_chains", 0) > 0),
                     "event_driven_planner": True,
@@ -1034,7 +1220,8 @@ class TaskRunner:
                 "kind": "zipia_agent_surface_map",
                 "status": "completed" if mapping_metrics.get("endpoints_mapped", 0) > 0 else "pending",
                 "mode": "agent",
-                "summary": coverage_all,
+                "summary": coverage_task,
+                "company_summary": coverage_all,
                 "metrics": surface_metrics,
                 "artifact": artifacts["asset_graph"],
             },
@@ -1113,7 +1300,8 @@ class TaskRunner:
             "verified_findings": verified_count,
             "leads": len(public_leads),
             "passive_discovery": discovery_summary,
-            "coverage": coverage_all,
+            "coverage": coverage_task,
+            "company_coverage": coverage_all,
             "mapping": mapping_metrics,
             "chain_metrics": chain_metrics,
             "retest": retest_summary,
@@ -1139,8 +1327,9 @@ class TaskRunner:
         coverage_task: Dict[str, Any],
         chain_metrics: Dict[str, Any],
     ) -> Dict[str, Any]:
-        # Prefer company-wide mapped/tasted counts; fall back to task coverage.
-        cov = coverage_all if coverage_all.get("endpoints_mapped") else coverage_task
+        # Report coverage is task-scoped and honest; company-wide historical
+        # coverage is retained separately as a lifetime aggregate.
+        cov = coverage_task if isinstance(coverage_task, dict) and coverage_task else coverage_all
         return {
             "urls_mapped": int(cov.get("urls_mapped") or 0),
             "urls_tested": int(cov.get("urls_tested") or 0),
@@ -1165,6 +1354,8 @@ class TaskRunner:
             "time_to_map_seconds": 0.0,
             "pairwise_seconds": 0.0,
             "coverage_source": "agent_asset_graph",
+            "coverage_scope": "current_task",
+            "company_asset_test_coverage_pct": float(coverage_all.get("coverage_pct") or 0.0),
             "coverage_honest": {
                 "endpoints": (cov.get("dimensions") or {}).get("endpoint") or {},
                 "headers": (cov.get("dimensions") or {}).get("header") or {},

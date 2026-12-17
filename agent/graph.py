@@ -21,10 +21,15 @@ import os
 import re
 import threading
 import time
+import uuid
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlparse
 
 KIND_HIERARCHY = ("root_domain", "subdomain", "service", "app", "endpoint")
+# Claim leases: a busy worker renews its intent lease well before it expires;
+# a crashed worker's claim expires and the intent goes back to the frontier.
+DEFAULT_INTENT_CLAIM_TTL_SEC = 90.0
+DEFAULT_INTENT_HEARTBEAT_INTERVAL_SEC = 15.0
 EDGE_FOR_CHILD = {
     "subdomain": "has_subdomain",
     "service": "exposes_service",
@@ -919,6 +924,11 @@ class AssetGraph:
                 aid = anchor.get("asset_id")
                 if aid not in tested_ids:
                     continue
+                # Only metadata from active-tested anchors counts; a targeted/
+                # mapped/evidence anchor on the same asset must not inflate
+                # parameter/header/cookie/auth coverage.
+                if str(anchor.get("kind") or "") not in TESTED_ANCHOR_KINDS:
+                    continue
                 ep = self.nodes.get(aid) or {}
                 if ep.get("kind") != "endpoint":
                     continue
@@ -1116,6 +1126,11 @@ class ExplorationGraph:
         # Continuous mode keeps the task alive across goal-proof cycles until
         # the operator interrupts it; goals are renewed instead of closing.
         self.continuous = False
+        self.claim_ttl_sec = float(DEFAULT_INTENT_CLAIM_TTL_SEC)
+        self.heartbeat_interval_sec = float(DEFAULT_INTENT_HEARTBEAT_INTERVAL_SEC)
+        # Optional server-side proof validator wired by the orchestrator when a
+        # FindingsStore is available: callable(finding_node_data) -> error|None.
+        self.finding_verifier: Optional[Any] = None
         self.sleeping = False
         self.sleep_reason = ""
         self.sleep_started_at = ""
@@ -1317,6 +1332,14 @@ class ExplorationGraph:
                 bound = data.get("evidence_ids") or data.get("evidence_refs") or []
                 if not bound:
                     raise ValueError(f"finding {evidence_id} has no bound request/response evidence")
+                verifier = getattr(self, "finding_verifier", None)
+                if callable(verifier):
+                    try:
+                        verify_error = verifier(data)
+                    except Exception as exc:
+                        verify_error = f"proof verification error: {type(exc).__name__}: {exc}"
+                    if verify_error:
+                        raise ValueError(f"finding {evidence_id} proof rejected: {verify_error}")
             elif kind == "fact":
                 if data.get("source") == "target_response":
                     raise ValueError(f"fact {evidence_id} comes from target_response and cannot prove a goal")
@@ -1490,6 +1513,19 @@ class ExplorationGraph:
             self._touch(source, "intent_added")
             return iid, True
 
+    @staticmethod
+    def _parse_ts(value: Any) -> Optional[float]:
+        if not value:
+            return None
+        try:
+            return dt.datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+        except Exception:
+            return None
+
+    def _lease_deadline(self, now_ts: Optional[float] = None) -> str:
+        base = time.time() if now_ts is None else float(now_ts)
+        return dt.datetime.fromtimestamp(base + float(self.claim_ttl_sec or 0.0), tz=dt.timezone.utc).isoformat()
+
     def claim_intent(self, worker_id: str, source: str = "worker") -> Optional[Dict[str, Any]]:
         with self._lock:
             candidates = [
@@ -1506,12 +1542,93 @@ class ExplorationGraph:
                 return (-int(n.get("priority") or 5), tid)
 
             intent = sorted(candidates, key=sort_key)[0]
+            now_ts = time.time()
             now = utcnow()
+            token = uuid.uuid4().hex
             intent["status"] = "running"
             intent["updated_at"] = now
-            intent.setdefault("data", {}).update({"worker_id": worker_id, "claimed_at": now})
+            d = intent.setdefault("data", {})
+            d.update(
+                {
+                    "worker_id": worker_id,
+                    "claimed_at": now,
+                    "claim_token": token,
+                    "heartbeat_at": now,
+                    "lease_expires_at": self._lease_deadline(now_ts),
+                    "attempts": int(d.get("attempts") or 0) + 1,
+                }
+            )
             self._touch(source, f"intent_claimed:{intent['id']}")
             return copy.deepcopy(intent)
+
+    def claim_valid(self, intent_id: str, claim_token: str = "", worker_id: str = "") -> bool:
+        with self._lock:
+            node = self.nodes.get(intent_id) or {}
+            if node.get("kind") != "intent" or node.get("status") != "running":
+                return False
+            d = node.get("data") or {}
+            if claim_token and str(d.get("claim_token") or "") != str(claim_token):
+                return False
+            if worker_id and str(d.get("worker_id") or "") != str(worker_id):
+                return False
+            return True
+
+    def heartbeat_intent(self, intent_id: str, worker_id: str = "", claim_token: str = "") -> bool:
+        """Renew a running intent's lease without waking the planner."""
+        with self._lock:
+            node = self.nodes.get(intent_id) or {}
+            if node.get("kind") != "intent" or node.get("status") != "running":
+                return False
+            d = node.setdefault("data", {})
+            if claim_token and str(d.get("claim_token") or "") != str(claim_token):
+                return False
+            if worker_id and str(d.get("worker_id") or "") != str(worker_id):
+                return False
+            now_ts = time.time()
+            now = utcnow()
+            d["heartbeat_at"] = now
+            d["lease_expires_at"] = self._lease_deadline(now_ts)
+            node["updated_at"] = now
+            # Heartbeats must not bump revision/worker_rev: they are liveness
+            # signals, not graph changes the planner needs to re-plan on.
+            if self.autosave:
+                atomic_write_json(self.path, self.to_dict())
+            return True
+
+    def reclaim_expired_intents(self, ttl_sec: Optional[float] = None, source: str = "orchestrator") -> int:
+        """Return expired running intents to the frontier.
+
+        A claim is live while its heartbeat is younger than the TTL (default
+        ``claim_ttl_sec``).  Expired claims belong to crashed or hung workers
+        and are re-queued with their claim token cleared so the old worker can
+        no longer settle the intent.
+        """
+        ttl = float(self.claim_ttl_sec if ttl_sec is None else ttl_sec)
+        if ttl <= 0:
+            return 0
+        cutoff = time.time() - ttl
+        with self._lock:
+            count = 0
+            now = utcnow()
+            for n in self.nodes.values():
+                if n.get("kind") != "intent" or n.get("status") != "running":
+                    continue
+                d = n.setdefault("data", {})
+                last = self._parse_ts(d.get("heartbeat_at") or d.get("claimed_at") or n.get("updated_at") or n.get("created_at"))
+                if last is not None and last > cutoff:
+                    continue
+                prev_worker = str(d.get("worker_id") or "")
+                d["previous_worker_id"] = prev_worker
+                d["reclaimed_at"] = now
+                d["reclaim_count"] = int(d.get("reclaim_count") or 0) + 1
+                for key in ("worker_id", "claimed_at", "claim_token", "heartbeat_at", "lease_expires_at"):
+                    d.pop(key, None)
+                n["status"] = "queued"
+                n["updated_at"] = now
+                count += 1
+            if count:
+                self._touch(source, f"intents_reclaimed:{count}")
+            return count
 
     def complete_intent(
         self,
@@ -1520,21 +1637,28 @@ class ExplorationGraph:
         summary: str = "",
         result: Optional[Dict[str, Any]] = None,
         source: str = "worker",
-    ) -> None:
+        claim_token: Optional[str] = None,
+    ) -> bool:
         with self._lock:
             node = self.nodes.get(intent_id)
             if not node or node.get("kind") != "intent":
-                return
+                return False
+            d = node.setdefault("data", {})
+            if claim_token is not None and str(d.get("claim_token") or "") != str(claim_token):
+                # Fenced write: the claim expired and another worker may own it.
+                return False
             now = utcnow()
             node["status"] = status if status in ("completed", "failed", "cancelled") else "completed"
             node["updated_at"] = now
-            d = node.setdefault("data", {})
             d["finished_at"] = now
+            for key in ("claim_token", "heartbeat_at", "lease_expires_at"):
+                d.pop(key, None)
             if summary:
                 d["result_summary"] = str(summary)[:1200]
             if result:
                 d["result"] = copy.deepcopy(result)
             self._touch(source, f"intent_{node['status']}:{intent_id}")
+            return True
 
     def cancel_queued(self, reason: str = "cancelled", source: str = "orchestrator") -> int:
         with self._lock:
@@ -1547,6 +1671,31 @@ class ExplorationGraph:
                     count += 1
             if count:
                 self._touch(source, "queued_cancelled")
+            return count
+
+    def close_running(self, status: str = "failed", reason: str = "task_closed", source: str = "orchestrator") -> int:
+        """Transition any still-running intents to a terminal status.
+
+        Called after the worker grace period so a worker crash, timeout or
+        operator interrupt can never leave the final graph with running
+        intents that block governance and misreport execution counts.
+        """
+        terminal = status if status in ("completed", "failed", "cancelled") else "failed"
+        with self._lock:
+            count = 0
+            now = utcnow()
+            for n in self.nodes.values():
+                if n.get("kind") == "intent" and n.get("status") == "running":
+                    n["status"] = terminal
+                    n["updated_at"] = now
+                    d = n.setdefault("data", {})
+                    d["finished_at"] = now
+                    d["cancel_reason"] = str(reason or terminal)[:300]
+                    if not d.get("result_summary"):
+                        d["result_summary"] = f"closed without worker completion ({reason})"[:300]
+                    count += 1
+            if count:
+                self._touch(source, f"running_closed:{terminal}")
             return count
 
     def queued_count(self) -> int:
@@ -1595,6 +1744,33 @@ class ExplorationGraph:
                 self._add_edge(intent_id, fid, "yields")
             self._touch(source, "fact_added")
             return fid
+
+    def set_finding_verifier(self, verifier: Optional[Any]) -> None:
+        """Wire an optional server-side finding proof validator (callable -> error|None)."""
+        with self._lock:
+            self.finding_verifier = verifier if callable(verifier) else None
+
+    def update_finding_metadata(self, finding_id: str, **fields: Any) -> bool:
+        """Sync standalone finding-store state (verification/POE/retest) onto graph nodes."""
+        if not finding_id:
+            return False
+        with self._lock:
+            changed = False
+            now = utcnow()
+            for n in self.nodes.values():
+                if n.get("kind") != "finding":
+                    continue
+                d = n.setdefault("data", {})
+                if str(d.get("finding_id") or "") != str(finding_id):
+                    continue
+                for key, value in fields.items():
+                    if value is not None:
+                        d[key] = copy.deepcopy(value)
+                n["updated_at"] = now
+                changed = True
+            if changed:
+                self._touch("orchestrator", f"finding_synced:{finding_id}")
+            return changed
 
     def add_finding(
         self,

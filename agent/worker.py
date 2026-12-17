@@ -651,6 +651,7 @@ class Worker:
         self.current_intent = intent
         intent_id = intent["id"]
         data = intent.get("data") or {}
+        claim_token = str(data.get("claim_token") or "")
         summary = str(intent.get("label") or data.get("summary") or "")
         target = str(data.get("target") or data.get("url") or "")
         self.activity(
@@ -658,7 +659,31 @@ class Worker:
             "claim",
             target=target,
             summary=f"claimed intent by {self.worker_id}: {summary[:200]}",
+            extra={"claim_token": claim_token[:12], "attempt": int(data.get("attempts") or 1)},
         )
+        # Renew the claim lease while this worker is busy. Heartbeats do not
+        # bump the graph revision, so they never cause planner churn.
+        stop_hb = threading.Event()
+        hb_interval = max(0.05, float(getattr(self.graph, "heartbeat_interval_sec", 15.0) or 15.0))
+
+        def _heartbeat_loop() -> None:
+            while not stop_hb.wait(hb_interval):
+                if not self.graph.heartbeat_intent(intent_id, self.worker_id, claim_token):
+                    break
+
+        def _stop_heartbeat() -> None:
+            stop_hb.set()
+            if hb_thread is not None:
+                hb_thread.join(timeout=0.2)
+
+        hb_thread: Optional[threading.Thread] = None
+        if claim_token:
+            hb_thread = threading.Thread(
+                target=_heartbeat_loop,
+                name=f"zipia-heartbeat-{self.worker_id}-{intent_id}",
+                daemon=True,
+            )
+            hb_thread.start()
         # Anchor execution target before running so failed intents still show tested/targeted coverage.
         pre_asset_ids: List[str] = []
         if target.startswith(("http://", "https://")) and self.asset_graph:
@@ -684,19 +709,56 @@ class Worker:
         except Exception as exc:
             err = f"{type(exc).__name__}: {exc}"
             self.activity(intent_id, "error", target=target, status="error", summary=err[:500])
-            self.graph.complete_intent(intent_id, status="failed", summary=f"worker error: {err}", result={"error": err}, source="worker")
+            _stop_heartbeat()
+            self.graph.complete_intent(
+                intent_id,
+                status="failed",
+                summary=f"worker error: {err}",
+                result={"error": err},
+                source="worker",
+                claim_token=claim_token or None,
+            )
             return {"intent_id": intent_id, "status": "failed", "error": err, "worker_id": self.worker_id}
 
         if not isinstance(result, dict):
             result = {"summary": str(result)}
+        # Fenced write-back: if this worker's lease expired and another worker
+        # reclaimed the intent, do not write facts/findings into the graph.
+        if claim_token and not self.graph.claim_valid(intent_id, claim_token, self.worker_id):
+            _stop_heartbeat()
+            self.activity(intent_id, "claim_lost", target=target, status="error", summary="intent lease expired; write-back skipped")
+            return {
+                "intent_id": intent_id,
+                "status": "cancelled",
+                "error": "claim_lost",
+                "worker_id": self.worker_id,
+            }
+        # Resolve the terminal intent status before any coverage/write-back logic
+        # reads it.  Previously this was assigned near the end of the method,
+        # which raised UnboundLocalError for every non-map intent after the
+        # executor had already performed its requests.
+        status = str(result.get("status") or "completed")
+        if status not in ("completed", "failed", "cancelled"):
+            status = "completed"
+        direction_for_anchor = str(data.get("direction") or "fuzz").lower()
+        active_responses = int(result.get("responses") or 0) > 0 or int(result.get("payloads_tested") or 0) > 0
 
         # Write back assets first so facts/findings can anchor to them.
         asset_id_map: Dict[str, List[str]] = {}
         for item in result.get("assets") or []:
             if isinstance(item, dict):
                 anc = self._register_asset(item)
+                if direction_for_anchor == "map" or item.get("tested") is False:
+                    anchor_kind = "mapped"
+                elif active_responses:
+                    anchor_kind = "tested"
+                else:
+                    anchor_kind = "targeted"
                 for aid in anc:
-                    self._anchor_node(intent_id, [aid], kind="tested")
+                    try:
+                        self._anchor_node(intent_id, [aid], kind=anchor_kind)
+                    except Exception:
+                        pass
                 asset_id_map[str(item.get("url") or item.get("label") or "")] = anc
 
         # Write back facts.
@@ -725,7 +787,17 @@ class Worker:
                 asset_ids=f_assets,
             )
             fact_ids.append(node_id)
-            self._anchor_node(node_id, f_assets, kind="tested" if fact.get("verified", True) else "evidence")
+            fact_data = fact.get("data") if isinstance(fact.get("data"), dict) else {}
+            if fact_data.get("surface_map"):
+                fact_anchor_kind = "mapped"
+            elif fact.get("verified", True):
+                fact_anchor_kind = "evidence"
+            else:
+                fact_anchor_kind = "evidence"
+            try:
+                self._anchor_node(node_id, f_assets, kind=fact_anchor_kind)
+            except Exception:
+                pass
             self.activity(
                 intent_id,
                 "fact",
@@ -768,8 +840,7 @@ class Worker:
                 elif isinstance(p, str) and p:
                     params_tested.append({"name": p, "location": "query"})
         if pre_asset_ids and self.asset_graph:
-            direction_name = str(data.get("direction") or "fuzz").lower()
-            active_responses = int(result.get("responses") or 0) > 0 or int(result.get("payloads_tested") or 0) > 0
+            direction_name = direction_for_anchor
             if direction_name == "map":
                 anchor_kind = "mapped"
             elif status == "completed" and active_responses:
@@ -777,7 +848,7 @@ class Worker:
             else:
                 anchor_kind = "targeted"
             for aid in pre_asset_ids:
-                meta: Dict[str, Any] = {"worker_id": self.worker_id}
+                meta: Dict[str, Any] = {"worker_id": self.worker_id, "phase": "completion"}
                 spec = data.get("target_spec") if isinstance(data.get("target_spec"), dict) else {}
                 param_name = data.get("param") or spec.get("param")
                 if param_name and direction_name != "map":
@@ -788,11 +859,10 @@ class Worker:
                 for key in ("headers_tested", "cookies_tested", "auth_identities"):
                     if isinstance(result.get(key), list) and result.get(key):
                         meta[key] = copy.deepcopy(result.get(key))
-                self.asset_graph.anchor(intent_id, aid, self.task_id, kind=anchor_kind, meta=meta)
-
-        status = str(result.get("status") or "completed")
-        if status not in ("completed", "failed", "cancelled"):
-            status = "completed"
+                try:
+                    self.asset_graph.anchor(intent_id, aid, self.task_id, kind=anchor_kind, meta=meta)
+                except Exception:
+                    pass
         # Passive response analysis runs on every observed response; write its
         # fact and queue planner follow-ups before the intent completes.
         try:
@@ -834,12 +904,20 @@ class Worker:
                 "signals": int(result.get("signals") or 0),
             },
         }
-        self.graph.complete_intent(intent_id, status=status, summary=final_summary, result=result_stats, source="worker")
+        _stop_heartbeat()
+        settled = self.graph.complete_intent(
+            intent_id,
+            status=status,
+            summary=final_summary,
+            result=result_stats,
+            source="worker",
+            claim_token=claim_token or None,
+        )
         self.activity(
             intent_id,
-            "complete",
-            status=status,
-            summary=final_summary[:300],
+            "complete" if settled else "claim_lost",
+            status=status if settled else "error",
+            summary=final_summary[:300] if settled else "intent lease expired before settlement",
             extra={"facts": len(fact_ids), "findings": len(accepted), "leads": len(lead_claims)},
         )
         return {

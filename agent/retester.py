@@ -16,7 +16,9 @@ from .findings import (
     RETEST_FIXED,
     RETEST_STILL_REPRODUCIBLE,
     FindingsStore,
+    _has_credential_value,
 )
+from .workflow import error_signatures
 
 
 def _default_sender(request: Dict[str, Any], timeout: float = 10.0, verify_tls: bool = True) -> Dict[str, Any]:
@@ -161,26 +163,33 @@ class Retester:
             except Exception:
                 return False
             return abs(nlen - olen) <= max(32, int(0.05 * max(1, olen)))
+        # Semantic predicate check: a finding must be confirmed by the same
+        # vulnerability signal remaining present, not merely by status/length.
+        orig_sigs = set(error_signatures(orig_body))
+        new_sigs = set(error_signatures(new_body))
+        semantic_ok = bool(orig_sigs and new_sigs and (orig_sigs & new_sigs))
+        try:
+            title_low = str(finding.get("title") or "").lower()
+            cat_low = str(finding.get("category") or "").lower()
+            if ("credential" in title_low or "sensitive_data" in cat_low or "credential" in cat_low or "pii" in cat_low) and _has_credential_value(orig_body) and _has_credential_value(new_body):
+                semantic_ok = True
+        except Exception:
+            pass
         if new_response.get("error") or not new_status:
             status = RETEST_CANNOT_CONFIRM
             note = f"replay failed: {new_response.get('error') or 'no HTTP status'}"
         elif markers:
-            if _stable_500() and len([m for m in markers if m in new_body]) < len(markers):
-                status = RETEST_STILL_REPRODUCIBLE
-                note = "deterministic HTTP 500 response stable across replay; marker variance requires disambiguation"
-                rec = self.store.set_retest(finding_id, status, note=note, evidence=evidence)
-                return {
-                    "finding_id": finding_id,
-                    "status": status,
-                    "display": RETEST_DISPLAY[status],
-                    "note": note,
-                    "record": rec,
-                }
             present = [m for m in markers if m in new_body]
             denied = new_status in (401, 403, 404, 410)
             if len(present) == len(markers) and not denied:
                 status = RETEST_STILL_REPRODUCIBLE
                 note = f"all {len(markers)} reproduction marker(s) still present"
+            elif _stable_500() and semantic_ok:
+                status = RETEST_STILL_REPRODUCIBLE
+                note = "deterministic HTTP 500 still exposes the original error signature"
+            elif _stable_500():
+                status = RETEST_CANNOT_CONFIRM
+                note = "HTTP 500 is stable but reproduction marker(s) are missing; cannot confirm"
             elif not present and (denied or new_status != orig_status or (isinstance(new_status, int) and new_status < 400)):
                 status = RETEST_FIXED
                 note = "reproduction marker(s) no longer present"
@@ -188,25 +197,18 @@ class Retester:
                 status = RETEST_CANNOT_CONFIRM
                 note = f"reproduction ambiguous ({len(present)}/{len(markers)} marker(s) present, HTTP {new_status})"
         else:
-            if _stable_500():
+            if semantic_ok:
                 status = RETEST_STILL_REPRODUCIBLE
-                note = "deterministic HTTP 500 response is stable evidence matching bound response"
-            elif new_status == orig_status and (
-                new_body == orig_body
-                or (
-                    isinstance(new_response.get("length"), int)
-                    and isinstance(orig_response.get("length"), int)
-                    and abs(new_response["length"] - orig_response["length"]) <= max(10, int(0.02 * max(1, orig_response["length"])))
-                )
-            ):
+                note = "same semantic vulnerability signal still present in replay"
+            elif new_status == orig_status and new_body == orig_body:
                 status = RETEST_STILL_REPRODUCIBLE
-                note = "response status and shape still match bound evidence"
+                note = "response body is identical to bound evidence"
             elif new_status in (401, 403, 404, 410) or (orig_status and new_status != orig_status):
                 status = RETEST_FIXED
                 note = f"response changed (HTTP {orig_status} -> {new_status})"
             else:
                 status = RETEST_CANNOT_CONFIRM
-                note = "response changed but cannot confirm fix"
+                note = "response changed or lacks a verifiable vulnerability predicate"
         rec = self.store.set_retest(finding_id, status, note=note, evidence=evidence)
         return {
             "finding_id": finding_id,

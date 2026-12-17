@@ -10,10 +10,16 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple  # noqa: F401
 from urllib.parse import urlparse
+
+try:
+    import zipia_v7
+except Exception:  # pragma: no cover
+    zipia_v7 = None  # type: ignore
 
 from .findings import FLAG_RE
 from .graph import AssetGraph, ExplorationGraph, TraceStore, utcnow
@@ -376,6 +382,11 @@ class Planner:
         self.auth_public = auth_public or {}
         self.rounds = 0
         self.last_result: Dict[str, Any] = {}
+        # v7 #3/#5 optional hooks (attached by task runner / tests).
+        self.coverage_ledger: Optional[Any] = None
+        self.exploration_scheduler: Optional[Any] = None
+        self.v7_phase_state: Optional[Dict[str, Any]] = None
+        self._v7_chain_scheduler: Optional[Any] = None
         # Per-task todolist is persisted in the task's exploration graph; the
         # dictionary keeps the same structure when a planner instance is reused.
         self.todos_by_task: Dict[str, List[Dict[str, Any]]] = {
@@ -446,6 +457,7 @@ class Planner:
                 "untested_assets": (coverage.get("untested_assets") or [])[:8],
             },
             "exploration": overview,
+            "todos": copy.deepcopy(self.graph.todos),
             "surface_targets": targets[:24],
             "planner_round": self.rounds,
             "planner_round_budget": "unlimited (continuous mode)" if self.max_rounds <= 0 else self.max_rounds,
@@ -472,7 +484,9 @@ class Planner:
             "queued/running intents or re-dispatch completed directions without new evidence.\n"
             "3. Maintain the per-task todolist for multi-step attack chains: update statuses (pending/in_progress/completed) "
             "and add the next chained steps. Prefer serial chains when a later step depends on an earlier fact/finding "
-            "(e.g. map -> test high-risk params -> follow-up exploit -> verify evidence -> prove_goal).\n"
+            "(e.g. map -> test high-risk params -> follow-up exploit -> verify evidence -> prove_goal). Dispatch intents "
+            "only for the next step(s) whose prerequisite facts/findings already exist; mark satisfied steps completed "
+            "instead of re-dispatching pending/in_progress steps.\n"
             "3b. Honour explicit operator goal targets: when the goal names an endpoint/path, parameter, URL parameter, or "
             "custom header (see goal_hints and mapped custom_headers), dispatch a dedicated intent for each: set target URL, "
             "param, location (query/path/form/json/header/cookie), and/or headers mapping (e.g. {'X-Custom': 'FUZZ'} or a "
@@ -1087,6 +1101,50 @@ class Planner:
                 if not chain_parent:
                     skipped.append({"summary": summary[:120], "reason": "chain_requires_verified_finding"})
                     continue
+                if zipia_v7 and zipia_v7.v7_enabled("scheduler"):
+                    try:
+                        from zipia_discovery import ChainScheduler
+                        if self._v7_chain_scheduler is None:
+                            origin = ""
+                            try:
+                                parsed = urlparse(str(self.target_url or ""))
+                                origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+                            except Exception:
+                                origin = ""
+                            self._v7_chain_scheduler = ChainScheduler(
+                                [origin] if origin else [],
+                                max_depth=int(os.environ.get("ZIPIA_V7_MAX_CHAIN_DEPTH", "2") or 2),
+                                resource_budget={
+                                    "max_tasks": int(os.environ.get("ZIPIA_V7_MAX_CHAIN_TASKS", "20") or 20),
+                                    "max_requests": int(os.environ.get("ZIPIA_V7_MAX_CHAIN_REQUESTS", "100") or 100),
+                                },
+                            )
+                        parent_data = (self.graph.nodes.get(chain_parent) or {}).get("data") or {}
+                        try:
+                            depth = int(data.get("chain_depth") or (int(parent_data.get("chain_depth") or 0) + 1) or 1)
+                        except Exception:
+                            depth = 1
+                        candidate_target = str(data.get("target") or data.get("url") or "")
+                        prereq = {
+                            "finding_id": parent_data.get("finding_id"),
+                            "verified": bool(parent_data.get("verified")),
+                            "evidence_refs": parent_data.get("evidence_refs") or parent_data.get("evidence_ids") or [],
+                            "poc": parent_data.get("poc"),
+                        }
+                        chk = self._v7_chain_scheduler.check(
+                            prereq,
+                            {"url": candidate_target, "method": str(data.get("method") or "GET")},
+                            depth=depth,
+                            scope_origins=self._v7_chain_scheduler.scope_origins,
+                            ledger=self.coverage_ledger,
+                            consume=True,
+                        )
+                        if not chk.get("allowed"):
+                            skipped.append({"summary": summary[:120], "reason": chk.get("reason") or "chain_scheduler_rejected"})
+                            continue
+                        data["chain_depth"] = depth
+                    except Exception:
+                        pass
                 data.setdefault("chain_from_finding_id", str((self.graph.nodes[chain_parent].get("data") or {}).get("finding_id") or ""))
                 data["chain_intent"] = True
                 if not data.get("chain_stage"):
@@ -2024,7 +2082,61 @@ class Planner:
         discovery_intents = self._discovery_intents(self.max_intents)
         chain_intents = self._chain_intents(self.max_intents)
         curiosity_intents, curiosity_done = self._curiosity_intents(self.max_intents)
-        injected = chain_intents + curiosity_intents + discovery_intents
+        coverage_intents: List[Dict[str, Any]] = []
+        v7_coverage_on = bool(zipia_v7 and zipia_v7.v7_enabled("coverage"))
+        v7_scheduler_on = bool(zipia_v7 and zipia_v7.v7_enabled("scheduler"))
+        if v7_coverage_on or v7_scheduler_on:
+            try:
+                verified_count = sum(
+                    1
+                    for n in self.graph.nodes.values()
+                    if n.get("kind") == "finding" and (n.get("data") or {}).get("verified")
+                )
+                phase_state = None
+                if v7_scheduler_on:
+                    if self.exploration_scheduler is None:
+                        try:
+                            from zipia_discovery import AdaptiveExplorationScheduler
+                            self.exploration_scheduler = AdaptiveExplorationScheduler(
+                                self.coverage_ledger,
+                                target_url=self.target_url,
+                                max_chain_depth=int(os.environ.get("ZIPIA_V7_MAX_CHAIN_DEPTH", "2") or 2),
+                            )
+                        except Exception:
+                            self.exploration_scheduler = None
+                    if self.exploration_scheduler is not None:
+                        phase_state = self.exploration_scheduler.phase_for(
+                            max(0, self.rounds - 1),
+                            self.max_rounds if self.max_rounds else None,
+                            evidence=verified_count,
+                        )
+                if phase_state is None:
+                    try:
+                        from zipia_discovery import select_exploration_phase
+                        pending = self.coverage_ledger.gaps() if self.coverage_ledger is not None else []
+                        phase_state = select_exploration_phase(
+                            max(0, self.rounds - 1),
+                            self.max_rounds if self.max_rounds else None,
+                            evidence=verified_count,
+                            pending_gaps=pending,
+                        )
+                    except Exception:
+                        phase_state = {"phase": "middle", "focus": "evidence_backed_investigation"}
+                self.v7_phase_state = phase_state
+                if self.coverage_ledger is not None and (v7_coverage_on or v7_scheduler_on):
+                    coverage_intents = self.coverage_ledger.generate_gap_tasks(
+                        limit=self.max_intents,
+                        phase=str(phase_state.get("phase") or "middle"),
+                    )
+            except Exception:
+                coverage_intents = []
+        phase_name = str((self.v7_phase_state or {}).get("phase") or "middle")
+        if phase_name == "early":
+            injected = discovery_intents + coverage_intents + chain_intents + curiosity_intents
+        elif phase_name == "late":
+            injected = coverage_intents + chain_intents + curiosity_intents + discovery_intents
+        else:
+            injected = chain_intents + coverage_intents + curiosity_intents + discovery_intents
         if injected:
             existing_intents = decision.get("intents")
             if isinstance(existing_intents, dict):
@@ -2058,6 +2170,9 @@ class Planner:
             "curiosity_follow_ups": len(curiosity_intents),
             "chain_intents": len(chain_intents),
             "discovery_intents": len(discovery_intents),
+            "coverage_gap_intents": len(coverage_intents),
+            "phase": phase_name,
+            "phase_state": self.v7_phase_state,
         }
         result["source"] = source
         result["round"] = self.rounds

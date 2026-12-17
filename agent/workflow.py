@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import html as html_lib
 import json
 import os
 import re
@@ -119,7 +120,7 @@ TARGETED_VARIANTS: Dict[str, List[Tuple[str, str]]] = {
 }
 
 GENERIC_ERROR_PATTERNS: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
-    ("stack_trace", re.compile(r"(?i)(traceback \(most recent call last\)|stack\s*trace|at\s+[A-Za-z0-9_.$]+\([^)]*:\d+\)|^\s*File \".*\", line \d+)", re.M)),
+    ("stack_trace", re.compile(r"(?i)(traceback \(most recent call last\)|(?<![a-z0-9_#-])stack\s+trace(?![a-z0-9_-])|at\s+[A-Za-z0-9_.$]+\([^)]*:\d+\)|at\s+[^\s<]+:\d+(?::\d+)?|^\s*File \".*\", line \d+)", re.M)),
     ("exception", re.compile(r"(?i)\b(exception|fatal error|unhandled error|runtime error)\b")),
     ("syntax_error", re.compile(r"(?i)(syntax error|unclosed quotation|quoted string not properly terminated|unexpected end of|parse error|malformed input)")),
     ("database_error", re.compile(r"(?i)(database error|query failed|sqlstate|odbc|data access error)")),
@@ -226,7 +227,8 @@ def response_summary(resp: Any, payload: str = "") -> Dict[str, Any]:
             for k, v in sorted(headers.items())
             if k not in ("date", "set-cookie", "cookie", "authorization")
         },
-        "body_snippet": _compact_text(body, 400),
+        "body_snippet": _compact_text(_visible_text(body), 400),
+        "error_signatures": error_signatures(body),
         "duration_ms": resp.get("duration_ms") if isinstance(resp.get("duration_ms"), (int, float)) else None,
         "error": str(resp.get("error") or "")[:300],
     }
@@ -247,7 +249,7 @@ def reflection_info(body: str, payload: str) -> Dict[str, Any]:
     raw_hit = ""
     idx = -1
     for v in variants:
-        if len(v) < 2:
+        if len(v) < 3:
             continue
         idx = text.find(v)
         if idx < 0:
@@ -300,8 +302,21 @@ def reflection_info(body: str, payload: str) -> Dict[str, Any]:
     return {"raw": False, "encoded": False, "context": "", "before": "", "after": ""}
 
 
-def error_signatures(body: str) -> List[str]:
+def _visible_text(body: str) -> str:
+    """Strip style/script blocks and markup so CSS selectors/JS identifiers
+    can never be mistaken for visible error or stack-trace output."""
     text = str(body or "")
+    if not text:
+        return ""
+    text = re.sub(r"(?is)<(style|script)\b[^>]*>.*?</\1\s*>", " ", text)
+    if "<" in text and ">" in text and not text.lstrip().startswith(("{", "[")):
+        text = re.sub(r"(?s)<[^>]+>", " ", text)
+        text = html_lib.unescape(text)
+    return text
+
+
+def error_signatures(body: str) -> List[str]:
+    text = _visible_text(body)
     if not text:
         return []
     found: List[str] = []
@@ -580,6 +595,14 @@ def judge_response(
     len_threshold = max(32, int(0.02 * max(1, base_len)))
     base_headers = base.get("headers") or {}
     headers = resp.get("headers") or {}
+    base_raw_body = _body_of(baseline)
+    resp_raw_body = _body_of(response)
+    # Symmetric normalization: a payload that occurs naturally in the baseline
+    # (e.g. ".." in a parent-directory link, or a word in static content) must
+    # not create a fake body delta or reflection signal.
+    norm_payloads = [payload] if payload else []
+    base_norm_hash = hashlib.sha1(_normalize_body(base_raw_body, norm_payloads).encode("utf-8", "replace")).hexdigest()
+    resp_norm_hash = hashlib.sha1(_normalize_body(resp_raw_body, norm_payloads).encode("utf-8", "replace")).hexdigest()
     header_changes = sorted(
         k for k in set(base_headers) | set(headers) if str(base_headers.get(k) or "") != str(headers.get(k) or "")
     )
@@ -590,18 +613,25 @@ def judge_response(
     if isinstance(base_dur, (int, float)) and isinstance(dur, (int, float)):
         timing_delta = round(float(dur) - float(base_dur), 2)
         timing_signal = timing_delta >= max(750.0, float(base_dur) * 1.5)
-    body_changed = bool(resp.get("body_hash") != base.get("body_hash"))
+    body_changed = bool(resp_norm_hash != base_norm_hash)
     shape_changed = bool(base.get("shape_signature") and resp.get("shape_signature") and resp.get("shape_signature") != base.get("shape_signature"))
-    reflection = resp.get("reflection") or {}
+    reflection = dict(resp.get("reflection") or {})
+    if payload and base_raw_body and (payload in base_raw_body or unquote(payload) in base_raw_body):
+        # The payload text is already present in the baseline; this is not a
+        # payload-induced reflection.
+        if reflection.get("raw") or reflection.get("encoded"):
+            reflection["raw"] = False
+            reflection["encoded"] = False
+            reflection["baseline_preexisting"] = True
     raw_reflection = bool(reflection.get("raw"))
     encoded_reflection = bool(reflection.get("encoded"))
-    errors = error_signatures(_body_of(response))
-    base_errors = set(error_signatures(str(base.get("body_snippet") or "")))
+    errors = error_signatures(resp_raw_body)
+    base_errors = set(base.get("error_signatures") or error_signatures(base_raw_body))
     new_errors = [e for e in errors if e not in base_errors]
     new_error_headers = [k for k in header_changes if any(m in k for m in SENSITIVE_HEADER_MARKERS)]
     stable_identical = bool(
         status == base_status
-        and resp.get("body_hash") == base.get("body_hash")
+        and resp_norm_hash == base_norm_hash
         and not raw_reflection
         and not encoded_reflection
         and not new_errors
@@ -647,6 +677,7 @@ def judge_response(
         or (raw_reflection and reflection.get("context") in ("script", "attribute", "attribute_double", "attribute_single", "tag_name"))
         or timing_signal
         or (status != base_status and status in ERROR_STATUS)
+        or (status != base_status and base_status >= 400 and 200 <= status < 300)
         or (status != base_status and base_status in (200, 201, 204) and (shape_changed or abs(delta_len) >= max(64, len_threshold)))
     )
     if strong:
@@ -722,7 +753,8 @@ def baseline_summary(resp: Dict[str, Any]) -> Dict[str, Any]:
         "shape_signature": _shape_signature(body, content_type),
         "location": str(resp.get("location") or headers.get("location") or "")[:300],
         "headers": {k: _compact_text(v, 200) for k, v in sorted(headers.items()) if k not in ("date", "set-cookie", "cookie", "authorization")},
-        "body_snippet": _compact_text(body, 400),
+        "body_snippet": _compact_text(_visible_text(body), 400),
+        "error_signatures": error_signatures(body),
         "duration_ms": resp.get("duration_ms") if isinstance(resp.get("duration_ms"), (int, float)) else None,
         "error": str(resp.get("error") or "")[:300],
     }

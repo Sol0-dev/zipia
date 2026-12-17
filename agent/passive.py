@@ -507,22 +507,11 @@ def extract_parameters(
     # HTML forms.
     for m in HTML_INPUT_NAME_RE.finditer(text):
         add(m.group(1), "body", "form", base_url)
-    # JSON bodies.
-    ctype = ""
-    if isinstance(headers, dict):
-        for k, v in headers.items():
-            if str(k).lower() == "content-type":
-                ctype = str(v).lower()
-    stripped = text.lstrip()[:50000]
-    if "json" in ctype or stripped.startswith(("{", "[")):
-        try:
-            obj = json.loads(text[:200000])
-            keys: set = set()
-            _collect_json_keys(obj, keys)
-            for k in sorted(keys)[:40]:
-                add(k, "json", "json_body", base_url)
-        except Exception:
-            pass
+    # Response JSON keys are response schema fields, not request parameters.
+    # Request-side parameters come from URLs, HTML forms, JS fetch/axios
+    # parameter objects and query strings embedded in discovered resources.
+    # (Collecting arbitrary response keys polluted the parameter surface with
+    # data fields like password/email/role that were never inputs.)
     # Query parameters embedded in discovered URLs / JS.
     for m in QUERY_PARAM_RE.finditer(text[:200000]):
         add(m.group(1), "query", "js" if "function" in text[:400] or "fetch" in text[:800] else "body", base_url)

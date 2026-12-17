@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import time
 from collections import deque
@@ -26,6 +27,16 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
+
+try:
+    import zipia_v7
+except Exception:  # pragma: no cover
+    zipia_v7 = None  # type: ignore
+
+TEST = "TEST"
+SKIP = "SKIP"
+DEFER = "DEFER"
+TESTABILITY_DECISIONS = (TEST, SKIP, DEFER)
 
 STATIC_EXT_RE = re.compile(
     r"\.(?:css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|avif|bmp|woff2?|ttf|eot|otf|"
@@ -277,6 +288,340 @@ def _is_dangerous_path(url: str) -> bool:
     return bool(DANGEROUS_PATH_RE.search(p.path or ""))
 
 
+# ---------------------------------------------------------------------------
+# v7 #2: Test / Skip / Defer intelligence (first-class + auditable)
+# ---------------------------------------------------------------------------
+@dataclass
+class TestabilityDecision:
+    """Serializable deterministic Test/Skip/Defer decision for a candidate."""
+
+    __test__ = False
+    decision: str = TEST
+    rationale: str = ""
+    confidence: float = 0.5
+    context: Dict[str, Any] = field(default_factory=dict)
+    candidate: Dict[str, Any] = field(default_factory=dict)
+    codes: List[str] = field(default_factory=list)
+    decided_at: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "decision": str(self.decision or TEST).upper(),
+            "rationale": self.rationale[:400],
+            "confidence": round(max(0.0, min(1.0, float(self.confidence))), 3),
+            "context": _clip_mapping_value(self.context),
+            "candidate": _clip_mapping_value(self.candidate),
+            "codes": list(self.codes[:8]),
+            "decided_at": self.decided_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "TestabilityDecision":
+        raw = data if isinstance(data, Mapping) else {}
+        decision = str(raw.get("decision") or TEST).upper()
+        if decision not in TESTABILITY_DECISIONS:
+            decision = DEFER
+        return cls(
+            decision=decision,
+            rationale=str(raw.get("rationale") or "")[:400],
+            confidence=float(raw.get("confidence") or 0.5),
+            context=dict(raw.get("context") or {}),
+            candidate=dict(raw.get("candidate") or {}),
+            codes=[str(c) for c in (raw.get("codes") or [])][:8],
+            decided_at=str(raw.get("decided_at") or ""),
+        )
+
+
+def _clip_mapping_value(value: Any, depth: int = 0) -> Any:
+    """Small bounded JSON-safe copy for decision audit records."""
+    if depth > 4:
+        return str(value)[:120]
+    if isinstance(value, str):
+        return value[:240]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    if isinstance(value, dict):
+        return {str(k)[:60]: _clip_mapping_value(v, depth + 1) for k, v in list(value.items())[:16]}
+    if isinstance(value, (list, tuple)):
+        return [_clip_mapping_value(v, depth + 1) for v in list(value)[:16]]
+    return str(value)[:160]
+
+
+def _origin_in_scope(url: str, scope_origins: Optional[Sequence[str]]) -> bool:
+    if not scope_origins:
+        return True
+    parsed = urlparse(str(url or ""))
+    if not parsed.scheme or not parsed.netloc:
+        # Relative path is relative to an in-scope configured origin.
+        return True
+    origin = _origin(str(url or ""))
+    allowed = {str(o).rstrip("/").lower() for o in scope_origins if o}
+    if not allowed:
+        return True
+    if origin.rstrip("/").lower() in allowed:
+        return True
+    host = (parsed.netloc or "").lower()
+    return any(("://" not in item and item == host) for item in allowed)
+
+
+def _budget_remaining(budget: Any) -> Optional[int]:
+    if budget is None:
+        return None
+    if isinstance(budget, dict):
+        if "remaining" in budget:
+            try:
+                return int(budget.get("remaining"))
+            except Exception:
+                return 0
+        try:
+            max_req = budget.get("max", budget.get("limit"))
+            used = int(budget.get("used") or 0)
+            if max_req is None:
+                return None
+            return int(max_req) - used
+        except Exception:
+            return None
+    try:
+        return int(budget)
+    except Exception:
+        return None
+
+
+def _consume_budget(budget: Any) -> None:
+    if isinstance(budget, dict):
+        budget["used"] = int(budget.get("used") or 0) + 1
+        if "remaining" in budget:
+            budget["remaining"] = max(0, int(budget.get("remaining") or 0) - 1)
+
+
+def decide_testability(
+    candidate: Any,
+    *,
+    scope_origins: Optional[Sequence[str]] = None,
+    budget: Any = None,
+    context: Optional[Dict[str, Any]] = None,
+    phase: str = "",
+) -> TestabilityDecision:
+    """Deterministic Test/Skip/Defer evaluation for intake and dispatch paths.
+
+    * SKIP: out of scope, dangerous path, static asset, unsupported method,
+      explicitly unreachable/duplicate candidate.
+    * DEFER: valid candidate but blocked by request/test budget, missing auth
+      context, transient/unverified state, or late-phase low priority; can be
+      revisited when new context arrives.
+    * TEST: safe, in-scope, reachable, budgeted candidate.
+    """
+    ctx = dict(context or {})
+    if isinstance(candidate, str):
+        cand: Dict[str, Any] = {"url": candidate}
+    elif isinstance(candidate, Mapping):
+        cand = dict(candidate)
+    else:
+        cand = {"value": str(candidate)}
+    url = str(cand.get("url") or cand.get("target") or cand.get("path") or "")
+    method = str(cand.get("method") or "GET").upper()
+    path_val = str(cand.get("path") or (_path_of(url) if url else ""))
+    source = str(cand.get("source") or "")
+    allowed = scope_origins if scope_origins is not None else ctx.get("scope_origins") or ctx.get("allowed_origins")
+    eff_budget = budget if budget is not None else ctx.get("request_budget", ctx.get("budget"))
+    eff_phase = str(phase or ctx.get("phase") or "").lower()
+    base_ctx = {
+        "source": source,
+        "phase": eff_phase,
+        "scope_origins": list(allowed or [])[:8],
+        "budget_remaining": _budget_remaining(eff_budget),
+        "auth_available": bool(ctx.get("auth_available")),
+    }
+
+    def decision(kind: str, rationale: str, confidence: float, codes: Sequence[str]) -> TestabilityDecision:
+        return TestabilityDecision(
+            decision=kind,
+            rationale=rationale,
+            confidence=confidence,
+            context=base_ctx,
+            candidate=_clip_mapping_value(
+                {
+                    "url": url[:300],
+                    "method": method,
+                    "path": path_val[:200],
+                    "source": source[:80],
+                    "status": cand.get("status"),
+                    "risk_score": cand.get("risk_score"),
+                }
+            ),
+            codes=list(codes),
+            decided_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        )
+
+    if cand.get("duplicate") or cand.get("seen"):
+        return decision(SKIP, "duplicate candidate already mapped/tested", 0.95, ["duplicate"])
+    if url and not _origin_in_scope(url, allowed):
+        return decision(SKIP, "candidate origin is outside the authorized scope", 0.98, ["out_of_scope"])
+    if method not in SAFE_METHODS:
+        return decision(SKIP, f"method {method} is not executed during safe mapping/testing", 0.97, ["unsupported_method"])
+    if path_val and _is_dangerous_path(url or path_val):
+        return decision(SKIP, "dangerous/state-destroying path excluded by policy", 0.96, ["dangerous_path"])
+    if url and _is_static_asset(url):
+        return decision(SKIP, "static asset is not a testable, server-side input surface", 0.92, ["static_asset"])
+    if cand.get("reachable") is False or cand.get("status") in (404, 410):
+        return decision(SKIP, "candidate is unreachable (HTTP 404/410 or marked unreachable)", 0.9, ["unreachable"])
+    remaining = _budget_remaining(eff_budget)
+    if remaining is not None and remaining <= 0:
+        return decision(DEFER, "request/test budget exhausted; revisit when budget is available", 0.88, ["budget_exhausted"])
+    if cand.get("status") in (401, 403) and not ctx.get("auth_available"):
+        return decision(DEFER, "authentication required; revisit with an authenticated context", 0.8, ["auth_required"])
+    if cand.get("status") in (0, 429, 502, 503, 504):
+        return decision(DEFER, "transient/unreachable response; revisit on a later probe", 0.75, ["transient_unreachable"])
+    if cand.get("requires_context") and not ctx.get("new_context"):
+        return decision(DEFER, "candidate needs additional context before testing", 0.72, ["needs_context"])
+    if ctx.get("require_reachable") and cand.get("reachable") is None:
+        return decision(DEFER, "reachability not yet confirmed; revisit after a reachability check", 0.72, ["needs_reachability"])
+    try:
+        risk = int(cand.get("risk_score") or 0)
+    except Exception:
+        risk = 0
+    low_priority = bool(cand.get("low_priority")) or (source in ("sibling", "sourcemap", "js_route") and risk < 10)
+    if eff_phase == "late" and low_priority:
+        return decision(DEFER, "low-priority discovery candidate deferred during late verification phase", 0.7, ["late_phase_low_priority"])
+    return decision(TEST, "in-scope, reachable, safe and within budget: proceed with testing", 0.9, ["accepted"])
+
+
+class TestabilityLedger:
+    """Persistent audit trail of TEST/SKIP/DEFER decisions with DEFER revisits."""
+
+    __test__ = False
+
+    def __init__(self, path: Optional[str] = None) -> None:
+        self.path = path
+        self.decisions: List[Dict[str, Any]] = []
+        self.deferred: List[Dict[str, Any]] = []
+        if path:
+            self.load()
+
+    def record(self, dec: TestabilityDecision, *, candidate: Any = None) -> Dict[str, Any]:
+        payload = dec.to_dict()
+        if candidate is not None and not payload.get("candidate"):
+            payload["candidate"] = _clip_mapping_value(candidate)
+        self.decisions.append(payload)
+        if len(self.decisions) > 2000:
+            self.decisions = self.decisions[-2000:]
+        if payload["decision"] == DEFER:
+            key = json.dumps(payload.get("candidate") or {}, sort_keys=True)[:300]
+            if not any(json.dumps(d.get("candidate") or {}, sort_keys=True)[:300] == key for d in self.deferred):
+                self.deferred.append(
+                    {"candidate": payload.get("candidate") or {}, "rationale": payload.get("rationale"), "context": payload.get("context") or {}}
+                )
+        self.save()
+        return payload
+
+    def _on_defer_consumed(self, candidate: Mapping[str, Any]) -> None:
+        key = json.dumps(_clip_mapping_value(candidate), sort_keys=True)[:300]
+        self.deferred = [
+            d for d in self.deferred
+            if json.dumps(d.get("candidate") or {}, sort_keys=True)[:300] != key
+        ]
+
+    def revisit(self, new_context: Optional[Dict[str, Any]] = None, *, scope_origins: Optional[Sequence[str]] = None, budget: Any = None) -> List[Dict[str, Any]]:
+        """Re-evaluate deferred candidates when new context arrives; returns updates."""
+        updates: List[Dict[str, Any]] = []
+        remaining: List[Dict[str, Any]] = []
+        for entry in list(self.deferred):
+            cand = dict(entry.get("candidate") or {})
+            old_ctx = dict(entry.get("context") or {})
+            merged = {**old_ctx, **(new_context or {})}
+            dec = decide_testability(cand, scope_origins=scope_origins, budget=budget, context=merged)
+            if dec.decision == DEFER:
+                remaining.append(entry)
+                continue
+            updates.append({"candidate": cand, "previous": DEFER, "decision": dec.decision, "rationale": dec.rationale, "codes": dec.codes})
+            payload = dec.to_dict()
+            payload["candidate"] = _clip_mapping_value(cand)
+            payload["revisited"] = True
+            self.decisions.append(payload)
+        self.deferred = remaining
+        self.save()
+        return updates
+
+    def filter_candidates(
+        self,
+        candidates: Iterable[Any],
+        *,
+        scope_origins: Optional[Sequence[str]] = None,
+        budget: Any = None,
+        context: Optional[Dict[str, Any]] = None,
+        phase: str = "",
+    ) -> Tuple[List[Any], List[Dict[str, Any]]]:
+        accepted: List[Any] = []
+        decisions: List[Dict[str, Any]] = []
+        for cand in candidates or []:
+            dec = decide_testability(cand, scope_origins=scope_origins, budget=budget, context=context, phase=phase)
+            decisions.append(self.record(dec, candidate=cand))
+            if dec.decision == TEST:
+                _consume_budget(budget)
+                accepted.append(cand)
+        return accepted, decisions
+
+    def summary(self) -> Dict[str, Any]:
+        counts = {TEST: 0, SKIP: 0, DEFER: 0}
+        for d in self.decisions:
+            key = str(d.get("decision") or TEST).upper()
+            if key in counts:
+                counts[key] += 1
+        return {
+            "total": len(self.decisions),
+            "counts": counts,
+            "deferred_pending": len(self.deferred),
+            "recent": self.decisions[-20:],
+        }
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "kind": "zipia_testability_ledger",
+            "decisions": self.decisions,
+            "deferred": self.deferred,
+        }
+
+    def load(self) -> None:
+        if not self.path or not os.path.exists(self.path):
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                self.decisions = list(data.get("decisions") or [])
+                self.deferred = list(data.get("deferred") or [])
+        except Exception:
+            return
+
+    def save(self) -> None:
+        if not self.path:
+            return
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+            tmp = f"{self.path}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.to_dict(), fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+
+def apply_testability_gate(
+    candidates: Iterable[Any],
+    *,
+    scope_origins: Optional[Sequence[str]] = None,
+    budget: Any = None,
+    context: Optional[Dict[str, Any]] = None,
+    phase: str = "",
+) -> Tuple[List[Any], List[Dict[str, Any]]]:
+    """Stateless convenience wrapper used by mapping/discovery candidate intake."""
+    ledger = TestabilityLedger()
+    return ledger.filter_candidates(
+        candidates, scope_origins=scope_origins, budget=budget, context=context, phase=phase
+    )
+
+
 def _decode_text(resp: Any) -> str:
     try:
         return resp.text or ""
@@ -516,6 +861,471 @@ def extract_paths_from_text(text: str, base_url: str) -> List[str]:
         seen.add(cleaned)
         out.append(cleaned)
         if len(out) >= 160:
+            break
+    return out
+
+
+# ---------------------------------------------------------------------------
+# v7 #4: Deep / hidden / rogue discovery helpers
+# ---------------------------------------------------------------------------
+_SOURCE_MAP_REF_RE = re.compile(
+    r"""(?://[#@]\s*sourceMappingURL\s*=\s*([^\s'"<>]+)|/\*[#@]\s*sourceMappingURL\s*=\s*([^\s*]+)\s*\*/)""",
+    re.I,
+)
+_JS_ROUTE_RES = (
+    re.compile(r"""(?:fetch|axios(?:\.\w+)?|request|\.open)\s*\(\s*["'`]([^"'`\s]{1,220})["'`]""", re.I),
+    re.compile(r"""(?:path|url|route|endpoint|href)\s*:\s*["'`]([^"'`\s]{1,220})["'`]""", re.I),
+    re.compile(r"""(?:router|app|server)\.(?:get|post|put|patch|delete|all|use|route)\s*\(\s*["'`]([^"'`\s]{1,220})["'`]""", re.I),
+)
+
+
+def extract_sourcemap_references(text: str, js_url: str) -> List[Dict[str, str]]:
+    """Extract source-map references (bounded, same-origin resolved only)."""
+    out: List[Dict[str, str]] = []
+    seen: set = set()
+    for m in _SOURCE_MAP_REF_RE.finditer(text or ""):
+        raw = (m.group(1) or m.group(2) or "").strip()
+        if not raw or raw.startswith(("data:", "javascript:")):
+            continue
+        resolved = urljoin(js_url or "", raw)
+        if js_url and not _same_origin(resolved, js_url):
+            continue
+        cleaned = _clean_url(resolved)
+        if cleaned in seen:
+            continue
+        seen.add(cleaned)
+        out.append({"url": cleaned, "raw": raw[:240], "js_url": str(js_url or "")[:300]})
+        if len(out) >= 8:
+            break
+    return out
+
+
+def extract_js_routes(text: str, js_url: str) -> Dict[str, Any]:
+    """Extract routes, API calls and source-map refs from a JavaScript bundle."""
+    routes: List[str] = []
+    seen: set = set()
+    for url in extract_paths_from_text(text, js_url):
+        cleaned = _clean_url(url)
+        if cleaned not in seen:
+            seen.add(cleaned)
+            routes.append(cleaned)
+    for rx in _JS_ROUTE_RES:
+        for m in rx.finditer(text or ""):
+            raw = (m.group(1) or "").strip()
+            if not raw or raw.startswith(("data:", "javascript:", "mailto:")):
+                continue
+            raw = re.sub(r"\$\{[^}]*\}", "1", raw)
+            raw = re.sub(r"\{[A-Za-z0-9_\-]+\}", "1", raw)
+            raw = re.sub(r"/:([A-Za-z0-9_\-]+)", r"/1", raw).replace("\\/", "/")
+            resolved = urljoin(js_url or "", raw)
+            if js_url and not _same_origin(resolved, js_url):
+                continue
+            cleaned = _clean_url(resolved)
+            if _is_static_asset(cleaned) or _is_dangerous_path(cleaned):
+                continue
+            if cleaned in seen:
+                continue
+            seen.add(cleaned)
+            routes.append(cleaned)
+            if len(routes) >= 160:
+                break
+    return {
+        "routes": routes[:160],
+        "source_maps": extract_sourcemap_references(text or "", js_url),
+        "route_count": len(routes[:160]),
+    }
+
+
+def parse_sourcemap_routes(text: str, map_url: str, limit: int = 40) -> Dict[str, Any]:
+    """Extract route-like paths and sources from a source map (bounded)."""
+    sources: List[str] = []
+    routes: List[str] = []
+    seen: set = set()
+    try:
+        doc = json.loads(text or "")
+    except Exception:
+        return {"sources": [], "routes": [], "error": "invalid_sourcemap_json"}
+    if not isinstance(doc, dict):
+        return {"sources": [], "routes": [], "error": "invalid_sourcemap_document"}
+    for src in (doc.get("sources") or [])[:200]:
+        s = str(src or "")
+        if not s:
+            continue
+        if s not in sources:
+            sources.append(s[:240])
+        # webpack:///src/api/users.js / src/routes/foo.ts -> /api/users style hints
+        cleaned = re.sub(r"^(?:webpack|file|https?)://+", "", s)
+        for m in re.finditer(r"/(?:api|v[0-9]+|rest|graphql|internal|admin)[A-Za-z0-9_\-./{}]*", "/" + cleaned):
+            route_path = m.group(0).replace("\\", "/")
+            route_path = re.sub(r"\.(?:jsx?|tsx?|mjs|vue)$", "", route_path, flags=re.I)
+            cand = _clean_url(urljoin(map_url, route_path))
+            if map_url and not _same_origin(cand, map_url):
+                continue
+            if cand not in seen and not _is_static_asset(cand):
+                seen.add(cand)
+                routes.append(cand)
+    for content in (doc.get("sourcesContent") or [])[:8]:
+        if not isinstance(content, str) or not content:
+            continue
+        for cand in extract_paths_from_text(content[:200000], map_url):
+            if cand not in seen and not _is_static_asset(cand):
+                seen.add(cand)
+                routes.append(cand)
+            if len(routes) >= limit:
+                break
+        if len(routes) >= limit:
+            break
+    return {"sources": sources[:200], "routes": routes[:limit]}
+
+
+def _normalize_route_key(method: str, url_or_path: str) -> str:
+    raw = str(url_or_path or "")
+    if raw.startswith(("http://", "https://")):
+        p = urlparse(raw)
+        path = p.path or "/"
+    else:
+        path = raw.split("?", 1)[0] or "/"
+    path = re.sub(r"/\d+(?=/|$)", "/{id}", path)
+    path = re.sub(r"/[0-9a-f]{8}-[0-9a-f-]{27,}(?=/|$)", "/{id}", path, flags=re.I)
+    path = re.sub(r"/\{[^}/]+\}", "/{id}", path)
+    path = re.sub(r"/:[A-Za-z0-9_\-]+", "/{id}", path)
+    path = re.sub(r"/{2,}", "/", path)
+    if path != "/" and path.endswith("/"):
+        path = path.rstrip("/")
+    return f"{str(method or 'GET').upper()} {path.lower()}"
+
+
+def compare_openapi_observed(
+    openapi_endpoints: Iterable[Any],
+    observed_endpoints: Iterable[Any],
+) -> Dict[str, Any]:
+    """Compare documented OpenAPI routes against routes observed on the target."""
+
+    def collect(items: Iterable[Any]) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        for item in items or []:
+            if isinstance(item, Mapping):
+                method = str(item.get("method") or "GET").upper()
+                url = str(item.get("url") or item.get("path") or "")
+                if not url:
+                    continue
+                key = _normalize_route_key(method, url)
+                out.setdefault(key, {"method": method, "path": urlparse(url).path if url.startswith("http") else url.split("?", 1)[0], "url": url})
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                method, url = str(item[0]), str(item[1])
+                if url:
+                    out.setdefault(_normalize_route_key(method, url), {"method": method.upper(), "path": url.split("?", 1)[0], "url": url})
+        return out
+
+    documented = collect(openapi_endpoints)
+    observed = collect(observed_endpoints)
+    matched = sorted(set(documented) & set(observed))
+    documented_only = [documented[k] for k in sorted(set(documented) - set(observed))]
+    observed_only = [observed[k] for k in sorted(set(observed) - set(documented))]
+    return {
+        "documented_count": len(documented),
+        "observed_count": len(observed),
+        "matched_count": len(matched),
+        "matched": matched,
+        "documented_only": documented_only[:80],
+        "undocumented_observed": observed_only[:80],
+        "summary": {
+            "documented_only": len(documented_only),
+            "undocumented_observed": len(observed_only),
+            "matched": len(matched),
+        },
+    }
+
+
+def extract_response_discovery_candidates(
+    url: str,
+    status: int,
+    headers: Optional[Mapping[str, str]],
+    body: str,
+    origin: str,
+    *,
+    limit: int = 30,
+) -> List[Dict[str, Any]]:
+    """Response-driven link/metadata discovery from headers and body."""
+    base = str(url or origin or "")
+    hdrs = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    candidates: List[Dict[str, Any]] = []
+    seen: set = set()
+
+    def add(raw: Any, source: str, meta: Optional[Dict[str, Any]] = None) -> None:
+        if not raw or len(candidates) >= limit:
+            return
+        text = str(raw).strip().strip("<>\"'")
+        if not text or text.startswith(("#", "javascript:", "mailto:", "data:")):
+            return
+        if any(ch in text for ch in (" ", "\n", "\r", "\t")):
+            return
+        resolved = urljoin(base, text)
+        parsed = urlparse(resolved)
+        if parsed.scheme not in ("http", "https"):
+            return
+        if origin and not _same_origin(resolved, origin):
+            return
+        if _is_dangerous_path(resolved):
+            return
+        cleaned = _clean_url(resolved)
+        if cleaned in seen or _is_static_asset(cleaned):
+            return
+        seen.add(cleaned)
+        entry: Dict[str, Any] = {"url": cleaned, "source": source, "method": "GET", "status": None}
+        if meta:
+            entry["meta"] = meta
+        candidates.append(entry)
+
+    # Link, Location and Refresh response headers.
+    for part in re.split(r",(?=\s*<)", hdrs.get("link", "")):
+        m = re.search(r"<([^>]+)>", part)
+        if m:
+            rel = re.search(r'rel\s*=\s*"?([^";]+)"?', part, re.I)
+            add(m.group(1), "link-header", {"rel": (rel.group(1).strip() if rel else "")[:40]})
+    if hdrs.get("location") and (status in (301, 302, 303, 307, 308, 201) or "location" in hdrs):
+        add(hdrs.get("location"), "location-header", {"status": status})
+    refresh = re.search(r"url\s*=\s*([^;\s]+)", hdrs.get("refresh", ""), re.I)
+    if refresh:
+        add(refresh.group(1), "refresh-header")
+
+    ctype = hdrs.get("content-type", "").lower()
+    # JSON metadata: URL/path-like values in keys suggesting links/resources.
+    if "json" in ctype or (body or "").lstrip().startswith(("{", "[")):
+        try:
+            obj = json.loads(body)
+        except Exception:
+            obj = None
+        if obj is not None:
+            meta_keys = ("next", "prev", "previous", "url", "uri", "href", "link", "endpoint", "self", "first", "last", "source", "target", "redirect", "callback", "documentation", "docs")
+            stack: List[Tuple[str, Any, int]] = [("", obj, 0)]
+            visited = 0
+            while stack and visited < 2000 and len(candidates) < limit:
+                key, val, depth = stack.pop()
+                visited += 1
+                if depth > 5:
+                    continue
+                if isinstance(val, dict):
+                    for k, v in list(val.items())[:80]:
+                        stack.append((str(k), v, depth + 1))
+                elif isinstance(val, list):
+                    for v in list(val)[:80]:
+                        stack.append((key, v, depth + 1))
+                elif isinstance(val, str):
+                    low_key = key.lower()
+                    looks_path = val.startswith(("/", "http://", "https://")) and len(val) <= 260
+                    if looks_path and any(tok in low_key for tok in meta_keys):
+                        add(val, "json-metadata", {"key": key[:60]})
+                    elif looks_path and depth <= 2:
+                        add(val, "json-path", {"key": key[:60]})
+
+    # HTML links/forms via existing parser (bounded).
+    if "html" in ctype or (body and "<a" in body.lower()):
+        try:
+            parsed = analyze_html_page(body, base)
+            for link in parsed.get("links") or []:
+                add(link, "html-link")
+            for form in parsed.get("forms") or []:
+                action = form.get("action")
+                if action:
+                    add(action, "html-form", {"method": form.get("method")})
+        except Exception:
+            pass
+    return candidates
+
+
+def sibling_route_candidates(
+    routes: Iterable[str],
+    origin: str,
+    *,
+    limit: int = 30,
+    words: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Generate deterministic sibling route candidates for observed paths."""
+    try:
+        from zipia_wordlists import sibling_route_paths
+    except Exception:
+        sibling_route_paths = None  # type: ignore
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    for raw in routes or []:
+        if not raw or len(out) >= limit:
+            break
+        base_url = str(raw)
+        path = (_path_of(base_url) if base_url.startswith(("http://", "https://")) else base_url.split("?", 1)[0])
+        if not path or path == "/":
+            continue
+        if sibling_route_paths is not None:
+            paths = sibling_route_paths(path, limit=12, words=words)
+        else:
+            paths = []
+        for p in paths:
+            if len(out) >= limit:
+                break
+            url = _clean_url(urljoin(origin.rstrip("/") + "/", p.lstrip("/")))
+            if not _same_origin(url, origin) or _is_dangerous_path(url) or _is_static_asset(url):
+                continue
+            if url in seen:
+                continue
+            seen.add(url)
+            out.append({"url": url, "source": "sibling", "method": "GET", "status": None, "parent_path": path[:180]})
+    return out
+
+
+class DiscoveryCandidateGate:
+    """Scope + reachability + request-budget gate for discovery candidates."""
+
+    def __init__(
+        self,
+        origin: str,
+        *,
+        scope_origins: Optional[Sequence[str]] = None,
+        request_budget: Optional[int] = None,
+        probe: Optional[Any] = None,
+    ) -> None:
+        self.origin = origin
+        self.scope_origins = list(scope_origins or ([origin] if origin else []))
+        max_requests = request_budget if request_budget is not None else None
+        self.budget: Dict[str, Any] = {"max": max_requests, "used": 0}
+        if max_requests is not None:
+            self.budget["remaining"] = max(0, int(max_requests))
+        self.probe = probe
+        self.admitted: List[Dict[str, Any]] = []
+        self.rejected: List[Dict[str, Any]] = []
+        self._seen: set = set()
+
+    def admit(self, candidate: Any, *, source: str = "") -> Optional[Dict[str, Any]]:
+        if isinstance(candidate, str):
+            cand: Dict[str, Any] = {"url": candidate}
+        elif isinstance(candidate, Mapping):
+            cand = dict(candidate)
+        else:
+            cand = {"url": str(candidate)}
+        if source and not cand.get("source"):
+            cand["source"] = source
+        url = str(cand.get("url") or cand.get("target") or "")
+        if not url:
+            self._reject(cand, "missing_url")
+            return None
+        resolved = urljoin(self.origin.rstrip("/") + "/", url)
+        cand["url"] = _clean_url(resolved)
+        if not _origin_in_scope(cand["url"], self.scope_origins):
+            self._reject(cand, "out_of_scope")
+            return None
+        if _is_dangerous_path(cand["url"]):
+            self._reject(cand, "dangerous_path")
+            return None
+        if _is_static_asset(cand["url"]):
+            self._reject(cand, "static_asset")
+            return None
+        key = _normalize_route_key(str(cand.get("method") or "GET"), cand["url"])
+        if key in self._seen:
+            self._reject(cand, "duplicate")
+            return None
+        if self.budget.get("max") is not None and int(self.budget.get("remaining", 0)) <= 0:
+            self._reject(cand, "request_budget_exhausted")
+            return None
+        # Reachability: explicit flag, status, or optional probe callback.
+        reachable = cand.get("reachable")
+        status = cand.get("status")
+        if self.probe is not None and reachable is None:
+            if self.budget.get("max") is not None:
+                self.budget["used"] = int(self.budget.get("used") or 0) + 1
+                self.budget["remaining"] = max(0, int(self.budget.get("remaining") or 0) - 1)
+            try:
+                probe_res = self.probe(cand["url"])
+                if isinstance(probe_res, Mapping):
+                    status = probe_res.get("status", status)
+                    reachable = bool(probe_res.get("reachable", bool(status)))
+                elif isinstance(probe_res, bool):
+                    reachable = probe_res
+                elif isinstance(probe_res, int):
+                    status = probe_res
+                    reachable = probe_res not in (0, 404, 410)
+            except Exception:
+                reachable = False
+        if reachable is False or status in (0, 404, 410):
+            self._reject(cand, "unreachable")
+            return None
+        # Structural reachability check when no probe is supplied: must be a
+        # concrete HTTP(S) same-origin URL with a sane path.
+        p = urlparse(cand["url"])
+        if p.scheme not in ("http", "https") or not p.netloc or not (p.path or "/").startswith("/"):
+            self._reject(cand, "unreachable_path")
+            return None
+        cand["status"] = status
+        self._seen.add(key)
+        if self.budget.get("max") is not None:
+            self.budget["used"] = int(self.budget.get("used") or 0) + 1
+            self.budget["remaining"] = max(0, int(self.budget.get("remaining") or 0) - 1)
+        self.admitted.append(cand)
+        return cand
+
+    def _reject(self, cand: Mapping[str, Any], reason: str) -> None:
+        self.rejected.append(
+            {
+                "url": str(cand.get("url") or "")[:300],
+                "source": str(cand.get("source") or "")[:60],
+                "reason": reason,
+            }
+        )
+
+    def summary(self) -> Dict[str, Any]:
+        reasons: Dict[str, int] = {}
+        for r in self.rejected:
+            reasons[r["reason"]] = reasons.get(r["reason"], 0) + 1
+        return {
+            "admitted": len(self.admitted),
+            "rejected": len(self.rejected),
+            "rejected_reasons": reasons,
+            "budget": dict(self.budget),
+            "rejected_candidates": self.rejected[-30:],
+        }
+
+
+def plan_state_change_remap(
+    endpoints_or_observations: Iterable[Any],
+    origin: str = "",
+    *,
+    limit: int = 20,
+) -> List[Dict[str, Any]]:
+    """Plan re-mapping tasks after state-changing requests/forms succeed."""
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    for item in endpoints_or_observations or []:
+        if not isinstance(item, Mapping):
+            continue
+        method = str(item.get("method") or "GET").upper()
+        url = str(item.get("url") or item.get("path") or "")
+        status = item.get("status")
+        if not url:
+            continue
+        resolved = urljoin(origin.rstrip("/") + "/", url) if origin else url
+        is_state_change = method in _STATE_CHANGE_METHODS or bool(item.get("state_change"))
+        did_change = bool(item.get("state_changed")) or (status is not None and 200 <= int(status or 0) < 400)
+        if not is_state_change or not did_change:
+            continue
+        key = _normalize_route_key("GET", resolved)
+        if key in seen:
+            continue
+        seen.add(key)
+        redirect = item.get("redirect") or item.get("location") or ""
+        if redirect:
+            target = _clean_url(urljoin(resolved, str(redirect)))
+        else:
+            target = _clean_url(_strip_query(resolved))
+        out.append(
+            {
+                "url": target,
+                "method": "GET",
+                "source": "state-change-remap",
+                "trigger_method": method,
+                "trigger_url": _clean_url(resolved),
+                "reason": "state-changing request succeeded; re-map resulting state/routes",
+                "depth": 0,
+            }
+        )
+        if len(out) >= limit:
             break
     return out
 
@@ -1649,6 +2459,10 @@ def map_target_surface(
     max_params_per_endpoint: int = 8,
     max_js_assets: int = 8,
     pairwise_max: int = 6,
+    scope_origins: Optional[Sequence[str]] = None,
+    request_budget: Optional[int] = None,
+    discovery_v7: Optional[bool] = None,
+    testability_v7: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Map same-origin endpoints/parameters and build FUZZ target specs.
 
@@ -1674,6 +2488,53 @@ def map_target_surface(
     js_assets_fetched = 0
     store = _EndpointStore(max_endpoints=max_endpoints)
     header_inventory: Dict[str, Dict[str, Any]] = {}
+    use_discovery_v7 = (
+        bool(discovery_v7)
+        if discovery_v7 is not None
+        else bool(zipia_v7 and zipia_v7.v7_enabled("discovery"))
+    )
+    use_testability_v7 = (
+        bool(testability_v7)
+        if testability_v7 is not None
+        else bool(zipia_v7 and zipia_v7.v7_enabled("testability"))
+    )
+    spec_endpoints: List[Dict[str, Any]] = []
+    discovery_report: Dict[str, Any] = {
+        "enabled": use_discovery_v7,
+        "js_routes": [],
+        "source_maps": [],
+        "sibling_routes": [],
+        "response_metadata": [],
+        "openapi_diff": {},
+        "state_change_remaps": [],
+    }
+    discovery_gate: Optional[DiscoveryCandidateGate] = None
+    if use_discovery_v7:
+        discovery_gate = DiscoveryCandidateGate(
+            origin,
+            scope_origins=scope_origins,
+            request_budget=request_budget if request_budget is not None else max(12, max_pages * 2),
+        )
+
+    def admit_discovery_candidate(cand: Any, source: str = "") -> Optional[Dict[str, Any]]:
+        if not use_discovery_v7 or discovery_gate is None:
+            if isinstance(cand, str):
+                return {"url": cand, "source": source, "method": "GET"}
+            return dict(cand) if isinstance(cand, Mapping) else None
+        admitted = discovery_gate.admit(cand, source=source)
+        if admitted:
+            src = str(admitted.get("source") or source)
+            if src == "js_route":
+                discovery_report["js_routes"].append(admitted.get("url"))
+            elif src.startswith("sourcemap"):
+                discovery_report.setdefault("sourcemap_routes", []).append(admitted.get("url"))
+            elif src == "sibling":
+                discovery_report["sibling_routes"].append(admitted.get("url"))
+            elif src in ("link-header", "location-header", "refresh-header", "json-metadata", "json-path", "html-link", "html-form"):
+                discovery_report["response_metadata"].append(
+                    {"url": admitted.get("url"), "source": src, "meta": admitted.get("meta") or {}}
+                )
+        return admitted
 
     def note_header(
         name: str,
@@ -1895,6 +2756,23 @@ def map_target_surface(
                         ep.response_fields.append(key)
             except Exception:
                 pass
+        if use_discovery_v7 and discovery_gate is not None and len(store.items) < max_endpoints:
+            try:
+                for meta_cand in extract_response_discovery_candidates(
+                    url, status, response_headers, body, origin, limit=12
+                ):
+                    admitted = admit_discovery_candidate(meta_cand, source=str(meta_cand.get("source") or "response"))
+                    if not admitted:
+                        continue
+                    meta_url = str(admitted.get("url") or "")
+                    if not meta_url or _is_static_asset(meta_url) or len(store.items) >= max_endpoints:
+                        continue
+                    if all(_clean_url(item.url) != meta_url for item in store.items):
+                        new_ep = store.ensure("GET", meta_url, str(admitted.get("source") or "response-metadata"), priority=4)
+                        if new_ep is not None and new_ep.status is None:
+                            unverified_candidates.append((new_ep.url, new_ep.id, new_ep.order))
+            except Exception:
+                pass
         return ep
 
     def register_spec(text: str, spec_url: str) -> bool:
@@ -1902,6 +2780,13 @@ def map_target_surface(
         if not parsed:
             return False
         for item in parsed.get("endpoints") or []:
+            spec_endpoints.append(
+                {
+                    "method": str(item.get("method") or "GET").upper(),
+                    "url": str(item.get("url") or spec_url),
+                    "spec_url": str(spec_url or ""),
+                }
+            )
             ep = store.ensure(
                 item.get("method", "GET"),
                 item.get("url", spec_url),
@@ -2056,12 +2941,66 @@ def map_target_surface(
         except Exception as exc:
             warnings.append(f"JS asset fetch failed for {js_url}: {str(exc)[:100]}")
             continue
-        for path_url in extract_paths_from_text(text, js_url):
+        if use_discovery_v7:
+            route_info = extract_js_routes(text, js_url)
+            route_urls = list(route_info.get("routes") or [])
+            for source_map_ref in (route_info.get("source_maps") or [])[:2]:
+                map_cand = admit_discovery_candidate(
+                    {"url": source_map_ref.get("url"), "source": "sourcemap", "method": "GET"},
+                    source="sourcemap",
+                )
+                if not map_cand or discovery_gate is None:
+                    continue
+                try:
+                    mresp = session.get(map_cand["url"], timeout=max(1.0, min(float(timeout), 8.0)), allow_redirects=True, verify=verify_tls)
+                    pages_fetched += 1
+                    if mresp.status_code == 200:
+                        map_text = _decode_text(mresp)[:600000]
+                        sm_parsed = parse_sourcemap_routes(map_text, map_cand["url"])
+                        discovery_report["source_maps"].append(
+                            {
+                                "url": map_cand["url"],
+                                "js_url": js_url,
+                                "sources_count": len(sm_parsed.get("sources") or []),
+                                "routes_count": len(sm_parsed.get("routes") or []),
+                            }
+                        )
+                        for route_url in sm_parsed.get("routes") or []:
+                            route_urls.append(route_url)
+                except Exception as exc:
+                    warnings.append(f"source map fetch failed for {map_cand.get('url')}: {str(exc)[:100]}")
+        else:
+            route_urls = extract_paths_from_text(text, js_url)
+        for path_url in route_urls:
+            admitted_cand = None
+            if use_discovery_v7:
+                admitted_cand = admit_discovery_candidate(
+                    {"url": path_url, "source": "js_route", "method": "GET"}, source="js_route"
+                )
+                if not admitted_cand:
+                    continue
+                path_url = str(admitted_cand.get("url") or path_url)
             ep = store.ensure("GET", path_url, "javascript", priority=6)
             if ep is not None and ep.status is None:
                 unverified_candidates.append((ep.url, ep.id, ep.order))
             if len(store.items) >= max_endpoints:
                 break
+
+    if use_discovery_v7 and discovery_gate is not None and len(store.items) < max_endpoints:
+        # Sibling route candidates derived from already-observed mapped paths.
+        observed_paths = [ep.url for ep in store.items if ep.path and ep.path != "/"]
+        for sib in sibling_route_candidates(observed_paths, origin, limit=24):
+            if len(store.items) >= max_endpoints:
+                break
+            admitted = admit_discovery_candidate(sib, source="sibling")
+            if not admitted:
+                continue
+            sib_url = str(admitted.get("url") or "")
+            if not sib_url or any(_clean_url(item.url) == sib_url for item in store.items):
+                continue
+            ep = store.ensure("GET", sib_url, "sibling", priority=3)
+            if ep is not None and ep.status is None:
+                unverified_candidates.append((ep.url, ep.id, ep.order))
 
     # Verify a bounded set of GET candidates discovered from JS/sitemaps/specs.
     probed_ids: set = set()
@@ -2102,6 +3041,37 @@ def map_target_surface(
     )
     endpoints_public = store.serialize()
     relationships = build_relationships(endpoints_public)
+    if use_discovery_v7:
+        observed_for_diff = list(endpoints_public) + [
+            {"method": "GET", "url": u} for u in visited_pages
+        ]
+        discovery_report["openapi_diff"] = compare_openapi_observed(spec_endpoints, observed_for_diff)
+        state_inputs = list(seed_template.get("state_changes") or []) + [
+            ep for ep in endpoints_public if str(ep.get("method") or "GET").upper() in _STATE_CHANGE_METHODS
+        ]
+        raw_remaps = plan_state_change_remap(state_inputs, origin, limit=20)
+        if discovery_gate is not None:
+            gated_remaps = []
+            for remap in raw_remaps:
+                admitted_remap = admit_discovery_candidate(remap, source="state-change-remap")
+                if admitted_remap:
+                    gated_remaps.append(admitted_remap)
+            discovery_report["state_change_remaps"] = gated_remaps
+        else:
+            discovery_report["state_change_remaps"] = raw_remaps
+        if discovery_gate is not None:
+            discovery_report["gate"] = discovery_gate.summary()
+        discovery_report["summary"] = {
+            "js_routes": len(discovery_report.get("js_routes") or []),
+            "source_maps": len(discovery_report.get("source_maps") or []),
+            "sibling_routes": len(discovery_report.get("sibling_routes") or []),
+            "response_metadata": len(discovery_report.get("response_metadata") or []),
+            "openapi_documented_only": (discovery_report.get("openapi_diff") or {}).get("summary", {}).get("documented_only", 0),
+            "openapi_undocumented_observed": (discovery_report.get("openapi_diff") or {}).get("summary", {}).get("undocumented_observed", 0),
+            "state_change_remaps": len(discovery_report.get("state_change_remaps") or []),
+            "gate_admitted": (discovery_gate.summary().get("admitted") if discovery_gate else 0),
+            "gate_rejected": (discovery_gate.summary().get("rejected") if discovery_gate else 0),
+        }
 
     # Explicit inventories: URLs, URL parameters, parameters and custom headers.
     url_index: Dict[str, Dict[str, Any]] = {}
@@ -2219,6 +3189,82 @@ def map_target_surface(
         header_inventory.values(),
         key=lambda h: (str(h.get("direction") or ""), str(h.get("name") or "").lower()),
     )
+    testability_audit: Dict[str, Any] = {"enabled": use_testability_v7}
+    if use_testability_v7:
+        t_ledger = TestabilityLedger()
+        scope_allowed = list(scope_origins or [origin])
+        auth_available = any(
+            str(k).lower() in ("authorization", "cookie") for k in headers.keys()
+        ) or bool(seed_template.get("auth_available"))
+        t_context = {
+            "auth_available": auth_available,
+            "phase": str(seed_template.get("phase") or ""),
+            "require_reachable": bool(seed_template.get("require_reachable")),
+        }
+        t_budget = {"max": request_budget, "used": 0} if request_budget is not None else None
+        if t_budget is not None:
+            t_budget["remaining"] = max(0, int(request_budget))
+        for ep in endpoints_public:
+            ep_dec = decide_testability(
+                {
+                    "url": ep.get("url"),
+                    "method": ep.get("method"),
+                    "path": ep.get("path"),
+                    "source": (ep.get("sources") or [""])[0],
+                    "status": ep.get("status"),
+                    "risk_score": ep.get("risk_score"),
+                },
+                scope_origins=scope_allowed,
+                budget=None,
+                context=t_context,
+            )
+            ep["testability"] = ep_dec.decision
+            t_ledger.record(ep_dec, candidate={"type": "endpoint", "id": ep.get("id"), "url": ep.get("url"), "method": ep.get("method")})
+        accepted_targets: List[Dict[str, Any]] = []
+        skipped_targets: List[Dict[str, Any]] = []
+        deferred_targets: List[Dict[str, Any]] = []
+        for t in targets:
+            t_cand = {
+                "url": t.get("url"),
+                "method": t.get("method"),
+                "source": t.get("source"),
+                "status": t.get("status"),
+                "risk_score": t.get("risk_score"),
+                "low_priority": int(t.get("risk_score") or 0) < 10 and str(t.get("source") or "") in ("sibling", "sourcemap", "javascript"),
+            }
+            t_dec = decide_testability(
+                t_cand,
+                scope_origins=scope_allowed,
+                budget=t_budget,
+                context=t_context,
+            )
+            audit_payload = dict(t_cand)
+            audit_payload["type"] = "target"
+            audit_payload["id"] = t.get("id")
+            audit_payload["param"] = t.get("param")
+            t_ledger.record(t_dec, candidate=audit_payload)
+            if t_dec.decision == TEST:
+                _consume_budget(t_budget)
+                t["testability"] = TEST
+                accepted_targets.append(t)
+            elif t_dec.decision == DEFER:
+                t["testability"] = DEFER
+                t["testability_rationale"] = t_dec.rationale
+                deferred_targets.append(t)
+            else:
+                t["testability"] = SKIP
+                t["testability_rationale"] = t_dec.rationale
+                skipped_targets.append(t)
+        targets = accepted_targets
+        testability_audit.update(
+            {
+                "summary": t_ledger.summary(),
+                "decisions": t_ledger.decisions,
+                "skipped_targets": skipped_targets[:100],
+                "deferred_targets": deferred_targets[:100],
+                "accepted_targets": len(accepted_targets),
+            }
+        )
     by_location: Dict[str, int] = {}
     by_source: Dict[str, int] = {}
     tag_counts: Dict[str, int] = {}
@@ -2283,6 +3329,8 @@ def map_target_surface(
             "notes": "bounded risk/dependency-guided probes; no exhaustive Cartesian combinations",
         },
         "summary": summary,
+        **({"testability": testability_audit} if use_testability_v7 else {}),
+        **({"discovery": discovery_report} if use_discovery_v7 else {}),
         "warnings": warnings[:12],
         "errors": errors,
     }

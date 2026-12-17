@@ -39,6 +39,7 @@ from urllib.parse import quote, unquote, unquote_plus, urljoin, urlparse
 import requests
 
 import zipia_egress
+import zipia_v7
 from zipia_auth import (
     Identity,
     authenticate,
@@ -74,8 +75,13 @@ from zipia_frameworks import (
 )
 from zipia_wordlists import collect_wordlists, find_seclists_dir
 from zipia_mapping import (
+    DEFER as TESTABILITY_DEFER,
+    SKIP as TESTABILITY_SKIP,
+    TEST as TESTABILITY_TEST,
+    TestabilityLedger,
     analyze_html_page,
     build_mapped_targets,
+    decide_testability,
     extract_paths_from_text,
     map_target_surface,
     parse_openapi_document,
@@ -85,6 +91,9 @@ from zipia_discovery import (
     NOVELTY_HIGH_THRESHOLD,
     POLYGLOT_CANARY,
     SIGNAL_ADJACENCY,
+    AdaptiveExplorationScheduler,
+    ChainScheduler,
+    CoverageLedger,
     NoveltyScorer,
     TIME_BASED_RE,
     annotate_payloads,
@@ -108,12 +117,13 @@ from zipia_discovery import (
     race_oracle,
     save_state_graph,
     second_order_oracle,
+    select_exploration_phase,
     signal_adjacency,
     start_graph_server,
     synthetic_novel_payloads,
     timing_oracle,
 )
-from agent import FindingsStore, Retester, TaskConfig, TaskRunner
+from agent import ExplorationGraph, FindingsStore, Retester, TaskConfig, TaskRunner
 from agent.primitives import (
     active_header_injection_tests,
     cookie_jwt_tests,
@@ -126,6 +136,7 @@ from agent.workflow import (
     TARGETED_VARIANTS,
     TestLedger,
     baseline_summary as workflow_baseline_summary,
+    error_signatures as workflow_error_signatures,
     injection_point_key,
     is_deterministic_500,
     judge_response as workflow_judge_response,
@@ -223,15 +234,13 @@ _CRED_KEY_PATTERN = (
     r"|[A-Z][A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY))"
 )
 CREDENTIAL_JSON_RE = re.compile(
-    r'"(?P<key>apiKey|api_key|apikey|client_secret|clientSecret|aws_secret_access_key'
-    r'|aws_access_key_id|db_password|database_password|password|passwd|secret|secret_key'
-    r'|private_key|encryption_key|mail_password|smtp_password)"\s*:\s*"(?P<val>[^"\r\n]{4,})"',
+    r'"(?P<key>(?:[A-Za-z0-9_-]*)(?:password|passwd|secret|token|api[_-]?key|apikey|credential|private_key|encryption_key))"'
+    r'\s*:\s*"(?P<val>[^"\r\n]{6,})"',
     re.I,
 )
 CREDENTIAL_JSON_REDACT_RE = re.compile(
-    r'("(?P<key>apiKey|api_key|apikey|client_secret|clientSecret|aws_secret_access_key'
-    r'|aws_access_key_id|db_password|database_password|password|passwd|secret|secret_key'
-    r'|private_key|encryption_key|mail_password|smtp_password)"\s*:\s*")[^"\r\n]*(")',
+    r'("(?P<key>(?:[A-Za-z0-9_-]*)(?:password|passwd|secret|token|api[_-]?key|apikey|credential|private_key|encryption_key))"'
+    r'\s*:\s*")[^"\r\n]*(")',
     re.I,
 )
 CREDENTIAL_ENV_RE = re.compile(
@@ -244,7 +253,8 @@ CREDENTIAL_ENV_REDACT_RE = re.compile(
 )
 CREDENTIAL_PLACEHOLDER_RE = re.compile(
     r"^(?:\*+|x{3,}|<[^>]*>|\$\{[^}]*\}|%?\(?[^)]*\)?s|null|none|true|false|undefined|"
-    r"redacted|todo|changeme|change_me|change-me|example|placeholder|your[_-]?[a-z0-9_-]*)$",
+    r"redacted|todo|changeme|change_me|change-me|example|placeholder|your[_-]?[a-z0-9_-]*|"
+    r"abc123|123456|password|passwd|secret|token|dummy|sample|testing?)$",
     re.I,
 )
 DETERMINISTIC_CONTENT_SIGNALS = {
@@ -255,6 +265,8 @@ DETERMINISTIC_CONTENT_SIGNALS = {
     "possible_command_injection_uid",
     "possible_ssrf_metadata_response",
     "possible_unescaped_xss_reflection",
+    "verbose_error_disclosure",
+    "possible_auth_bypass",
 }
 BODY_CANARY_SIGNAL_PREFIXES = (
     "sql_error_signature:",
@@ -942,28 +954,40 @@ def redacted_snippet_around(body: str, marker: str, limit: int = 240) -> str:
 
 
 def detect_directory_listing_marker(body: str) -> Optional[str]:
-    """Detect an HTML directory index listing; ignore baseline-like SPA shells."""
+    """Detect an HTML directory index/listing page structurally.
+
+    Handles common server-rendered indexes ("Index of /path", "listing
+    directory /path") using title/heading + parent link + directory links
+    rather than requiring one vendor-specific literal string.
+    """
     if not body:
         return None
     low = body.lower()
-    if "index of /" not in low:
-        return None
-    title_m = re.search(r"<title[^>]*>\s*(index of\s*/[^<]*)</title>", body, re.I)
-    h1_m = re.search(r"<h1[^>]*>\s*(index of\s*/[^<]*)</h1>", body, re.I)
-    dir_links = re.findall(r'<a\s+[^>]*href\s*=\s*["\']([^"\']*/)["\']', low)
-    has_parent = bool(
-        re.search(r'href\s*=\s*["\'](?:\.\./|/)["\']|parent directory|\[to parent directory\]', low)
+    title_m = re.search(
+        r"<title[^>]*>\s*((?:index of|listing directory|directory listing|directory index)\s*[^<]*)</title>",
+        body,
+        re.I,
     )
-    listing_markers = bool(re.search(r"<(?:pre|hr)\b", low))
+    h1_m = re.search(
+        r"<h[12][^>]*>\s*((?:index of|listing directory|directory listing|directory index)\s*[^<]*)</h[12]>",
+        body,
+        re.I,
+    )
+    dir_links = re.findall(r'<a\s+[^>]*href\s*=\s*["\']([^"\']+/)["\']', low)
+    has_parent = bool(
+        re.search(r'href\s*=\s*["\'](?:\.\./|\.\.|[^"\']*/\.\./|/)["\']|parent directory|\[to parent directory\]|~ /', low)
+    )
+    listing_markers = bool(re.search(r"<(?:pre|hr|table|ul)\b", low))
     spa_shell = bool(
         re.search(r"<div[^>]+id\s*=\s*[\"'](?:root|app)[\"']|__next_data__|ng-app", low)
     )
     if spa_shell and not (has_parent and listing_markers and dir_links):
         return None
-    if (title_m or h1_m) and (not spa_shell or dir_links or has_parent or listing_markers):
-        return (title_m or h1_m).group(1).strip()[:120]
-    if has_parent and dir_links:
-        return "Index of /"
+    if title_m or h1_m:
+        if "index of" in low or dir_links or has_parent or listing_markers:
+            return (title_m or h1_m).group(1).strip()[:120]
+    if has_parent and len(dir_links) >= 2 and listing_markers:
+        return "Directory listing"
     return None
 
 
@@ -1113,17 +1137,32 @@ def probe_baseline(
     timeout: int,
     verify_tls: bool,
 ) -> Dict[str, Any]:
+    baseline_payload = "__zipia_baseline__"
+    # A bare-body template (data == FUZZ) needs a syntactically valid baseline
+    # body, otherwise the baseline is an invalid JSON/form request and every
+    # benign payload looks like a status/shape change.
+    if tmpl.data is not None and str(tmpl.data).strip() == str(tmpl.keyword):
+        ctype = ""
+        for hk, hv in tmpl.headers:
+            if hk.lower() == "content-type":
+                ctype = str(hv).lower()
+        if "json" in ctype:
+            baseline_payload = "{}"
+        elif "x-www-form-urlencoded" in ctype:
+            baseline_payload = "q=test"
+        else:
+            baseline_payload = "zipia-baseline"
     t_probe = time.perf_counter()
     res = perform_request(
         tmpl,
         identity,
         base_cookie,
-        "__zipia_baseline__",
+        baseline_payload,
         timeout=timeout,
         verify_tls=verify_tls,
     )
     probe_ms = round((time.perf_counter() - t_probe) * 1000.0, 2)
-    norm = canonicalize_body(res["body"], ["__zipia_baseline__"])
+    norm = canonicalize_body(res["body"], [baseline_payload])
     headers = res.get("headers") or {}
     observations: List[str] = []
     if headers:
@@ -1164,6 +1203,7 @@ def probe_baseline(
             if k in headers
         },
         "observations": observations,
+        "_baseline_payload": baseline_payload,
         "error": res.get("error", ""),
     }
 
@@ -2781,6 +2821,20 @@ def normalize_finding(raw: Any) -> Optional[Dict[str, Any]]:
             "probe_payload": str(oe.get("probe_payload") or "")[:500],
             "raw_snippet": str(oe.get("raw_snippet") or "")[:1200],
         }
+    for extra_key in (
+        "evidence_refs", "traffic", "evidence_entries", "promotion_tier",
+        "reproduction_history", "corroboration", "baseline_drift",
+        "baseline_drift_reasons", "verified", "poe", "reproduce",
+        "reproduce_markers", "technique", "signal_family",
+    ):
+        if extra_key in raw and raw.get(extra_key) is not None:
+            out[extra_key] = copy.deepcopy(raw.get(extra_key))
+    if _evidence_v7_on():
+        if isinstance(raw.get("data"), dict):
+            out["data"] = copy.deepcopy(raw["data"])
+        out.setdefault("root_cause_key", root_cause_key(raw))
+        if raw.get("promotion_tier"):
+            out["promotion_tier"] = str(raw.get("promotion_tier"))
     return out
 
 
@@ -2891,10 +2945,721 @@ def _finding_endpoint_key(f: Dict[str, Any]) -> str:
     return ""
 
 
+# ---------------------------------------------------------------------------
+# v7 #6: Evidence & outcome intelligence
+# ---------------------------------------------------------------------------
+PROMOTION_TIERS = ("rejected", "lead", "needs_revalidation", "observed", "corroborated", "confirmed")
+CONFIRMED_PROMOTION_TIERS = ("observed", "corroborated", "confirmed")
+_POSITIVE_OUTCOMES = {
+    "confirmed", "reproduced", "verified", "still_reproducible", "success",
+    "true_positive", "reproducible", "observed",
+}
+_NEGATIVE_OUTCOMES = {
+    "failed", "false_positive", "fixed", "cannot_confirm", "no_signal",
+    "not_reproducible", "rejected", "baseline_drift", "timeout",
+}
+
+
+def _evidence_v7_on() -> bool:
+    try:
+        return bool(zipia_v7.v7_enabled("evidence"))
+    except Exception:
+        return False
+
+
+def _utc_iso_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def finding_bound_evidence(finding: Any) -> List[Dict[str, Any]]:
+    """Return bound request/response evidence entries attached to a finding."""
+    if not isinstance(finding, dict):
+        return []
+    raw_lists: List[Any] = []
+    for key in ("evidence_refs", "traffic", "evidence_entries", "traffic_log"):
+        val = finding.get(key)
+        if isinstance(val, list):
+            raw_lists.extend(val)
+    if isinstance(finding.get("evidence"), list):
+        raw_lists.extend(finding.get("evidence"))
+    if isinstance(finding.get("request"), dict) and isinstance(finding.get("response"), dict):
+        raw_lists.append({"request": finding.get("request"), "response": finding.get("response")})
+    entries: List[Dict[str, Any]] = []
+    for entry in raw_lists:
+        if not isinstance(entry, dict):
+            continue
+        req = entry.get("request") if isinstance(entry.get("request"), dict) else None
+        resp = entry.get("response") if isinstance(entry.get("response"), dict) else None
+        if req is None or resp is None:
+            if isinstance(entry.get("source"), str) and entry.get("source") == "observed_hit" and resp:
+                req = req or {}
+            else:
+                continue
+        if entry.get("verified") is False:
+            continue
+        url = str((req or {}).get("url") or (req or {}).get("path") or "")
+        method = str((req or {}).get("method") or "").upper()
+        status = (resp or {}).get("status")
+        try:
+            status_i = int(status or 0)
+        except Exception:
+            status_i = 0
+        body = str((resp or {}).get("body") or (resp or {}).get("body_snippet") or (resp or {}).get("snippet") or "")
+        length = (resp or {}).get("length")
+        # Bound proof must identify the request and carry an observed response.
+        if not url and not method:
+            continue
+        if status_i <= 0 and not body and length in (None, 0):
+            continue
+        if str((resp or {}).get("error") or "").strip():
+            continue
+        entries.append(
+            {
+                "request": req or {},
+                "response": resp or {},
+                "purpose": entry.get("purpose") or "proof",
+                "verified": entry.get("verified", True),
+                "payload": entry.get("payload") or finding.get("payload") or "",
+                "source": entry.get("source") or "finding",
+            }
+        )
+    return entries
+
+
+def _hit_to_evidence_entry(hit: Dict[str, Any], finding: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not isinstance(hit, dict):
+        return None
+    status = hit.get("status")
+    body = str(hit.get("body_snippet") or hit.get("body") or "")
+    if not status and not body:
+        return None
+    url = str(hit.get("url") or hit.get("endpoint") or hit.get("target_label") or finding.get("url") or "")
+    method = str(hit.get("target_method") or hit.get("method") or "GET").upper()
+    if not url:
+        return None
+    return {
+        "request": {"method": method, "url": url, "headers": {}, "body": hit.get("request_body")},
+        "response": {
+            "status": status,
+            "length": hit.get("length"),
+            "body": body,
+            "content_type": hit.get("content_type") or "",
+        },
+        "purpose": "observed_hit",
+        "verified": True,
+        "payload": hit.get("payload") or finding.get("payload") or "",
+        "source": "observed_hit",
+        "signals": list(hit.get("signals") or []),
+    }
+
+
+def _match_observed_hit(finding: Dict[str, Any], observed_hits: Optional[Iterable[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
+    if not observed_hits or not isinstance(finding, dict):
+        return None
+    fp = str(finding.get("payload") or "")
+    candidates = [h for h in (observed_hits or []) if isinstance(h, dict)]
+    if fp:
+        for h in candidates:
+            if str(h.get("payload") or "") == fp:
+                return h
+    title_ep = _finding_endpoint_key(finding)
+    for h in candidates:
+        if title_ep and _finding_endpoint_key({"payload": h.get("url") or h.get("endpoint") or "", "title": h.get("target_label") or "", "evidence": ""}).startswith(title_ep[:40]):
+            if h.get("signals"):
+                return h
+    return None
+
+
+def independent_corroboration(
+    finding: Dict[str, Any],
+    observed_hits: Optional[Iterable[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Count independent reproductions/payloads supporting a finding."""
+    entries = finding_bound_evidence(finding)
+    for hit in observed_hits or []:
+        if not isinstance(hit, dict):
+            continue
+        if str(hit.get("payload") or "") == str(finding.get("payload") or "") and finding.get("payload"):
+            entry = _hit_to_evidence_entry(hit, finding)
+            if entry:
+                entries.append(entry)
+    payloads: set = set()
+    response_sigs: set = set()
+    evidence_sigs: set = set()
+    for e in entries:
+        p = str(e.get("payload") or "")
+        if p:
+            payloads.add(p)
+        req = e.get("request") or {}
+        resp = e.get("response") or {}
+        body = str(resp.get("body") or resp.get("body_snippet") or "")
+        body_hash = hashlib.sha256(body.encode("utf-8", "replace")).hexdigest()[:16] if body else ""
+        sig = (str(req.get("url") or ""), str(req.get("body") or "")[:100], resp.get("status"), body_hash or resp.get("length"))
+        response_sigs.add(sig)
+        evidence_sigs.add((p, sig))
+    for occ in finding.get("occurrences") or []:
+        if isinstance(occ, dict) and occ.get("payload"):
+            payloads.add(str(occ.get("payload")))
+    distinct = max(len(payloads), len(response_sigs), len(evidence_sigs))
+    signals = []
+    data = finding.get("data") if isinstance(finding.get("data"), dict) else {}
+    signals.extend(data.get("signals") or finding.get("signals") or [])
+    for e in entries:
+        if isinstance(e.get("signals"), (list, tuple)):
+            signals.extend(e.get("signals") or [])
+    strong = any(
+        any(hint in str(s).lower() for hint in ("canary", "math_eval", "command_injection", "uid", "private_key", "sql_error", "lfi_file_content"))
+        for s in signals
+    )
+    return {
+        "corroborated": distinct >= 2,
+        "independent_count": distinct,
+        "distinct_payloads": sorted(payloads)[:8],
+        "distinct_responses": len(response_sigs),
+        "strong_deterministic_signal": bool(strong),
+        "evidence_entries": len(entries),
+    }
+
+
+def evaluate_evidence(
+    finding: Dict[str, Any],
+    *,
+    observed_hit: Optional[Dict[str, Any]] = None,
+    observed_hits: Optional[Iterable[Dict[str, Any]]] = None,
+    baseline: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Deterministic evidence evaluation: unsupported evidence is never confirmed."""
+    f = finding if isinstance(finding, dict) else {}
+    entries = finding_bound_evidence(f)
+    if observed_hit is not None:
+        hit_entry = _hit_to_evidence_entry(observed_hit, f)
+        if hit_entry:
+            entries.append(hit_entry)
+    elif observed_hits is not None:
+        matched = _match_observed_hit(f, observed_hits)
+        if matched:
+            hit_entry = _hit_to_evidence_entry(matched, f)
+            if hit_entry:
+                entries.append(hit_entry)
+    reasons: List[str] = []
+    if not entries:
+        result = {
+            "supported": False,
+            "confirmed": False,
+            "promotion_tier": "lead",
+            "reasons": ["missing_bound_request_response_evidence"],
+            "evidence_count": 0,
+            "independent_count": 0,
+            "confidence": min(0.5, float(f.get("confidence") or 0.5)),
+            "deterministic": bool(f.get("deterministic")),
+        }
+        return result
+    if f.get("baseline_drift") or (isinstance(baseline, dict) and baseline.get("drift")):
+        reasons.append("baseline_drift_requires_revalidation")
+        drift = True
+    else:
+        drift = False
+    corr = independent_corroboration(f, observed_hits=observed_hits)
+    # Add observed_hit into corroboration count implicitly and include its
+    # deterministic signal markers in the strong-evidence check.
+    if observed_hit is not None:
+        corr["evidence_entries"] = max(1, int(corr.get("evidence_entries") or 0))
+        hit_signals = list(observed_hit.get("signals") or [])
+        if any(
+            any(hint in str(s).lower() for hint in ("canary", "math_eval", "command_injection", "uid", "private_key", "sql_error", "lfi_file_content"))
+            for s in hit_signals
+        ):
+            corr["strong_deterministic_signal"] = True
+    deterministic = bool(f.get("deterministic"))
+    strong = bool(corr.get("strong_deterministic_signal"))
+    try:
+        base_conf = float(f.get("confidence", 0.5))
+    except Exception:
+        base_conf = 0.5
+    if drift:
+        tier = "needs_revalidation"
+        confirmed = False
+        reasons.append("baseline_drift")
+        confidence = min(base_conf, 0.45)
+    else:
+        if strong:
+            tier = "confirmed"
+        elif corr.get("independent_count", 0) >= 2:
+            tier = "confirmed" if (deterministic or base_conf >= 0.75 or strong) else "corroborated"
+        elif deterministic:
+            tier = "observed"
+        else:
+            tier = "observed"
+        confirmed = tier in CONFIRMED_PROMOTION_TIERS
+        if not confirmed:
+            reasons.append("insufficient_support")
+        confidence = base_conf
+        if deterministic:
+            confidence += 0.08
+        if corr.get("corroborated"):
+            confidence += 0.07
+        if not confirmed:
+            confidence = min(confidence, 0.49)
+        confidence = round(max(0.0, min(0.99, confidence)), 3)
+    if corr.get("independent_count", 0) >= 2:
+        reasons.append("independent_corroboration")
+    if len(entries) > 1:
+        reasons.append("multiple_evidence_entries")
+    return {
+        "supported": True,
+        "confirmed": confirmed,
+        "promotion_tier": tier,
+        "reasons": reasons,
+        "evidence_count": len(entries),
+        "independent_count": int(corr.get("independent_count") or 0),
+        "corroboration": corr,
+        "confidence": confidence,
+        "deterministic": deterministic,
+    }
+
+
+def assign_promotion_tier(
+    finding: Dict[str, Any],
+    evaluation: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Apply confidence + promotion tier from deterministic evidence evaluation."""
+    out = copy.deepcopy(finding) if isinstance(finding, dict) else {}
+    ev = evaluation if isinstance(evaluation, dict) else evaluate_evidence(out)
+    out["promotion_tier"] = ev.get("promotion_tier") or "lead"
+    out["promotion_tier_rank"] = PROMOTION_TIERS.index(out["promotion_tier"]) if out["promotion_tier"] in PROMOTION_TIERS else 0
+    out["confidence"] = ev.get("confidence", out.get("confidence", 0.5))
+    out["evidence_evaluation"] = {
+        "supported": bool(ev.get("supported")),
+        "confirmed": bool(ev.get("confirmed")),
+        "reasons": list(ev.get("reasons") or []),
+        "evidence_count": int(ev.get("evidence_count") or 0),
+        "independent_count": int(ev.get("independent_count") or 0),
+    }
+    if ev.get("confirmed"):
+        out["verified"] = True
+    elif out.get("promotion_tier") in ("lead", "needs_revalidation"):
+        out["verified"] = False
+        if not out.get("lead_reason"):
+            out["lead_reason"] = "; ".join(ev.get("reasons") or ["unsupported_evidence"])[:160]
+    if isinstance(ev.get("corroboration"), dict):
+        out["corroboration"] = ev["corroboration"]
+    return out
+
+
+def baseline_drift_check(
+    saved_baseline: Optional[Dict[str, Any]],
+    current_baseline: Optional[Dict[str, Any]],
+    *,
+    length_tolerance: float = 0.25,
+) -> Dict[str, Any]:
+    """Deterministic baseline-drift comparison between two baseline samples."""
+    saved = saved_baseline if isinstance(saved_baseline, dict) else {}
+    cur = current_baseline if isinstance(current_baseline, dict) else {}
+    if not saved or not cur:
+        return {"drift": False, "reasons": [], "saved": saved, "current": cur}
+    reasons: List[str] = []
+    s_status, c_status = saved.get("status"), cur.get("status")
+    if s_status is not None and c_status is not None and s_status != c_status:
+        reasons.append("status_changed")
+    s_norm, c_norm = str(saved.get("norm_hash") or ""), str(cur.get("norm_hash") or "")
+    if s_norm and c_norm and s_norm != c_norm:
+        reasons.append("norm_hash_changed")
+    s_shape, c_shape = str(saved.get("shape_signature") or ""), str(cur.get("shape_signature") or "")
+    if s_shape and c_shape and s_shape != c_shape:
+        reasons.append("shape_signature_changed")
+    s_len, c_len = saved.get("length"), cur.get("length")
+    if s_len is not None and c_len is not None:
+        try:
+            s_i, c_i = int(s_len), int(c_len)
+            threshold = max(48.0, abs(s_i) * float(length_tolerance))
+            if abs(c_i - s_i) > threshold and not (s_norm and c_norm and s_norm == c_norm):
+                reasons.append(f"length_shift:{s_i}->{c_i}")
+        except Exception:
+            pass
+    return {
+        "drift": bool(reasons),
+        "reasons": reasons,
+        "saved": {k: saved.get(k) for k in ("status", "length", "norm_hash", "shape_signature") if k in saved},
+        "current": {k: cur.get(k) for k in ("status", "length", "norm_hash", "shape_signature") if k in cur},
+        "length_tolerance": length_tolerance,
+    }
+
+
+class BaselineTracker:
+    """Keeps an initial baseline and reports drift on later baseline snapshots."""
+
+    def __init__(self, baseline: Optional[Dict[str, Any]] = None, *, length_tolerance: float = 0.25) -> None:
+        self.initial = copy.deepcopy(baseline) if isinstance(baseline, dict) else {}
+        self.current = copy.deepcopy(self.initial)
+        self.length_tolerance = length_tolerance
+        self.history: List[Dict[str, Any]] = []
+
+    def update(self, baseline: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        current = baseline if isinstance(baseline, dict) else {}
+        drift = baseline_drift_check(self.current or self.initial, current, length_tolerance=self.length_tolerance)
+        self.history.append({"at": _utc_iso_now(), "drift": drift})
+        self.current = copy.deepcopy(current)
+        return drift
+
+
+def enforce_baseline_drift_protection(
+    findings: List[Dict[str, Any]],
+    leads: List[Dict[str, Any]],
+    previous_baseline: Optional[Dict[str, Any]],
+    current_baseline: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Demote findings to leads when the baseline drifted (needs revalidation)."""
+    drift = baseline_drift_check(previous_baseline, current_baseline)
+    demoted: List[Dict[str, Any]] = []
+    if drift.get("drift"):
+        kept: List[Dict[str, Any]] = []
+        for f in findings or []:
+            if not isinstance(f, dict):
+                continue
+            item = copy.deepcopy(f)
+            item["baseline_drift"] = True
+            item["baseline_drift_reasons"] = list(drift.get("reasons") or [])
+            item["promotion_tier"] = "needs_revalidation"
+            item["verified"] = False
+            item.setdefault("lead_reason", "baseline_drift: " + ",".join(drift.get("reasons") or []))
+            record_reproduction(item, "baseline_drift", note="baseline drifted; finding demoted for revalidation")
+            leads.append(item)
+            demoted.append(item)
+        findings[:] = kept
+    return {"drift": drift, "demoted_count": len(demoted), "demoted": demoted}
+
+
+def reproduction_history(finding: Dict[str, Any]) -> List[Dict[str, Any]]:
+    if not isinstance(finding, dict):
+        return []
+    hist = finding.get("reproduction_history")
+    return list(hist) if isinstance(hist, list) else []
+
+
+def record_reproduction(
+    finding: Dict[str, Any],
+    outcome: str,
+    *,
+    status: Any = None,
+    note: str = "",
+    evidence: Optional[Any] = None,
+    confidence: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Append a bounded reproduction-history record to a finding."""
+    if not isinstance(finding, dict):
+        return {}
+    norm_outcome = str(outcome or "unknown").strip().lower().replace("-", "_").replace(" ", "_")
+    entry: Dict[str, Any] = {
+        "at": _utc_iso_now(),
+        "outcome": norm_outcome,
+        "status": status,
+        "note": str(note or "")[:240],
+    }
+    if confidence is not None:
+        try:
+            entry["confidence"] = round(float(confidence), 3)
+        except Exception:
+            pass
+    if evidence is not None:
+        try:
+            entry["evidence_hash"] = hashlib.sha256(
+                json.dumps(evidence, sort_keys=True, default=str).encode("utf-8", "replace")
+            ).hexdigest()[:16]
+        except Exception:
+            entry["evidence_hash"] = ""
+    hist = list(finding.get("reproduction_history") or [])
+    hist.append(entry)
+    finding["reproduction_history"] = hist[-20:]
+    finding["reproduction_count"] = len(finding["reproduction_history"])
+    finding["last_reproduction"] = entry
+    if norm_outcome in _POSITIVE_OUTCOMES:
+        finding["last_reproduced_at"] = entry["at"]
+        finding["reproduction_status"] = "reproduced"
+    elif norm_outcome in _NEGATIVE_OUTCOMES:
+        finding["last_failed_reproduction_at"] = entry["at"]
+        finding["reproduction_status"] = "not_reproduced"
+    return entry
+
+
+def root_cause_key(finding: Dict[str, Any]) -> str:
+    """Deterministic root-cause identity for dedupe (family + endpoint + param)."""
+    if not isinstance(finding, dict):
+        return ""
+    fam = finding_family(finding)
+    ep = _finding_endpoint_key(finding)
+    if ep:
+        ep = re.sub(r"/\d+(?=/|$|\?)", "/{id}", ep)
+        ep = re.sub(r"/[0-9a-f]{8}-[0-9a-f-]{27,}(?=/|$|\?)", "/{id}", ep, flags=re.I)
+        ep = ep.split("?", 1)[0].rstrip("/") or "/"
+    data = finding.get("data") if isinstance(finding.get("data"), dict) else {}
+    param = str(data.get("param") or finding.get("param") or "")
+    if not param:
+        payload = str(finding.get("payload") or "")
+        m = re.search(r"[?&]([A-Za-z_][A-Za-z0-9_.-]{0,39})=", payload)
+        if m:
+            param = m.group(1)
+    parts = [fam]
+    if ep:
+        parts.append(ep.lower())
+    if param:
+        parts.append(param.lower())
+    return "|".join(parts)
+
+
+def apply_evidence_intelligence(
+    findings: List[Dict[str, Any]],
+    leads: Optional[List[Dict[str, Any]]] = None,
+    *,
+    observed_hits: Optional[Iterable[Dict[str, Any]]] = None,
+    baseline: Optional[Dict[str, Any]] = None,
+    baseline_current: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Evaluate all findings deterministically; demote unsupported to leads."""
+    lead_list = leads if isinstance(leads, list) else []
+    hits = list(observed_hits or [])
+    drift = None
+    if baseline is not None and baseline_current is not None:
+        drift = baseline_drift_check(baseline, baseline_current)
+    confirmed: List[Dict[str, Any]] = []
+    decisions: List[Dict[str, Any]] = []
+    for raw in findings or []:
+        if not isinstance(raw, dict):
+            continue
+        f = copy.deepcopy(raw)
+        matched = _match_observed_hit(f, hits)
+        ev = evaluate_evidence(f, observed_hit=matched, baseline=drift)
+        tiered = assign_promotion_tier(f, ev)
+        tiered.setdefault("root_cause_key", root_cause_key(tiered))
+        if ev.get("confirmed"):
+            if not reproduction_history(tiered):
+                record_reproduction(
+                    tiered,
+                    "confirmed" if ev.get("promotion_tier") in ("confirmed", "corroborated") else "reproduced",
+                    status=(matched or {}).get("status"),
+                    note=f"evidence tier={ev.get('promotion_tier')}",
+                    evidence=(matched or {}).get("signals"),
+                )
+            confirmed.append(tiered)
+        else:
+            lead_item = tiered
+            lead_item["promotion_tier"] = ev.get("promotion_tier") or "lead"
+            if not lead_item.get("lead_reason"):
+                lead_item["lead_reason"] = "; ".join(ev.get("reasons") or ["unsupported_evidence"])[:160]
+            lead_list.append(lead_item)
+        decisions.append(
+            {
+                "title": str(f.get("title") or "")[:120],
+                "category": f.get("category"),
+                "supported": bool(ev.get("supported")),
+                "confirmed": bool(ev.get("confirmed")),
+                "promotion_tier": ev.get("promotion_tier"),
+                "reasons": list(ev.get("reasons") or []),
+            }
+        )
+    result = {
+        "confirmed": confirmed,
+        "leads": lead_list,
+        "decisions": decisions,
+        "confirmed_count": len(confirmed),
+        "lead_count": len(lead_list),
+        "baseline_drift": drift,
+    }
+    if drift and drift.get("drift"):
+        enforce_baseline_drift_protection(confirmed, lead_list, baseline, baseline_current)
+        result["confirmed"] = confirmed
+        result["leads"] = lead_list
+        result["confirmed_count"] = len(confirmed)
+        result["lead_count"] = len(lead_list)
+        result["demoted_by_baseline_drift"] = True
+    return result
+
+
+class OutcomeFeedbackStore:
+    """Persistent outcome feedback that adjusts future candidate prioritization."""
+
+    def __init__(self, path: Optional[str] = None) -> None:
+        self.path = path
+        self.records: List[Dict[str, Any]] = []
+        if path and os.path.exists(path):
+            self.load()
+
+    @staticmethod
+    def _norm_outcome(outcome: Any) -> str:
+        return str(outcome or "unknown").strip().lower().replace("-", "_").replace(" ", "_")
+
+    def record(
+        self,
+        *,
+        category: str = "",
+        endpoint: str = "",
+        param: str = "",
+        technique: str = "",
+        outcome: str = "unknown",
+        weight: float = 1.0,
+        note: str = "",
+    ) -> Dict[str, Any]:
+        entry = {
+            "at": _utc_iso_now(),
+            "category": str(category or "").lower()[:80],
+            "endpoint": str(endpoint or "")[:240],
+            "param": str(param or "")[:120],
+            "technique": str(technique or "")[:120],
+            "outcome": self._norm_outcome(outcome),
+            "weight": round(float(weight or 1.0), 3),
+            "note": str(note or "")[:200],
+        }
+        self.records.append(entry)
+        if len(self.records) > 1000:
+            self.records = self.records[-1000:]
+        self.save()
+        return entry
+
+    def record_finding(self, finding: Dict[str, Any], outcome: str = "confirmed", weight: float = 1.0) -> Dict[str, Any]:
+        if not isinstance(finding, dict):
+            return {}
+        ep = _finding_endpoint_key(finding)
+        data = finding.get("data") if isinstance(finding.get("data"), dict) else {}
+        return self.record(
+            category=str(finding.get("category") or ""),
+            endpoint=ep,
+            param=str(data.get("param") or finding.get("param") or ""),
+            technique=str(finding.get("technique") or ""),
+            outcome=outcome,
+            weight=weight,
+        )
+
+    def _stats(self) -> Dict[str, Dict[str, Any]]:
+        stats: Dict[str, Dict[str, Any]] = {}
+        for rec in self.records:
+            outcome = rec.get("outcome") or ""
+            weight = float(rec.get("weight") or 1.0)
+            if outcome in _POSITIVE_OUTCOMES:
+                delta = 1.0 * weight
+            elif outcome in _NEGATIVE_OUTCOMES:
+                delta = -1.0 * weight
+            else:
+                delta = 0.0
+            keys = []
+            if rec.get("category"):
+                keys.append("cat:" + rec["category"])
+            if rec.get("param"):
+                keys.append("param:" + rec["param"].lower())
+            if rec.get("endpoint"):
+                keys.append("ep:" + rec["endpoint"].lower())
+            if rec.get("technique"):
+                keys.append("tech:" + rec["technique"].lower())
+            # Exemplar allow/deny tracking for fast contextual matching.
+            exemplar = str(rec.get("technique") or rec.get("category") or rec.get("param") or "")
+            for key in keys:
+                item = stats.setdefault(key, {"positive": 0.0, "negative": 0.0, "score": 0.0, "count": 0})
+                if delta > 0:
+                    item["positive"] += delta
+                elif delta < 0:
+                    item["negative"] += abs(delta)
+                item["score"] += delta
+                item["count"] += 1
+            if exemplar:
+                ex_key = "ex:" + exemplar.lower() + ":" + outcome
+                item = stats.setdefault(ex_key, {"positive": 0.0, "negative": 0.0, "score": 0.0, "count": 0})
+                if delta > 0:
+                    item["positive"] += delta
+                elif delta < 0:
+                    item["negative"] += abs(delta)
+                item["score"] += delta
+                item["count"] += 1
+        return {k: {**v, "score": round(v["score"], 3), "success_rate": round(v["positive"] / (v["positive"] + v["negative"]), 3) if (v["positive"] + v["negative"]) else 0.5} for k, v in stats.items()}
+
+    def summary(self, limit: int = 20) -> Dict[str, Any]:
+        stats = self._stats()
+        return {
+            "total": len(self.records),
+            "positive": sum(1 for r in self.records if r.get("outcome") in _POSITIVE_OUTCOMES),
+            "negative": sum(1 for r in self.records if r.get("outcome") in _NEGATIVE_OUTCOMES),
+            "stats": dict(list(stats.items())[:60]),
+            "recent": self.records[-max(1, int(limit or 20)):],
+        }
+
+    def priority_adjustment(self, candidate: Dict[str, Any]) -> float:
+        if not isinstance(candidate, dict):
+            return 0.0
+        stats = self._stats()
+        adj = 0.0
+        cat = str(candidate.get("category") or "").lower()
+        if cat and f"cat:{cat}" in stats:
+            adj += 3.0 * max(-1.5, min(1.5, stats[f"cat:{cat}"]["score"]))
+        param = str(candidate.get("param") or candidate.get("parameter") or "").lower()
+        if param and f"param:{param}" in stats:
+            adj += 2.0 * max(-1.5, min(1.5, stats[f"param:{param}"]["score"]))
+        for key in ("endpoint", "url", "path", "target"):
+            val = str(candidate.get(key) or "").lower()
+            if val and f"ep:{val}" in stats:
+                adj += 1.5 * max(-1.5, min(1.5, stats[f"ep:{val}"]["score"]))
+                break
+        tech = str(candidate.get("technique") or "").lower()
+        if tech and f"tech:{tech}" in stats:
+            adj += 1.0 * max(-1.0, min(1.0, stats[f"tech:{tech}"]["score"]))
+        return round(max(-8.0, min(8.0, adj)), 3)
+
+    def prioritize(self, candidates: Iterable[Any]) -> List[Any]:
+        items = list(candidates or [])
+        indexed = []
+        for idx, cand in enumerate(items):
+            try:
+                base = float((cand or {}).get("priority") or (cand or {}).get("risk_score") or 5) if isinstance(cand, dict) else 5.0
+            except Exception:
+                base = 5.0
+            adj = self.priority_adjustment(cand) if isinstance(cand, dict) else 0.0
+            indexed.append((-(base + adj), idx, cand))
+        indexed.sort(key=lambda x: (x[0], x[1]))
+        return [x[2] for x in indexed]
+
+    def context_summary(self, limit: int = 8) -> Dict[str, Any]:
+        s = self.summary(limit=limit)
+        return {"total_outcomes": s["total"], "positive": s["positive"], "negative": s["negative"], "recent": s["recent"][:limit]}
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"schema_version": 1, "kind": "zipia_outcome_feedback", "records": self.records}
+
+    def save(self) -> None:
+        if not self.path:
+            return
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+            tmp = f"{self.path}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.to_dict(), fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+    def load(self) -> None:
+        if not self.path or not os.path.exists(self.path):
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("records"), list):
+                self.records = list(data.get("records") or [])
+        except Exception:
+            return
+
+
 def _same_root_cause(old: Dict[str, Any], new: Dict[str, Any]) -> bool:
     fam = finding_family(new)
     if finding_family(old) != fam:
         return False
+    if _evidence_v7_on():
+        old_key = str(old.get("root_cause_key") or root_cause_key(old))
+        new_key = str(new.get("root_cause_key") or root_cause_key(new))
+        if old_key and new_key and "|" in old_key and "|" in new_key:
+            old_parts = old_key.split("|")
+            new_parts = new_key.split("|")
+            # family + endpoint must match when present on both sides.
+            if len(old_parts) >= 2 and len(new_parts) >= 2 and old_parts[1] != new_parts[1]:
+                return False
+            # Different parameters on the same endpoint are distinct root causes.
+            if len(old_parts) >= 3 and len(new_parts) >= 3 and old_parts[2] != new_parts[2]:
+                return False
     if fam in ("access-control", "directory-listing", "sensitive-data"):
         old_ep = _finding_endpoint_key(old)
         new_ep = _finding_endpoint_key(new)
@@ -2904,6 +3669,8 @@ def _same_root_cause(old: Dict[str, Any], new: Dict[str, Any]) -> bool:
 
 
 def merge_findings(existing: List[Dict[str, Any]], new_raw: Iterable[Any]) -> List[Dict[str, Any]]:
+    v7_on = _evidence_v7_on()
+
     def exact_key(f: Dict[str, Any]) -> Tuple[str, str, str, str, str]:
         return (
             str(f.get("title") or "").lower(),
@@ -2918,8 +3685,31 @@ def merge_findings(existing: List[Dict[str, Any]], new_raw: Iterable[Any]) -> Li
         f = normalize_finding(raw)
         if not f:
             continue
+        if v7_on and not f.get("root_cause_key"):
+            f["root_cause_key"] = root_cause_key(f)
         key = exact_key(f)
         if key in seen:
+            if v7_on:
+                # Same exact observation: record reproduction history on the
+                # existing finding instead of silently dropping the repeat.
+                for old in existing:
+                    if exact_key(old) == key:
+                        hist = list(old.get("reproduction_history") or [])
+                        hist.extend(list(f.get("reproduction_history") or []))
+                        if hist:
+                            old["reproduction_history"] = hist[-20:]
+                            old["reproduction_count"] = len(old["reproduction_history"])
+                        new_occ = _occurrence_entry(f)
+                        occs = list(old.get("occurrences") or [_occurrence_entry(old)])
+                        if not any(
+                            o.get("payload") == new_occ["payload"]
+                            and o.get("evidence") == new_occ["evidence"]
+                            and o.get("identity") == new_occ["identity"]
+                            for o in occs
+                        ):
+                            occs.append(new_occ)
+                            old["occurrences"] = occs[:25]
+                        break
             continue
         target_idx = None
         for i, old in enumerate(existing):
@@ -2963,6 +3753,14 @@ def merge_findings(existing: List[Dict[str, Any]], new_raw: Iterable[Any]) -> Li
                 refs.append(r)
         chosen["owasp_refs"] = refs[:8]
         chosen["occurrences"] = old_occs
+        if v7_on:
+            chosen.setdefault("root_cause_key", root_cause_key(chosen))
+            merged_hist = list(old.get("reproduction_history") or []) + list(f.get("reproduction_history") or [])
+            if merged_hist:
+                chosen["reproduction_history"] = merged_hist[-20:]
+                chosen["reproduction_count"] = len(chosen["reproduction_history"])
+            if f.get("corroboration") and not chosen.get("corroboration"):
+                chosen["corroboration"] = f["corroboration"]
         existing[target_idx] = chosen
         seen.add(key)
     existing.sort(
@@ -3151,12 +3949,18 @@ def promote_deterministic_findings(
                 }
             )
 
+        target_path = target_label or "(unknown)"
+        try:
+            if target_label.startswith(("http://", "https://")):
+                target_path = urlparse(target_label).path or target_label
+        except Exception:
+            pass
         before_new = len(new_candidates)
         for signal in signals:
             if signal == "directory_listing_detected":
                 marker = _deterministic_marker(hit, signal, raw_snippet)
                 snippet = str(redact_sensitive_text(redacted_snippet_around(raw_snippet, marker, limit=220)))
-                shown = payload.strip() or target_label or "(unknown)"
+                shown = (payload.strip() if payload and payload != "__zipia_baseline__" else "") or target_path or "(unknown)"
                 if shown and not shown.startswith("/") and re.match(r"^[A-Za-z0-9_.-]+/?$", shown):
                     shown = "/" + shown.lstrip("/")
                 add_candidate(
@@ -3193,12 +3997,43 @@ def promote_deterministic_findings(
                 add_candidate(
                     "sensitive-data",
                     "sensitive_data_exposure",
-                    "Sensitive credential material exposed in HTTP response"
-                    + (f" for payload {payload[:100]}" if payload else ""),
+                    "Sensitive credential material exposed in HTTP response at "
+                    f"{target_path[:120]}"
+                    + (f" (payload {payload[:100]})" if payload and payload != "__zipia_baseline__" else ""),
                     "high",
                     0.93,
                     "Rotate the exposed credentials immediately, remove secrets from responses "
                     "and source, and load them from a secrets manager.",
+                    signal,
+                    marker,
+                    snippet,
+                )
+            elif signal == "verbose_error_disclosure":
+                marker = _deterministic_marker(hit, signal, raw_snippet)
+                snippet = str(redact_sensitive_text(redacted_snippet_around(raw_snippet, marker, limit=220)))
+                add_candidate(
+                    "info",
+                    "information_disclosure",
+                    f"Verbose error/stack trace disclosure on {target_label or 'endpoint'}",
+                    "medium",
+                    0.84,
+                    "Return generic error responses and log detailed errors server-side.",
+                    signal,
+                    marker,
+                    snippet,
+                )
+            elif signal == "possible_auth_bypass":
+                marker = "session/token issued"
+                snippet = str(redact_sensitive_text(redacted_snippet_around(raw_snippet, "", limit=220)))
+                location = target_host_path or target_label or "authentication endpoint"
+                add_candidate(
+                    "auth-bypass",
+                    "authentication_bypass",
+                    f"Authentication bypass: denied baseline request succeeded on {location[:140]}",
+                    "high",
+                    0.9,
+                    "Validate credentials server-side without string concatenation; issue sessions only after "
+                    "successful authentication and apply consistent denial behavior.",
                     signal,
                     marker,
                     snippet,
@@ -4423,6 +5258,25 @@ def run_fuzz(args: argparse.Namespace) -> int:
     if ssrf_enabled:
         dirs["oast"] = _ensure_subdir(args.output, "oast")
 
+    # v7 #3/#5/#6: persistent coverage ledger, phase scheduler, outcome feedback.
+    coverage_ledger: Optional[CoverageLedger] = None
+    coverage_ledger_path = os.path.join(args.output, "coverage_ledger.json")
+    if zipia_v7.v7_enabled("coverage") or zipia_v7.v7_enabled("scheduler"):
+        coverage_ledger = CoverageLedger(coverage_ledger_path, target=tmpl.url)
+    exploration_scheduler: Optional[AdaptiveExplorationScheduler] = None
+    if zipia_v7.v7_enabled("scheduler"):
+        exploration_scheduler = AdaptiveExplorationScheduler(
+            coverage_ledger,
+            target_url=tmpl.url,
+            max_chain_depth=int(os.environ.get("ZIPIA_V7_MAX_CHAIN_DEPTH", "2") or 2),
+        )
+    outcome_store: Optional[OutcomeFeedbackStore] = None
+    outcome_feedback_path = os.path.join(dirs["findings"], "outcome_feedback.json")
+    if zipia_v7.v7_enabled("evidence"):
+        outcome_store = OutcomeFeedbackStore(outcome_feedback_path)
+    v7_phases: List[Dict[str, Any]] = []
+    v7_evidence_report: Optional[Dict[str, Any]] = None
+
     graph_html_path = os.path.join(args.output, "graph.html")
     graph_json_path = os.path.join(args.output, "graph.json")
     graph_server: Optional[Dict[str, Any]] = None
@@ -4518,6 +5372,11 @@ def run_fuzz(args: argparse.Namespace) -> int:
         escalation_model=getattr(args, "escalation_model", None),
         free_mode=bool(getattr(args, "free", False)),
     )
+    if zipia_v7.v7_enabled("brain"):
+        try:
+            brain.configure_v7(cache_path=os.path.join(dirs["brain"], "decision_cache.json"))
+        except Exception:
+            pass
     print(f"zipia {TOOL_VERSION} :: ffuf engine + AI brain", file=sys.stderr)
     if graph_server is not None:
         print(f":: Graph : live at {graph_server['url']}", file=sys.stderr)
@@ -4694,6 +5553,14 @@ def run_fuzz(args: argparse.Namespace) -> int:
     surface_map_path = os.path.join(dirs["hits"], "surface_map.json")
     with open(surface_map_path, "w", encoding="utf-8") as fh:
         json.dump(endpoint_map, fh, ensure_ascii=False, indent=2)
+    if coverage_ledger is not None:
+        try:
+            coverage_ledger.record_mapping(
+                endpoint_map,
+                auth_contexts=identities_public(primary, secondary),
+            )
+        except Exception:
+            pass
     map_summary = endpoint_map.get("summary") or {}
     if endpoint_map.get("status") == "completed":
         print(
@@ -4876,6 +5743,8 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "owasp": selection.get("owasp"),
             "apisec": selection.get("apisec"),
         }
+    if outcome_store is not None and outcome_store.records:
+        base_extra["outcome_feedback"] = outcome_store.context_summary(limit=6)
     context = brain_context(tmpl, baseline, pub_ids, base_extra)
     context["fuzz_in_url"] = fuzz_url_mode
     if args.context:
@@ -5137,6 +6006,27 @@ def run_fuzz(args: argparse.Namespace) -> int:
             if part:
                 wordlist_chunks[r] = part
     for round_num in range(1, effective_rounds + 1):
+        v7_phase_state: Optional[Dict[str, Any]] = None
+        if zipia_v7.v7_enabled("scheduler"):
+            try:
+                v7_phase_state = (
+                    exploration_scheduler.phase_for(
+                        round_num - 1,
+                        max(1, effective_rounds),
+                        evidence=len(findings),
+                        coverage=(coverage_ledger.summary().get("coverage_pct") if coverage_ledger is not None else None),
+                    )
+                    if exploration_scheduler is not None
+                    else select_exploration_phase(
+                        round_num - 1,
+                        max(1, effective_rounds),
+                        evidence=len(findings),
+                        pending_gaps=(len(coverage_ledger.gaps()) if coverage_ledger is not None else 0),
+                    )
+                )
+                v7_phases.append({"round": round_num, **v7_phase_state})
+            except Exception:
+                v7_phase_state = None
         ai_round = [p for p in pending if p["payload"] not in seen][: args.count]
         wl_round = wordlist_chunks.get(round_num) or []
         round_payloads: List[Dict[str, Any]] = []
@@ -5243,6 +6133,13 @@ def run_fuzz(args: argparse.Namespace) -> int:
                 f"[pairwise] round {round_num}: merged {len(pairwise_hits)} bounded pairwise probe hit(s) into analysis queue",
                 file=sys.stderr,
             )
+        if coverage_ledger is not None:
+            try:
+                for hit_item in enriched:
+                    if isinstance(hit_item, dict):
+                        coverage_ledger.record_execution_from_hit(hit_item)
+            except Exception:
+                pass
         timings["ffuf"] += ffuf_seconds
         timings["enrich"] += enrich_seconds
         print(
@@ -5854,6 +6751,46 @@ def run_fuzz(args: argparse.Namespace) -> int:
     stages.append("state-graph")
     stages.append("reporting")
 
+    if zipia_v7.v7_enabled("evidence"):
+        try:
+            ev_result = apply_evidence_intelligence(
+                findings,
+                leads,
+                observed_hits=all_enriched,
+                baseline=baseline,
+            )
+            findings[:] = ev_result["confirmed"]
+            leads = ev_result["leads"]
+            args._leads = leads
+            v7_evidence_report = {
+                "confirmed_count": ev_result["confirmed_count"],
+                "lead_count": ev_result["lead_count"],
+                "decisions": ev_result["decisions"][:100],
+                "baseline_drift": ev_result.get("baseline_drift"),
+            }
+            if outcome_store is not None:
+                for f in findings:
+                    outcome_store.record_finding(f, outcome="confirmed")
+                for lead_item in leads:
+                    if lead_item.get("lead_reason"):
+                        outcome_store.record_finding(lead_item, outcome="no_signal", weight=0.5)
+                outcome_store.save()
+        except Exception as exc:
+            warnings.append(f"v7 evidence intelligence failed: {sanitize_error_message(exc)}")
+    if coverage_ledger is not None:
+        try:
+            for f in findings:
+                coverage_ledger.record_verification_from_finding(f)
+            for lead_item in leads:
+                coverage_ledger.record_verification(
+                    finding={**lead_item, "verified": False},
+                    verified=False,
+                    outcome="lead",
+                )
+            coverage_ledger.save()
+        except Exception as exc:
+            warnings.append(f"coverage ledger update failed: {sanitize_error_message(exc)}")
+
     leads_json = os.path.join(dirs["findings"], "leads.json")
     observations_json = os.path.join(dirs["hits"], "observations.json")
     with open(os.path.join(dirs["findings"], "findings.json"), "w", encoding="utf-8") as fh:
@@ -5951,6 +6888,31 @@ def run_fuzz(args: argparse.Namespace) -> int:
         "summary": map_summary,
         "metrics": mapping_metrics,
     }
+    coverage_ledger_report: Optional[Dict[str, Any]] = None
+    if coverage_ledger is not None:
+        try:
+            coverage_ledger.save()
+            gap_tasks = coverage_ledger.generate_gap_tasks(limit=12, phase="late")
+            coverage_ledger_report = {
+                "artifact": coverage_ledger_path,
+                "summary": coverage_ledger.summary(),
+                "gap_tasks": gap_tasks,
+                "gaps": coverage_ledger.gaps()[:50],
+            }
+        except Exception:
+            coverage_ledger_report = None
+    v7_report = {
+        "flags": zipia_v7.v7_flags(),
+        "phases": v7_phases,
+        "coverage_ledger": coverage_ledger_report,
+        "evidence_intelligence": v7_evidence_report,
+        "outcome_feedback": outcome_store.summary(limit=10) if outcome_store is not None else None,
+        "decision_cache": {
+            "path": getattr(brain, "v7_cache_path", None),
+            "entries": len(getattr(brain, "v7_cache", {}) or {}),
+            "pre_triage": getattr(brain, "v7_pre_triage_stats", {}),
+        },
+    }
     report = {
         "tool": "zipia",
         "version": TOOL_VERSION,
@@ -6006,6 +6968,8 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "graph_json": "graph.json",
         },
         "surface_map": surface_map_report,
+        "coverage_ledger": coverage_ledger_report,
+        "v7": v7_report,
         "mapping": mapping_metrics,
         "findings": findings,
         "leads": leads,
@@ -6147,6 +7111,9 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "graph_json": graph_json_path,
             "surface_map": surface_map_path,
             "endpoint_map": endpoint_map_path,
+            "coverage_ledger": coverage_ledger_path if coverage_ledger is not None else None,
+            "outcome_feedback": outcome_feedback_path if outcome_store is not None else None,
+            "brain_decision_cache": getattr(brain, "v7_cache_path", None),
             "oast_dir": (oast_preview or {}).get("artifacts", {}).get("dir") if oast_preview else None,
             "oast_results": (oast_preview or {}).get("artifacts", {}).get("results") if oast_preview else None,
             "oast_interactions": (oast_preview or {}).get("artifacts", {}).get("interactions_raw") if oast_preview else None,
@@ -7158,6 +8125,21 @@ def write_markdown_report(path: str, report: Dict[str, Any]) -> None:
             f"- **Adaptive chaining**: {chain.get('adaptive_rounds_linked', 0)} linked follow-up round(s) "
             f"across {chain.get('rounds_executed', 0)} round(s)"
         )
+    cl = report.get("coverage_ledger") or {}
+    if cl:
+        cls = cl.get("summary") or {}
+        ep_cov = (cls.get("coverage_pct") or {}).get("endpoints", 0)
+        p_cov = (cls.get("coverage_pct") or {}).get("parameters", 0)
+        lines.append(
+            f"- **Coverage ledger**: endpoints {((cls.get('endpoints') or {}).get('executed', 0))}/"
+            f"{((cls.get('endpoints') or {}).get('total', 0))} ({ep_cov}), parameters "
+            f"{((cls.get('parameters') or {}).get('tested', 0))}/{(cls.get('parameters') or {}).get('total', 0)} "
+            f"({p_cov}), open gaps={cls.get('gap_count', 0)}"
+        )
+    v7 = report.get("v7") or {}
+    if (v7.get("flags") or {}).get("master") or any(((v7.get("flags") or {}).get("features") or {}).values()):
+        feats = [k for k, v in ((v7.get("flags") or {}).get("features") or {}).items() if v]
+        lines.append(f"- **v7 upgrades enabled**: {', '.join(feats) or 'none'}")
     lines.append("")
 
     nov = report.get("novelty") or {}
@@ -7353,6 +8335,12 @@ def write_markdown_report(path: str, report: Dict[str, Any]) -> None:
         lines.append("")
         lines.append(f"- **Category**: {f['category']}{det}")
         lines.append(f"- **Confidence**: {f['confidence']:.2f}")
+        if f.get("promotion_tier"):
+            lines.append(f"- **Promotion tier**: {f.get('promotion_tier')}")
+        if f.get("root_cause_key"):
+            lines.append(f"- **Root cause key**: `{f.get('root_cause_key')}`")
+        if f.get("reproduction_count"):
+            lines.append(f"- **Reproduction history**: {f.get('reproduction_count')} record(s)")
         if f.get("identity"):
             lines.append(f"- **Identity**: {f['identity']}")
         lines.append(f"- **OWASP/CWE refs**: {', '.join(f.get('owasp_refs') or [])}")
@@ -7444,6 +8432,8 @@ def write_markdown_report(path: str, report: Dict[str, Any]) -> None:
     lines.append("- `hits/state_graph.json` - stateful endpoint/identity/resource/sequence graph and `feedback_round*.json`")
     lines.append("- `graph.html` + `graph.json` - live interactive exploration graph (updates while Zipia runs)")
     lines.append("- `findings/` - confirmed `findings.json` and unconfirmed `leads.json`")
+    if (report.get("artifacts") or {}).get("coverage_ledger"):
+        lines.append("- `coverage_ledger.json` - persistent v7 coverage ledger and coverage-gap intents")
     lines.append("")
     refs = report.get("references") or []
     if refs:
@@ -7947,6 +8937,7 @@ def add_scan_options(ap: argparse.ArgumentParser, *, require_goal: bool = False)
     g.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
     g.add_argument("--output", default=None, help="output folder (default ./runs/<timestamp>)")
     g.add_argument("-q", "--quiet", "--silent", dest="silent", action="store_true", help="suppress all output (equivalent to -q/--quiet/--silent)")
+    zipia_v7.add_v7_options(ap)
     # Advanced tuning options were removed from the CLI; keep internal defaults.
     ap.set_defaults(
         request=None,
@@ -8151,6 +9142,10 @@ class ZipiaTaskEngine:
         self._workflow_candidates: Dict[str, List[Dict[str, Any]]] = {}
         self._workflow_ledger: Optional[TestLedger] = None
         self._workflow_lock = threading.Lock()
+        # v7 task-engine integration hooks (set by run_task_command or tests).
+        self.coverage_ledger: Optional[CoverageLedger] = None
+        self.testability_ledger: Optional[TestabilityLedger] = None
+        self.exploration_scheduler: Optional[AdaptiveExplorationScheduler] = None
 
     # ------------------------------------------------------------------
     # helpers
@@ -8274,11 +9269,48 @@ class ZipiaTaskEngine:
             elif body is not None:
                 body = str(body) + ("" if str(body).endswith("&") else "&") + f"{param or 'q'}={keyword}"
                 location = "form"
+            elif method in ("POST", "PUT", "PATCH", "DELETE"):
+                # A payload-carrying body intent must put the payload in the
+                # request body, not synthesize ?q=<json> in the URL.  Use the
+                # planner's payload hint to choose JSON vs form vs raw transport.
+                raw_plan = data.get("payloads") or []
+                hint = ""
+                if isinstance(raw_plan, list) and raw_plan:
+                    first = raw_plan[0]
+                    if isinstance(first, (list, tuple)) and first:
+                        hint = str(first[0] or "")
+                    elif isinstance(first, dict):
+                        hint = str(first.get("payload") or "")
+                    else:
+                        hint = str(first or "")
+                stripped_hint = hint.lstrip()
+                has_ctype = any(hk.lower() == "content-type" for hk, _ in headers)
+                if location == "json" or stripped_hint.startswith(("{", "[")):
+                    body = keyword
+                    if not has_ctype:
+                        headers.append(("Content-Type", "application/json"))
+                    location = "json"
+                    param = param or "body"
+                elif location == "form" or ("=" in hint and ("&" in hint or " " not in hint)):
+                    body = keyword
+                    if not has_ctype:
+                        headers.append(("Content-Type", "application/x-www-form-urlencoded"))
+                    location = "form"
+                    param = param or "body"
+                else:
+                    body = keyword
+                    if not has_ctype:
+                        headers.append(("Content-Type", "text/plain"))
+                    location = "body"
+                    param = param or "body"
             else:
-                chosen = param or "q"
-                url = _replace_query_param(url, chosen, keyword)
-                param = chosen
-                location = "query"
+                # No discovered query parameter: do not invent ?q=FUZZ and
+                # pollute the mapped parameter surface.  Probe via a generic
+                # request header so baseline-response exposures are still
+                # observed while payloads remain attributable.
+                headers.append(("X-Zipia-Probe", keyword))
+                param = "X-Zipia-Probe"
+                location = "header"
         label = str(data.get("label") or f"{method} {urlparse(url).path or '/'}")
         return FuzzTarget(
             id=str(data.get("id") or data.get("target_id") or "intent"),
@@ -8888,12 +9920,13 @@ class ZipiaTaskEngine:
         # prepend a polyglot / mixed-family batch.  The candidate pool is kept
         # internally; the worker receives exactly ONE normal single-family
         # payload and advances only through evidence-gated ledger decisions.
+        spec = data.get("target_spec") if isinstance(data.get("target_spec"), dict) else {}
         point_info = point_from_template(
             template,
             {
                 **(data if isinstance(data, dict) else {}),
-                "param": data.get("param") or getattr(template, "param", "") or "",
-                "location": data.get("location") or getattr(template, "location", "") or "",
+                "param": data.get("param") or spec.get("param") or getattr(template, "param", "") or "",
+                "location": data.get("location") or spec.get("location") or getattr(template, "location", "") or "",
             },
         )
         focus = str(data.get("focus") or intent.get("label") or "")
@@ -9059,6 +10092,39 @@ class ZipiaTaskEngine:
                 and not s.startswith(BODY_CANARY_SIGNAL_PREFIXES)
                 and s != "possible_unescaped_xss_reflection"
             ]
+        # Content exposures already present in the baseline response are reported
+        # once as baseline findings (with accurate attribution), not as if the
+        # fuzz payload caused them.
+        base_content_signals = set(
+            canary_signals(
+                "",
+                str(baseline.get("_raw_body") or ""),
+                headers=baseline.get("_raw_headers") or {},
+                location=str(baseline.get("location") or ""),
+                target_url=template.url,
+            )
+        )
+        if base_content_signals:
+            signals = [
+                s
+                for s in signals
+                if not (s in DETERMINISTIC_CONTENT_SIGNALS and s in base_content_signals)
+            ]
+        # A denied baseline that becomes a successful response with a
+        # session/token/cookie is a generic authentication-bypass signal.
+        base_status_val = baseline.get("status")
+        header_map = {str(k).lower(): str(v) for k, v in headers.items()}
+        session_issued = bool(header_map.get("set-cookie")) or bool(
+            re.search(
+                r'(?i)(["\']?(?:token|jwt|access_?token|id_?token|refresh_?token|session|sessionid)["\']?\s*[:=]\s*["\']?[A-Za-z0-9._-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.)',
+                body,
+            )
+        )
+        if base_status_val in (401, 403) and isinstance(status, int) and 200 <= status < 300 and session_issued:
+            if "possible_auth_bypass" not in signals:
+                signals.append("possible_auth_bypass")
+        if "possible_auth_bypass" in signals:
+            signals = [s for s in signals if s != "sensitive_credential_material"]
         signal_markers = extract_signal_markers(body)
         reflected = bool((judgment.get("delta") or {}).get("reflection", {}).get("raw") or (judgment.get("delta") or {}).get("reflection", {}).get("encoded"))
         baseline_like = bool(
@@ -9298,6 +10364,11 @@ class ZipiaTaskEngine:
                 "duration_seconds": round(time.monotonic() - started, 3),
             }
         self._surface_cache = em
+        if self.coverage_ledger is not None:
+            try:
+                self.coverage_ledger.record_mapping(em, auth_contexts=self._identities_public())
+            except Exception:
+                pass
         specs = list(em.get("targets") or [])
         if not specs and (
             self.tmpl.keyword in self.tmpl.url
@@ -9408,6 +10479,8 @@ class ZipiaTaskEngine:
                 "custom_headers": (em.get("custom_headers") or [])[:20],
                 "relationships": (em.get("relationships") or [])[:20],
                 "targets": compact_specs,
+                **({"testability": (em.get("testability") or {}).get("summary")} if em.get("testability") else {}),
+                **({"discovery": (em.get("discovery") or {}).get("summary")} if em.get("discovery") else {}),
             },
         }
         elapsed = round(time.monotonic() - started, 3)
@@ -10112,6 +11185,52 @@ class ZipiaTaskEngine:
                 "assets": [],
                 "duration_seconds": round(time.monotonic() - started, 3),
             }
+        if zipia_v7.v7_enabled("scheduler"):
+            try:
+                sched = getattr(self, "_v7_chain_scheduler", None)
+                if sched is None:
+                    origin = ""
+                    try:
+                        tp = urlparse(self.tmpl.url)
+                        origin = f"{tp.scheme}://{tp.netloc}" if tp.scheme and tp.netloc else ""
+                    except Exception:
+                        origin = ""
+                    sched = ChainScheduler(
+                        [origin] if origin else [],
+                        max_depth=int(os.environ.get("ZIPIA_V7_MAX_CHAIN_DEPTH", "2") or 2),
+                        resource_budget={
+                            "max_tasks": int(os.environ.get("ZIPIA_V7_MAX_CHAIN_TASKS", "20") or 20),
+                            "max_requests": int(os.environ.get("ZIPIA_V7_MAX_CHAIN_REQUESTS", "100") or 100),
+                        },
+                    )
+                    self._v7_chain_scheduler = sched
+                depth = int(data.get("chain_depth") or 1)
+                candidate = {
+                    "url": str(data.get("target") or data.get("url") or self.tmpl.url),
+                    "method": str(data.get("method") or "GET"),
+                }
+                chk = sched.schedule_chain(
+                    {"finding_id": finding_id, "verified": bool(finding.get("verified")), "evidence_refs": finding.get("evidence_refs") or [], "poc": finding.get("poc")},
+                    candidate,
+                    depth=depth,
+                    scope_origins=[o for o in [sched.scope_origins[0] if sched.scope_origins else ""] if o],
+                    ledger=self.coverage_ledger,
+                )
+                if not chk.get("allowed"):
+                    return {
+                        "status": "failed",
+                        "summary": f"chain scheduler rejected: {chk.get('reason')}",
+                        "facts": [{
+                            "summary": f"Chain rejected by scheduler: {chk.get('reason')}",
+                            "source": "chain_scheduler",
+                            "verified": True,
+                            "data": {"chain_stage": chain_stage, "scheduler": chk, "lineage_ok": True, "surface_map": False},
+                        }],
+                        "assets": [],
+                        "duration_seconds": round(time.monotonic() - started, 3),
+                    }
+            except Exception:
+                pass
         request: Dict[str, Any] = {}
         for ref in finding.get("evidence_refs") or []:
             req = (ref or {}).get("request") if isinstance(ref, dict) else None
@@ -10404,7 +11523,7 @@ class ZipiaTaskEngine:
         baseline = probe_baseline(template, self.primary, self.base_cookie, self.args.timeout, self.verify_tls)
         if baseline.get("status") and hasattr(worker, "observe_response"):
             try:
-                base_payload = "__zipia_baseline__"
+                base_payload = str(baseline.get("_baseline_payload") or "__zipia_baseline__")
                 base_url = (
                     template.url.replace(template.keyword, base_payload)
                     if template.keyword in template.url
@@ -10473,8 +11592,8 @@ class ZipiaTaskEngine:
             template,
             {
                 **data,
-                "param": data.get("param") or getattr(template, "param", "") or "",
-                "location": data.get("location") or getattr(template, "location", "") or "",
+                "param": data.get("param") or target.param or getattr(template, "param", "") or "",
+                "location": data.get("location") or target.location or getattr(template, "location", "") or "",
             },
         )
         ledger = self._get_workflow_ledger()
@@ -10562,6 +11681,106 @@ class ZipiaTaskEngine:
                     "branch": step.get("branch"),
                 }
             )
+        # Baseline-content exposures (e.g. an endpoint that returns credentials
+        # or stack traces without any attacker input) are real findings, but
+        # they must be attributed to the observed baseline response rather than
+        # to whichever fuzz payload happened to be sent next.
+        base_payload = str(baseline.get("_baseline_payload") or "__zipia_baseline__")
+        base_raw_body = str(baseline.get("_raw_body") or "")
+        base_raw_headers = baseline.get("_raw_headers") if isinstance(baseline.get("_raw_headers"), dict) else {}
+        baseline_signals = [
+            s
+            for s in canary_signals("", base_raw_body, headers=base_raw_headers, target_url=template.url)
+            if s in DETERMINISTIC_CONTENT_SIGNALS
+        ]
+        base_markers: Dict[str, str] = dict(extract_signal_markers(base_raw_body))
+        base_err_sigs = set(workflow_error_signatures(base_raw_body))
+        if base_err_sigs & {"stack_trace", "syntax_error", "database_error", "exception"}:
+            m_err = re.search(
+                r"(?i)(traceback \(most recent call last\)|at\s+[A-Za-z0-9_./$-]+:\d+(?::\d+)?|syntax error[^<\r\n]{0,40}|stack\s+trace)",
+                base_raw_body,
+            )
+            if m_err and m_err.group(0) in base_raw_body:
+                baseline_signals.append("verbose_error_disclosure")
+                base_markers["verbose_error_disclosure"] = m_err.group(0)[:120]
+        if baseline_signals:
+            base_url = (
+                template.url.replace(template.keyword, base_payload)
+                if template.keyword in template.url
+                else template.url
+            )
+            base_headers = {
+                k: (v.replace(template.keyword, base_payload) if template.keyword in v else v)
+                for k, v in effective_headers(template, self.primary, self.base_cookie)
+            }
+            base_req_body = (
+                template.data.replace(template.keyword, base_payload)
+                if template.data is not None and template.keyword in str(template.data)
+                else template.data
+            )
+            base_request = {
+                "method": template.method,
+                "url": base_url,
+                "headers": base_headers,
+                "body": base_req_body,
+            }
+            base_response = {
+                "status": baseline.get("status"),
+                "headers": base_raw_headers,
+                "body": base_raw_body,
+                "length": baseline.get("length"),
+                "content_type": baseline.get("content_type") or "",
+                "error": baseline.get("error") or "",
+            }
+            baseline_signals = sorted(set(baseline_signals))
+            base_hit = {
+                # Empty payload: this finding is attributed to the observed
+                # baseline response, not to an attacker-controlled payload.
+                "payload": "",
+                "category": "baseline-content",
+                "technique": "observed in benign baseline response",
+                "rationale": "content exposure present without attacker input",
+                "status": baseline.get("status"),
+                "length": baseline.get("length"),
+                "words": baseline.get("words", 0),
+                "lines": baseline.get("lines", 0),
+                "content_type": baseline.get("content_type") or "",
+                "location": baseline.get("location") or "",
+                "url": base_url,
+                "baseline_status": baseline.get("status"),
+                "baseline_length": baseline.get("length"),
+                "delta_length": 0,
+                "signals": baseline_signals,
+                "signal_markers": {k: v for k, v in base_markers.items() if k in baseline_signals},
+                "baseline_like": False,
+                "reflected": False,
+                "norm_hash": body_hash(str(baseline.get("norm_body") or "")),
+                "shape_signature": baseline.get("shape_signature") or "",
+                "shape_changed": False,
+                "duration_ms": baseline.get("duration_ms"),
+                "body_snippet": clean_body_snippet(base_raw_body, 320),
+                "fetch_error": baseline.get("error") or "",
+                "judge": {
+                    "evidence_level": "baseline",
+                    "decision": "baseline_exposure",
+                    "signals": baseline_signals,
+                    "predicates": [],
+                    "rationale": "exposure is reproducible in the baseline response",
+                    "stable_identical": False,
+                    "deterministic_500": bool(int(baseline.get("status") or 0) == 500),
+                },
+                "_request": base_request,
+                "_response": base_response,
+                "workflow_stage": "baseline",
+            }
+            meta = target.meta()
+            for key in ("target_id", "target_label", "endpoint", "endpoint_id", "param", "location", "target_source", "target_method", "risk_tags", "risk_score"):
+                if key not in meta:
+                    continue
+                dest = "target_location" if key == "location" else key
+                base_hit[dest] = meta[key]
+            base_hit["score"] = 80.0 * len(baseline_signals) + 10.0
+            enriched.insert(0, base_hit)
         # The executed sequential steps replace the single-payload plan.
         payloads = [step.get("payload_record") or {} for step in workflow.get("steps") or []]
         ledger_telemetry = copy.deepcopy(workflow.get("ledger_telemetry") or {})
@@ -10835,7 +12054,119 @@ class ZipiaTaskEngine:
             "assets": [],
         }
 
+    def _record_v7_coverage(self, intent: Dict[str, Any], result: Dict[str, Any]) -> None:
+        ledger = self.coverage_ledger
+        if ledger is None or not isinstance(result, dict):
+            return
+        try:
+            data = intent.get("data") or {}
+            if result.get("status") in ("skipped", "deferred", "cancelled"):
+                ledger.record_execution(
+                    endpoint=str(data.get("endpoint") or data.get("target") or ""),
+                    method=str(data.get("method") or "GET"),
+                    url=str(data.get("target") or data.get("url") or ""),
+                    param=str(data.get("param") or "") or None,
+                    location=str(data.get("location") or "query"),
+                    category=str(data.get("category") or data.get("focus") or "generic"),
+                    auth_context=str(data.get("auth_context") or "anonymous"),
+                    status=str(result.get("status") or "skipped"),
+                )
+            for asset in result.get("assets") or []:
+                if not isinstance(asset, dict):
+                    continue
+                if asset.get("tested"):
+                    params = asset.get("params") or []
+                    if params:
+                        for p in params:
+                            if isinstance(p, dict) and p.get("name"):
+                                ledger.record_execution(
+                                    url=str(asset.get("url") or ""),
+                                    method=str(asset.get("method") or "GET"),
+                                    param=str(p.get("name")),
+                                    location=str(p.get("location") or "query"),
+                                    category=str(data.get("category") or "generic"),
+                                    auth_context="anonymous",
+                                    status="executed",
+                                )
+                    else:
+                        ledger.record_execution(
+                            url=str(asset.get("url") or ""),
+                            method=str(asset.get("method") or "GET"),
+                            param=str(data.get("param") or "") or None,
+                            location=str(data.get("location") or "query"),
+                            category=str(data.get("category") or "generic"),
+                            auth_context="anonymous",
+                            status="executed",
+                        )
+            for f in result.get("findings") or []:
+                if isinstance(f, dict):
+                    ledger.record_verification_from_finding(f)
+        except Exception:
+            pass
+
     def __call__(self, intent: Dict[str, Any], worker: Any) -> Dict[str, Any]:
+        data = intent.get("data") or {}
+        direction = str(data.get("direction") or "fuzz").lower()
+        if zipia_v7.v7_enabled("testability") and direction in ("fuzz", "probe", "enumerate"):
+            try:
+                if self.testability_ledger is None:
+                    path = os.path.join(self.work_root or ".", "testability_ledger.json") if self.work_root else None
+                    self.testability_ledger = TestabilityLedger(path)
+                target_url = str(data.get("target") or data.get("url") or "")
+                origin = ""
+                try:
+                    tp = urlparse(target_url)
+                    origin = f"{tp.scheme}://{tp.netloc}" if tp.scheme and tp.netloc else ""
+                except Exception:
+                    origin = ""
+                dec = decide_testability(
+                    {
+                        "url": target_url,
+                        "method": str(data.get("method") or "GET"),
+                        "source": str(data.get("source") or ""),
+                        "param": data.get("param"),
+                        "status": data.get("status"),
+                        "risk_score": data.get("risk_score"),
+                    },
+                    scope_origins=[origin] if origin else None,
+                    context={
+                        "auth_available": bool(
+                            getattr(self.primary, "authenticated", False)
+                            or getattr(self.primary, "cookies", None)
+                            or getattr(self.primary, "headers", None)
+                        ),
+                        "phase": (getattr(self.args, "v7_phase", "") or ""),
+                    },
+                )
+                self.testability_ledger.record(dec)
+                if dec.decision in (TESTABILITY_SKIP, TESTABILITY_DEFER):
+                    status = "skipped" if dec.decision == TESTABILITY_SKIP else "deferred"
+                    fact = {
+                        "summary": f"Testability {dec.decision}: {dec.rationale}",
+                        "source": "testability_decision",
+                        "verified": True,
+                        "data": {
+                            "testability": dec.to_dict(),
+                            "direction": direction,
+                            "target": target_url,
+                            "surface_map": False,
+                        },
+                    }
+                    return {
+                        "status": status,
+                        "summary": f"testability {dec.decision.lower()}: {dec.rationale}",
+                        "facts": [fact],
+                        "assets": [],
+                        "findings": [],
+                        "duration_seconds": 0.0,
+                    }
+            except Exception:
+                pass
+        result = self._run_dispatch(intent, worker)
+        self._record_v7_coverage(intent, result)
+        return result
+
+    def _run_dispatch(self, intent: Dict[str, Any], worker: Any) -> Dict[str, Any]:
         data = intent.get("data") or {}
         direction = str(data.get("direction") or "fuzz").lower()
         if direction == "sleep":
@@ -11125,6 +12456,22 @@ def run_task_command(args: argparse.Namespace) -> int:
         target=tmpl.url,
     )
     engine = ZipiaTaskEngine(args, tmpl, primary, secondary, base_cookie, brain, args.output)
+    task_coverage_ledger: Optional[CoverageLedger] = None
+    if zipia_v7.v7_enabled("coverage") or zipia_v7.v7_enabled("scheduler"):
+        task_coverage_ledger = CoverageLedger(
+            os.path.join(args.output, "coverage_ledger.json"),
+            target=tmpl.url,
+        )
+        engine.coverage_ledger = task_coverage_ledger
+        if zipia_v7.v7_enabled("scheduler"):
+            try:
+                engine.exploration_scheduler = AdaptiveExplorationScheduler(
+                    task_coverage_ledger,
+                    target_url=tmpl.url,
+                    max_chain_depth=int(os.environ.get("ZIPIA_V7_MAX_CHAIN_DEPTH", "2") or 2),
+                )
+            except Exception:
+                pass
     explicit_silent_verify = bool(getattr(args, "silent_verify", False))
     if explicit_silent_verify:
         args.silent = True
@@ -11177,6 +12524,12 @@ def run_task_command(args: argparse.Namespace) -> int:
     runner = TaskRunner(config, engine, brain=brain)
     engine._findings_store_ref = runner.findings_store
     engine.vault = runner.vault
+    if task_coverage_ledger is not None:
+        try:
+            runner.planner.coverage_ledger = task_coverage_ledger
+            runner.planner.exploration_scheduler = engine.exploration_scheduler
+        except Exception:
+            pass
     if graph_server is not None:
         try:
             graph_server["activity"](f"Task started: {task_goal}", "task")
@@ -11219,6 +12572,19 @@ def run_task_command(args: argparse.Namespace) -> int:
         stop_pub.set()
         pub_thread.join(timeout=0.5)
     final_task_graph = _publish_task_graph(f"Task finished: status={summary.get('status')}")
+    if task_coverage_ledger is not None:
+        try:
+            task_coverage_ledger.save()
+            if isinstance(summary, dict):
+                summary["coverage_ledger"] = {
+                    "artifact": task_coverage_ledger.path,
+                    "summary": task_coverage_ledger.summary(),
+                    "gap_tasks": task_coverage_ledger.generate_gap_tasks(limit=10, phase="late"),
+                }
+                if isinstance(summary.get("artifacts"), dict):
+                    summary["artifacts"]["coverage_ledger"] = task_coverage_ledger.path
+        except Exception:
+            pass
     try:
         graph_html_path = os.path.join(args.output, "graph.html")
         graph_json_path = os.path.join(args.output, "graph.json")
@@ -11344,6 +12710,24 @@ def run_retest_command(args: argparse.Namespace) -> int:
         store.write_exports(
             extra={"retest": summary, "target": "", "goal": goal, "default_task": default_task_link}
         )
+    # Mirror retest verdicts onto the saved exploration graph so offline graph
+    # artifacts agree with the findings store/report.
+    try:
+        exp_path = os.path.join(run_dir, "exploration_graph.json")
+        if os.path.exists(exp_path):
+            exp_graph = ExplorationGraph(exp_path, task_id=str(store.task_id or ""))
+            for f in store.list_findings():
+                exp_graph.update_finding_metadata(
+                    str(f.get("id") or ""),
+                    verified=bool(f.get("verified")),
+                    poe=bool(f.get("poe")),
+                    evidence_ids=list(f.get("evidence_ids") or []),
+                    retest_status=f.get("retest_status"),
+                    retest_display=f.get("retest_display"),
+                    severity=f.get("severity"),
+                )
+    except Exception:
+        pass
     if not args.silent:
         print(
             f":: Retest  : retested={summary.get('retested')} by_status={json.dumps(summary.get('by_status') or {})}",
@@ -12123,6 +13507,8 @@ Key options:
   --authz                Test IDOR/BOLA between two accounts
   --free / --model NAME  Use a free model or pick one
   --output DIR           Output folder (default runs/<timestamp>)
+  --v7 / --no-v7         Enable/disable all ZIPIA v7 upgrades (default: off; env ZIPIA_V7=1)
+  --v7-features LIST     Enable selected upgrades: brain,testability,coverage,discovery,scheduler,evidence
   -q, --quiet, --silent  Suppress all output (0 bytes/0 lines; flags are equivalent)
 
 Good to know:
@@ -12187,6 +13573,8 @@ Key options:
   --user/--user2, --cookie/--user2-cookie, --bearer/--user2-bearer   Identities
   --free / --model NAME  Use a free model or pick one
   --output DIR           Output folder (default runs/task_<timestamp>)
+  --v7 / --no-v7         Enable/disable all ZIPIA v7 upgrades (default: off; env ZIPIA_V7=1)
+  --v7-features LIST     Enable selected upgrades: brain,testability,coverage,discovery,scheduler,evidence
   -q, --quiet, --silent  Suppress all output (0 bytes/0 lines; flags are equivalent)
 
 Good to know:
@@ -12573,6 +13961,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.command:
         ap.print_help()
         return 1
+    try:
+        zipia_v7.apply_cli_flags(args)
+    except Exception:
+        pass
     try:
         zipia_egress.configure(getattr(args, "noise_profile", None))
     except Exception:

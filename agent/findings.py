@@ -38,7 +38,8 @@ SENSITIVE_HEADER_RE = re.compile(
 )
 SENSITIVE_VALUE_RE = re.compile(
     r"(?i)(Bearer\s+[A-Za-z0-9_.-]{16,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|"
-    r"(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*[\"']?[^\s\"',;}{]{4,})"
+    r"[\"']?[A-Za-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|apikey)[\"']?"
+    r"\s*[:=]\s*[\"']?[^\s\"',;}{]{4,}[\"']?)"
 )
 FLAG_RE = re.compile(r"(?i)flag\{[A-Za-z0-9_-]{4,}\}")
 DEFAULT_REFERENCES = [
@@ -92,6 +93,8 @@ ROOT_CAUSE_CATEGORIES = {
     "cmdi",
     "nosql",
     "nosqli",
+    "sensitive_data_exposure",
+    "directory_listing",
 }
 
 
@@ -130,6 +133,11 @@ def canonical_category(category: Any, title: Any = "") -> str:
     """Normalize a finding/lead category into a stable root-cause bucket."""
     text = f"{category} {title}".lower().replace("-", "_").replace(" ", "_")
     raw_low = str(category or "").lower().replace("-", "_").replace(" ", "_")
+    title_low = str(title or "").lower()
+    if any(k in raw_low for k in ("directory_listing", "directory_index", "dir_listing")) or "directory listing" in title_low:
+        return "directory_listing"
+    if any(k in raw_low for k in ("sensitive_data_exposure", "sensitive_data", "credential_exposure", "data_exposure", "pii_exposure")):
+        return "sensitive_data_exposure"
     if any(k in raw_low for k in ("information_disclosure", "info_disclosure", "error_disclosure", "error_based_information")):
         return "information_disclosure"
     if "disclosure" in text and "sql_injection" not in raw_low:
@@ -333,9 +341,39 @@ def build_poc(
 # ---------------------------------------------------------------------------
 SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 VERBOSE_ERROR_RE = re.compile(
-    r"(?i)(traceback|stack\s*trace|exception|fatal error|syntax error|unclosed quotation|"
-    r"sqlstate|ora-\d{5}|database error|query failed|internal server error|at\s+[A-Za-z0-9_.$]+\([^)]*:\d+\))"
+    r"(?i)(traceback|(?<![a-z0-9_#-])stack\s+trace(?![a-z0-9_-])|exception|fatal error|syntax error|unclosed quotation|"
+    r"sqlstate|ora-\d{5}|database error|query failed|internal server error|at\s+[A-Za-z0-9_.$]+\([^)]*:\d+\)|at\s+[^\s<]+:\d+(?::\d+)?)"
 )
+
+
+def _visible_error_text(text: Any) -> str:
+    """Strip style/script blocks and HTML markup before error-signature checks."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    raw = re.sub(r"(?is)<(style|script|noscript)\b[^>]*>.*?</\1\s*>", " ", raw)
+    if "<" in raw and ">" in raw and not raw.lstrip().startswith(("{", "[")):
+        raw = re.sub(r"(?s)<[^>]+>", " ", raw)
+        raw = html.unescape(raw)
+    return raw
+
+
+def _has_credential_value(text: str) -> bool:
+    """True when text contains a concrete credential-like key/value pair (not a placeholder)."""
+    low = str(text or "")
+    pat = re.compile(
+        r"(?i)[\"']?[A-Za-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|apikey)[\"']?"
+        r"\s*[:=]\s*[\"']?([^\s\"',;}{]{4,})"
+    )
+    for m in pat.finditer(low):
+        val = m.group(1)
+        if val.lower() in ("true", "false", "null", "none", "redacted", "***redacted***", "******"):
+            continue
+        if "redacted" in val.lower() or set(val) <= {"*"}:
+            continue
+        if len(val) >= 6 or re.search(r"[0-9]", val):
+            return True
+    return False
 
 
 def _rank_to_severity(rank: int) -> str:
@@ -419,16 +457,17 @@ def calibrate_severity(finding: Dict[str, Any], evidence_entries: Optional[List[
     marker_text = " ".join(str(m) for m in (reproduced.get("contains") or reproduced.get("markers") or []) if m).lower()
     signal_text = " ".join(str(s) for s in (data.get("signals") or [])).lower()
     combined = " ".join([blob, marker_text, signal_text])
+    visible_combined = _visible_error_text(combined)
     has_flag = bool(FLAG_RE.search(combined))
     has_private_key = "private key" in combined or "begin private" in combined
-    has_credentials = any(
-        tok in combined
-        for tok in ("password", "secret", "api_key", "apikey", "access_token", "credential")
-    ) and ("observed" in combined or "hash" in combined or "token" in combined or "leak" in combined)
+    has_credentials = _has_credential_value(combined) or any(
+        tok in signal_text
+        for tok in ("sensitive_credential_material", "private_key_material", "secret")
+    )
     has_cmd_output = bool(re.search(r"uid=\d+\([^)]+\)", combined)) or "possible_command_injection_uid" in combined
     has_file_content = "root:x:0:0:" in combined or "possible_lfi_file_content" in combined
     has_template_eval = "possible_template_math_eval" in combined or bool(re.search(r"(?i)(evaluated|template math|\b49\b)", combined))
-    has_verbose_error = bool(VERBOSE_ERROR_RE.search(combined))
+    has_verbose_error = bool(VERBOSE_ERROR_RE.search(visible_combined))
     has_sql_error = bool(re.search(r"(?i)(sql error|syntax error|sqlstate|unclosed quotation|query failed)", combined))
 
     calibrated = original
@@ -472,6 +511,23 @@ def calibrate_severity(finding: Dict[str, Any], evidence_entries: Optional[List[
         else:
             calibrated = "low"
             basis = "minor information disclosure"
+    elif cat in ("sensitive_data_exposure",):
+        if has_private_key or has_credentials or has_flag:
+            calibrated = "high"
+            basis = "exposed credential/PII material demonstrated in response"
+        else:
+            calibrated = "medium"
+            basis = "sensitive data exposure signal without confirmed secret value"
+    elif cat in ("authentication_bypass", "auth_bypass"):
+        if has_credentials or has_flag or "admin" in title or "privileged" in combined:
+            calibrated = "critical" if ("admin" in title or "privileged" in combined or has_flag) else "high"
+            basis = "authentication bypass with session/credential/privileged access demonstrated"
+        else:
+            calibrated = "high"
+            basis = "denied baseline request succeeded with session issuance"
+    elif cat in ("directory_listing",):
+        calibrated = "medium"
+        basis = "directory index/listing exposed in response"
     elif cat in ("open_redirect",):
         calibrated = "medium" if ("possible_open_redirect_location" in combined or "location" in combined) else "low"
         basis = "redirect location control demonstrated" if calibrated == "medium" else "redirect hint only"
@@ -666,22 +722,15 @@ def promote_anomaly_finding(hit: Dict[str, Any], target_label: str = "") -> Opti
         )
     judge = hit.get("judge") if isinstance(hit.get("judge"), dict) else {}
     judge_signals = " ".join(str(s) for s in (hit.get("judge", {}).get("signals") or [])) if isinstance(hit.get("judge"), dict) else ""
-    # Generic verbose-error/stack-trace promotion (including via judge predicates)
-    # when a payload caused a response delta with an error signature.
-    changed = bool(
-        status != hit.get("baseline_status")
-        or hit.get("shape_changed")
-        or abs(int(hit.get("delta_length") or 0)) > 0
-        or "error:" in judge_signals
-        or signals
+    # Generic verbose-error/stack-trace promotion requires evidence that the
+    # error signature is NEW relative to the baseline.  A page whose baseline
+    # already contains an error/stack trace (or CSS named #stacktrace) must not
+    # be promoted as payload-induced disclosure.
+    new_error_signal = "error:" in judge_signals
+    status_error_transition = (
+        status in (500, 502, 503, 504) and hit.get("baseline_status") not in (500, 502, 503, 504)
     )
-    if changed and VERBOSE_ERROR_RE.search(body) and (
-        status != hit.get("baseline_status")
-        or abs(int(hit.get("delta_length") or 0)) > 0
-        or hit.get("shape_changed")
-        or "error:" in judge_signals
-        or judge.get("evidence_level") == "strong"
-    ):
+    if (new_error_signal or status_error_transition) and VERBOSE_ERROR_RE.search(_visible_error_text(body)):
         return cand(
             "information_disclosure",
             f"Verbose error/stack trace disclosure for {target_label or 'target parameter'}",
@@ -689,7 +738,7 @@ def promote_anomaly_finding(hit: Dict[str, Any], target_label: str = "") -> Opti
             0.84,
             "Return generic error responses and log detailed errors server-side.",
         )
-    if changed and any(tok in judge_signals for tok in ("error:syntax_error", "error:exception", "error:stack_trace", "error:verbose_error")):
+    if "error:verbose_error" in judge_signals or "error:stack_trace" in judge_signals:
         return cand(
             "information_disclosure",
             f"Verbose error/stack trace disclosure for {target_label or 'target parameter'}",
@@ -785,10 +834,18 @@ def validate_report_snapshot(report: Dict[str, Any]) -> Dict[str, Any]:
     # Executed intents must appear in the intent/round table.
     rounds = out.get("rounds") if isinstance(out.get("rounds"), list) else []
     intents = out.get("intents") if isinstance(out.get("intents"), dict) else {}
+    terminal_status = str(out.get("status") or out.get("task_status") or "").lower()
+    running_intents = int(intents.get("intents_running") or 0)
+    if terminal_status in ("done", "interrupted", "timeout", "blocked", "failed") and running_intents > 0:
+        errors.append(f"terminal task snapshot has {running_intents} running intent(s)")
     executed = int(intents.get("intents_completed") or 0) + int(intents.get("intents_failed") or 0)
     rounds_executed = sum(1 for r in rounds if isinstance(r, dict) and r.get("status") in ("completed", "failed"))
     if executed and rounds_executed < executed:
         errors.append(f"executed intents omitted from rounds table ({rounds_executed}/{executed})")
+    report_errors = out.get("errors") if isinstance(out.get("errors"), list) else []
+    crash_count = sum(1 for e in report_errors if "worker" in str(e).lower() and "crashed" in str(e).lower())
+    if crash_count:
+        errors.append(f"{crash_count} worker crash error(s) recorded in terminal snapshot")
     # Chain labels: graph-derived mapped depth is never verified multi-endpoint chains.
     chain_metrics = out.get("chain_metrics") if isinstance(out.get("chain_metrics"), dict) else {}
     confirmed_chains = chain_metrics.get("confirmed_chains")
@@ -818,7 +875,10 @@ def validate_report_snapshot(report: Dict[str, Any]) -> Dict[str, Any]:
         telemetry["adjusted_total_tokens"] = total_tokens
         telemetry["token_accounting"] = "input+output+reasoning"
         if rounds:
-            telemetry["total_payloads_tested"] = sum(int(r.get("payloads_tested") or 0) for r in rounds if isinstance(r, dict))
+            round_payloads = sum(int(r.get("payloads_tested") or 0) for r in rounds if isinstance(r, dict))
+            telemetry["total_payloads_tested"] = max(
+                round_payloads, int(telemetry.get("total_payloads_tested") or 0)
+            )
             telemetry["raw_payloads_tested"] = telemetry["total_payloads_tested"]
         telemetry["tokens_per_finding"] = round(total_tokens / len(findings), 1) if findings else None
         wl = out.get("workflow_ledger") if isinstance(out.get("workflow_ledger"), dict) else {}
@@ -1447,6 +1507,11 @@ class FindingsStore:
                 return True
         return False
 
+    def has_bound_proof(self, finding_id: str) -> bool:
+        with self._lock:
+            f = self.findings.get(finding_id)
+            return bool(f and self._has_bound_proof(f))
+
     def mark_verification(
         self,
         finding_id: str,
@@ -1681,8 +1746,10 @@ class FindingsStore:
             workflow_path = self.path
             report_json_path = os.path.join(self.task_dir, "report.json")
             report_md_path = os.path.join(self.task_dir, "report.md")
+            # Source-of-truth workflow store keeps the full (mode 0600) evidence
+            # needed for later retester replay (e.g. session headers); public
+            # exports/report below stay redacted and sanitized.
             workflow = self.to_dict()
-            workflow["findings"] = copy.deepcopy(public)
             workflow["leads"] = copy.deepcopy(leads)
             report = copy.deepcopy(base_report or {})
             if extra:

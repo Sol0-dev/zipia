@@ -49,7 +49,7 @@ Short help is available with `zipia --help`, `zipia fuzz --help`, `zipia auth --
 
 ## Live exploration graph
 
-A full-stack live graph web app starts automatically at run start on a free localhost port — no setup needed. Zipia prints:
+A full-stack live graph web app starts automatically at run start on a free localhost port. No setup needed. Zipia prints:
 
 ```text
 :: Graph : live at http://127.0.0.1:<port>/graph.html
@@ -63,7 +63,7 @@ The **Findings** tab renders expandable report cards with severity/category/conf
 
 ## Evidence-gated findings, PoC and edge dedup
 
-Agent findings are **accepted only with complete request+response proof** (bound evidence). Unproven model claims are routed to `findings/leads.json` and the **Unconfirmed Leads** report section — never counted as findings. Every accepted finding includes a copy-paste reproducible **PoC** (curl command, raw HTTP request and expected status/markers) generated before the intent/cycle completes.
+Agent findings are **accepted only with complete request+response proof** (bound evidence). Unproven model claims are routed to `findings/leads.json` and the **Unconfirmed Leads** report section. They are never counted as findings. Every accepted finding includes a copy-paste reproducible **PoC** (curl command, raw HTTP request and expected status/markers) generated before the intent/cycle completes.
 
 Dedup uses canonical intent keys plus exploration-graph `derived_from` / `proves` edges: a planner re-exploring the same endpoint/parameter under a reworded intent is rejected (`duplicate_explored_intent`), and findings on the same endpoint/root cause are merged into the existing finding with `occurrences` instead of creating near-duplicates.
 
@@ -78,7 +78,7 @@ Every observed response (baseline, fuzz hits, authz, multi-parameter probes, cap
 
 ## Request pacing / noise profile
 
-Target HTTP requests made by Zipia (mapping, auth, agents, retester) can be paced per host with a token bucket, bounded concurrency, jitter, 429/503 `Retry-After` backoff and short GET caching/coalescing — the same governor model as ARTEX egress. Default is `off` (unchanged behaviour).
+Target HTTP requests made by Zipia (mapping, auth, agents, retester) can be paced per host with a token bucket, bounded concurrency, jitter, 429/503 `Retry-After` backoff and short GET caching/coalescing. It uses the same governor model as ARTEX egress. Default is `off` (unchanged behaviour).
 
 ```bash
 zipia fuzz -u 'http://target.local/FUZZ' --noise-profile quiet
@@ -90,7 +90,7 @@ Profiles: `quiet` (2 req/s per host, burst 4, 1 in flight), `balanced` (5 req/s,
 
 ## Interruptible sleep
 
-- **Agent `sleep` tool**: `agent.sleep.SleepTool` / `run_sleep(seconds, cancel)` matches the ARTEX/Norma contract: seconds 1–3600 (clamped), read-only and concurrent, returns `slept Ns` or `sleep interrupted`.
+- **Agent `sleep` tool**: `agent.sleep.SleepTool` / `run_sleep(seconds, cancel)` matches the ARTEX/Norma contract: seconds 1-3600 (clamped), read-only and concurrent, returns `slept Ns` or `sleep interrupted`.
 - **Planner sleep intents**: `direction: "sleep"` with optional `seconds` waits for delayed/time-based effects, callbacks or cooldowns; the wait is interrupted immediately when the task pauses/stops and records a `tool_output` fact on completion.
 - **Task/worker sleep state**: each worker exposes `sleeping`/`sleep_reason`/`sleep_until` while waiting (and records a `sleep` trace step); the task graph exposes a `sleep` state (`active`, `reason`, `started_at`, `until`) during planner idle/cooldown backoff, waking early on graph changes, timeout or Ctrl+C.
 
@@ -143,7 +143,7 @@ Every command auto-connects to the shared default task (`runs/default_task`) and
 
 - Pass `--goal "..."` explicitly, or inherit the previous default-task goal.
 - If no goal exists yet, Zipia derives a safe goal from the target.
-- `fuzz`, `auth`, `task`, and `retest` all update the default task goal/links automatically — no extra flag needed.
+- `fuzz`, `auth`, `task`, and `retest` all update the default task goal/links automatically. No extra flag needed.
 
 ```bash
 # Fuzz with an AI instruction/goal
@@ -213,13 +213,55 @@ Core options only; everything else is automatic with sensible defaults.
 --model NAME           Choose a model
 --insecure             Disable TLS verification
 --output DIR           Output folder (default runs/<timestamp>)
+--v7 / --no-v7         Enable/disable all v7 upgrades (default: off; env ZIPIA_V7=1)
+--v7-features LIST     Enable selected v7 upgrades (brain,testability,coverage,discovery,scheduler,evidence)
 -q, --quiet, --silent  Suppress all output (equivalent flags; 0 bytes/0 lines)
   --silent-verify        Bounded self-terminating silent verification (task mode, reserved verification budget)
 ```
 
 Task mode adds `--goal`, `--workers`, `--task-timeout`, `--once`, and `--no-retest`.
 
-By default `zipia task` runs **continuously** — it keeps digging after goals are proven (proofs are recorded as milestones and the goal renews) until you press **Ctrl+C**. On interrupt it stops gracefully, retests findings, and writes the report. Use `--once` to stop when goals are proven, or `--task-timeout SEC` if you want an explicit wall-clock limit.
+By default `zipia task` runs **continuously**. It keeps digging after goals are proven (proofs are recorded as milestones and the goal renews) until you press **Ctrl+C**. On interrupt it stops gracefully, retests findings, and writes the report. Use `--once` to stop when goals are proven, or `--task-timeout SEC` if you want an explicit wall-clock limit.
+
+## ZIPIA v7 upgrades (one switch, six superpowers)
+
+ZIPIA v7 is built into the same Zipia you already know. Turn on all six upgrades with one flag:
+
+```bash
+zipia fuzz -u 'http://target.local/' --v7 --goal "Blindly map and test the target"
+```
+
+Prefer to try one upgrade at a time? Use `--v7-features` or the matching env var. The default is legacy mode, so you can compare old and new runs side by side.
+
+| Superpower | Env flag | What it does in plain English |
+| --- | --- | --- |
+| Smart AI brain | `ZIPIA_V7_BRAIN=1` | Saves tokens by skipping obvious rounds, sending only changes, caching decisions, and ranking the most useful context first. |
+| Test, skip, or defer | `ZIPIA_V7_TESTABILITY=1` | Gives every candidate a clear TEST, SKIP, or DEFER decision with a reason, a confidence score, and context you can audit. |
+| Live coverage ledger | `ZIPIA_V7_COVERAGE=1` | Writes `coverage_ledger.json` so you can see what was found, tested, and verified, and turns gaps into new tasks. |
+| Deep discovery | `ZIPIA_V7_DISCOVERY=1` | Finds hidden routes in JavaScript, source maps, OpenAPI diffs, sibling paths, response links, and state changes, then checks scope and budget before testing. |
+| Smart scheduler and chaining | `ZIPIA_V7_SCHEDULER=1` | Explores broadly early, investigates evidence in the middle, and verifies gaps late. Chains only run from verified evidence and stay within depth and budget limits. |
+| Evidence and outcomes | `ZIPIA_V7_EVIDENCE=1` | Confirms findings only with solid evidence, checks for baseline drift, deduplicates by root cause, tracks reproduction history, and feeds outcomes back into prioritization. |
+
+Quick controls:
+
+```bash
+zipia fuzz -u 'http://target.local/' --v7                    # turn on all six
+zipia fuzz -u 'http://target.local/' --v7-features brain,coverage
+zipia fuzz -u 'http://target.local/' --no-v7                 # legacy mode
+ZIPIA_V7=1 zipia fuzz -u 'http://target.local/'
+```
+
+Feature names for `--v7-features`: `brain`, `testability`, `coverage`, `discovery`, `scheduler`, `evidence`.
+Scheduler limits: `ZIPIA_V7_MAX_CHAIN_DEPTH` (default 2), `ZIPIA_V7_MAX_CHAIN_TASKS` (default 20), and `ZIPIA_V7_MAX_CHAIN_REQUESTS` (default 100).
+
+New files your run can produce:
+
+- `coverage_ledger.json` - endpoints, parameters, headers, cookies, categories, auth contexts, and status
+- `testability_ledger.json` - TEST, SKIP, and DEFER decisions in task mode
+- `brain/decision_cache.json` - cached AI decisions for faster, cheaper reruns
+- `findings/outcome_feedback.json` - confirmed outcomes that guide future testing
+
+Every upgrade is deterministic first, evidence driven, and safe by default. Unsupported claims stay in `findings/leads.json` and are never counted as confirmed findings.
 
 ## Utility commands
 

@@ -19,6 +19,7 @@ DIST = os.path.join(ROOT, "dist")
 OUT = os.path.join(DIST, "zipia")
 FILES = [
     "zipia.py",
+    "zipia_v7.py",
     "zipia_brain.py",
     "zipia_auth.py",
     "zipia_frameworks.py",

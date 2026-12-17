@@ -11,7 +11,8 @@ from __future__ import annotations
 import glob
 import os
 import re
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 SECLISTS_SEARCH_PATHS = [
     "/usr/share/seclists",
@@ -91,6 +92,10 @@ def find_seclists_dir(explicit: Optional[str] = None) -> Optional[str]:
 
 def _split_tokens(values: Optional[Iterable[str]]) -> List[str]:
     out: List[str] = []
+    if values is None:
+        return out
+    if isinstance(values, str):
+        values = [values]
     for value in values or []:
         for part in str(value).split(","):
             token = part.strip()
@@ -316,6 +321,81 @@ def _sanitize_meta(payload: str, category: str, technique: str, rationale: str) 
         "technique": technique[:160],
         "rationale": rationale[:300],
     }
+
+
+SIBLING_ROUTE_WORDS = (
+    "export", "search", "list", "all", "new", "create", "edit", "update", "details",
+    "settings", "config", "debug", "batch", "import", "download", "upload", "me",
+    "current", "count", "stats", "health", "metadata", "raw", "public", "private",
+    "admin", "internal", "manage", "api", "v1", "v2",
+)
+
+
+def sibling_route_paths(
+    path: str,
+    limit: int = 12,
+    words: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """Deterministically generate bounded sibling route path candidates.
+
+    Used by v7 deep/hidden discovery. Candidates always remain paths under the
+    same origin and are later gated by scope/reachability/request-budget logic.
+    """
+    raw = str(path or "").split("?", 1)[0].strip()
+    if not raw:
+        return []
+    if raw.startswith(("http://", "https://")):
+        raw = urlparse(raw).path or "/"
+    raw = "/" + raw.lstrip("/")
+    if raw != "/" and raw.endswith("/"):
+        raw = raw.rstrip("/")
+    if raw == "/":
+        return []
+    segments = [s for s in raw.split("/") if s]
+    if not segments:
+        return []
+    word_list = list(words or SIBLING_ROUTE_WORDS)
+    out: List[str] = []
+    seen: set = {raw}
+
+    def add(candidate: str) -> None:
+        cand = "/" + str(candidate or "").strip("/")
+        if not cand or cand == "/" or cand == raw:
+            return
+        if cand in seen or len(cand) > 180:
+            return
+        seen.add(cand)
+        out.append(cand)
+
+    # Object/id variants on collection-ish paths.
+    last = segments[-1]
+    if not re.match(r"^(?:\d+|\{[^}]+\}|:[A-Za-z0-9_]+)$", last):
+        add(raw + "/1")
+        add(raw + "/me")
+    # API version bump siblings.
+    for idx, seg in enumerate(segments):
+        m = re.match(r"^v(\d+)$", seg, re.I)
+        if m:
+            nxt = f"v{int(m.group(1)) + 1}"
+            bumped = segments[:idx] + [nxt] + segments[idx + 1 :]
+            add("/" + "/".join(bumped))
+            break
+    # Admin/internal prefix variants.
+    add("/admin" + raw)
+    add("/internal" + raw)
+    # Suffix siblings under the same collection/parent.
+    for word in word_list:
+        add(raw + "/" + word)
+        if len(out) >= limit:
+            break
+    # Word siblings replacing the last path segment under the same parent.
+    parent = "/" + "/".join(segments[:-1]) if len(segments) > 1 else ""
+    if parent:
+        for word in word_list:
+            add(parent.rstrip("/") + "/" + word)
+            if len(out) >= limit:
+                break
+    return out[: max(1, int(limit or 12))]
 
 
 def collect_wordlists(

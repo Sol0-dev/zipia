@@ -32,7 +32,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import unquote, unquote_plus, urlparse
 from agent.encoding import (
     apply_chain_spec,
@@ -1339,6 +1339,1180 @@ def _extract_resources(text: str, base_url: str, limit: int = 20) -> List[Dict[s
                 seen.add(key)
                 found.append({"kind": "id", "value": val})
     return found[:limit]
+
+
+# ---------------------------------------------------------------------------
+# v7 #3: Active Coverage Ledger (persistent, gap-intent generator)
+# ---------------------------------------------------------------------------
+import datetime as _dt
+
+
+def _utcnow_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).isoformat()
+
+
+def _cov_endpoint_key(method: str, url: str, path: str = "") -> str:
+    method = str(method or "GET").upper()
+    if not path:
+        try:
+            path = urlparse(str(url or "")).path or "/"
+        except Exception:
+            path = str(url or "/")
+    try:
+        host = urlparse(str(url or "")).netloc
+    except Exception:
+        host = ""
+    if host:
+        return f"{method} {host}{path or '/'}"
+    return f"{method} {path or '/'}"
+
+
+def _cov_url_path(url: str) -> str:
+    try:
+        p = urlparse(str(url or ""))
+        return p.path or "/"
+    except Exception:
+        return "/"
+
+
+class CoverageLedger:
+    """Persistent coverage ledger for endpoints/parameters/headers/cookies,
+    test categories, authentication contexts, execution and verification state.
+
+    Its gap list is converted into planner/task-engine intents by
+    ``generate_gap_tasks`` so coverage actively drives task selection without
+    introducing a separate scheduler.
+    """
+
+    def __init__(self, path: Optional[str] = None, *, target: str = "", scope_origins: Optional[Sequence[str]] = None) -> None:
+        self.path = path
+        self.target = target
+        self.scope_origins = list(scope_origins or [])
+        self.data: Dict[str, Any] = {
+            "schema_version": 1,
+            "kind": "zipia_coverage_ledger",
+            "target": target,
+            "created_at": _utcnow_iso(),
+            "updated_at": _utcnow_iso(),
+            "endpoints": {},
+            "parameters": {},
+            "headers": {},
+            "cookies": {},
+            "categories": {},
+            "auth_contexts": {},
+            "history": [],
+        }
+        if path and os.path.exists(path):
+            self.load()
+
+    # -- internal helpers -------------------------------------------------
+    def _touch(self) -> None:
+        self.data["updated_at"] = _utcnow_iso()
+
+    def _history(self, entry: Dict[str, Any]) -> None:
+        hist = self.data.setdefault("history", [])
+        hist.append({"at": _utcnow_iso(), **entry})
+        if len(hist) > 600:
+            self.data["history"] = hist[-600:]
+
+    def _ensure_endpoint(
+        self,
+        *,
+        method: str = "GET",
+        url: str = "",
+        path: str = "",
+        endpoint: Optional[Any] = None,
+        source: str = "",
+        risk_score: int = 0,
+    ) -> Dict[str, Any]:
+        if isinstance(endpoint, Mapping):
+            method = str(endpoint.get("method") or method or "GET")
+            url = str(endpoint.get("url") or url or "")
+            path = str(endpoint.get("path") or path or _cov_url_path(url))
+        elif endpoint and not url:
+            text = str(endpoint)
+            if " " in text and text.split(" ", 1)[0].isupper():
+                meth, rest = text.split(" ", 1)
+                method, url = meth, rest if "://" in rest else ""
+                path = path or _cov_url_path(rest)
+            else:
+                url = text
+        path = path or _cov_url_path(url)
+        key = _cov_endpoint_key(method, url, path)
+        endpoints = self.data.setdefault("endpoints", {})
+        entry = endpoints.get(key)
+        if entry is None:
+            entry = {
+                "key": key,
+                "method": str(method or "GET").upper(),
+                "url": url,
+                "path": path,
+                "sources": [],
+                "risk_score": int(risk_score or 0),
+                "execution_status": "mapped" if (url or path) else "not_tested",
+                "verification_status": "unverified",
+                "attempts": 0,
+                "signals": [],
+                "categories": {},
+                "params": [],
+                "created_at": _utcnow_iso(),
+                "last_executed_at": None,
+                "last_verified_at": None,
+            }
+            endpoints[key] = entry
+        if source and source not in entry["sources"]:
+            entry["sources"].append(source)
+        if url and not entry.get("url"):
+            entry["url"] = url
+        if path and (not entry.get("path") or entry.get("path") == "/"):
+            entry["path"] = path
+        if risk_score:
+            entry["risk_score"] = max(int(entry.get("risk_score") or 0), int(risk_score))
+        return entry
+
+    def _ensure_param(
+        self,
+        ep: Dict[str, Any],
+        *,
+        name: str,
+        location: str = "query",
+        source: str = "",
+        tags: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        name = str(name or "")[:120]
+        location = str(location or "query").lower()
+        key = f"{ep['key']}|{location}:{name}"
+        params = self.data.setdefault("parameters", {})
+        entry = params.get(key)
+        if entry is None:
+            entry = {
+                "key": key,
+                "endpoint_key": ep["key"],
+                "endpoint": ep.get("path") or ep.get("url") or "",
+                "method": ep.get("method") or "GET",
+                "url": ep.get("url") or "",
+                "name": name,
+                "location": location,
+                "source": source,
+                "tags": list(tags or [])[:12],
+                "execution_status": "mapped",
+                "verification_status": "unverified",
+                "attempts": 0,
+                "signals": [],
+                "categories": {},
+                "desired_categories": self._desired_categories(tags or [], name, location),
+                "created_at": _utcnow_iso(),
+                "last_executed_at": None,
+                "last_verified_at": None,
+            }
+            params[key] = entry
+        else:
+            for tag in tags or []:
+                if tag not in entry.setdefault("tags", []):
+                    entry["tags"].append(tag)
+            entry["desired_categories"] = sorted(
+                set(entry.get("desired_categories") or []) | set(self._desired_categories(tags or [], name, location))
+            )
+        if name and name not in ep.setdefault("params", []):
+            ep["params"].append(name)
+        return entry
+
+    @staticmethod
+    def _desired_categories(tags: Sequence[str], name: str, location: str) -> List[str]:
+        tagset = {str(t).lower() for t in tags or []}
+        out: List[str] = []
+        if tagset & {"injection-candidate", "search"} or name.lower() in ("q", "query", "search", "id", "filter", "sort"):
+            out += ["sqli", "xss", "ssti"]
+        if tagset & {"sqli-candidate"}:
+            out.append("sqli")
+        if tagset & {"xss-candidate"}:
+            out.append("xss")
+        if tagset & {"lfi-candidate", "path-parameter"}:
+            out.append("lfi")
+        if tagset & {"bola-candidate", "object-id", "auth-required"} or location in ("path", "cookie"):
+            out.append("authz")
+        if tagset & {"ssrf-candidate"}:
+            out.append("ssrf")
+        if tagset & {"header-injection-candidate"} or location == "header":
+            out.append("crlf")
+        if not out:
+            out.append("generic")
+        return sorted(set(out))
+
+    # -- recording --------------------------------------------------------
+    def record_auth_context(self, name: str, *, authenticated: bool = False, required: bool = False, status: str = "available") -> Dict[str, Any]:
+        key = str(name or "anonymous").lower()
+        ctxs = self.data.setdefault("auth_contexts", {})
+        entry = ctxs.get(key)
+        if entry is None:
+            entry = {
+                "name": key,
+                "authenticated": bool(authenticated),
+                "required": bool(required),
+                "status": status,
+                "executions": 0,
+                "verified": 0,
+                "categories": {},
+                "endpoints": [],
+            }
+            ctxs[key] = entry
+        else:
+            entry["authenticated"] = bool(entry.get("authenticated") or authenticated)
+            entry["required"] = bool(entry.get("required") or required)
+            if status:
+                entry["status"] = status
+        return entry
+
+    def record_mapping(self, surface_map: Optional[Mapping[str, Any]], *, auth_contexts: Optional[Sequence[Any]] = None) -> None:
+        sm = surface_map if isinstance(surface_map, Mapping) else {}
+        if sm.get("origin") and not self.scope_origins:
+            self.scope_origins = [str(sm.get("origin"))]
+        for ep_raw in sm.get("endpoints") or []:
+            if not isinstance(ep_raw, Mapping):
+                continue
+            ep = self._ensure_endpoint(
+                endpoint=ep_raw,
+                source=str((ep_raw.get("sources") or [""])[0]),
+                risk_score=int(ep_raw.get("risk_score") or 0),
+            )
+            for p in ep_raw.get("params") or []:
+                if not isinstance(p, Mapping) or not p.get("name"):
+                    continue
+                param = self._ensure_param(
+                    ep,
+                    name=str(p.get("name")),
+                    location=str(p.get("location") or "query"),
+                    source=str(p.get("source") or ""),
+                    tags=p.get("tags") or [],
+                )
+                if param["location"] == "cookie":
+                    self._ensure_cookie(param["name"])
+                if param["location"] == "header":
+                    self._ensure_header(param["name"], direction="request")
+            for hname in ep_raw.get("request_headers") or []:
+                self._ensure_header(str(hname), direction="request")
+            for hname in ep_raw.get("response_headers") or []:
+                self._ensure_header(str(hname), direction="response")
+        for h in sm.get("custom_headers") or []:
+            if isinstance(h, Mapping) and h.get("name"):
+                self._ensure_header(str(h.get("name")), direction=str(h.get("direction") or "request"))
+        self.record_auth_context("anonymous", authenticated=False, required=True)
+        for ident in auth_contexts or []:
+            if isinstance(ident, Mapping):
+                name = str(ident.get("name") or "primary")
+                self.record_auth_context(
+                    name,
+                    authenticated=bool(ident.get("authenticated")),
+                    required=bool(ident.get("required", True)),
+                )
+            elif ident:
+                self.record_auth_context(str(ident), authenticated=str(ident).lower() != "anonymous", required=True)
+        self._touch()
+        self.save()
+
+    def _ensure_header(self, name: str, *, direction: str = "request") -> Dict[str, Any]:
+        key = str(name or "").strip().lower()
+        headers = self.data.setdefault("headers", {})
+        entry = headers.get(key)
+        if entry is None:
+            entry = {
+                "name": str(name)[:120],
+                "direction": direction,
+                "execution_status": "mapped",
+                "tested": False,
+                "attempts": 0,
+                "categories": {},
+            }
+            headers[key] = entry
+        return entry
+
+    def _ensure_cookie(self, name: str) -> Dict[str, Any]:
+        key = str(name or "").strip().lower()
+        cookies = self.data.setdefault("cookies", {})
+        entry = cookies.get(key)
+        if entry is None:
+            entry = {
+                "name": str(name)[:120],
+                "execution_status": "mapped",
+                "tested": False,
+                "attempts": 0,
+                "categories": {},
+            }
+            cookies[key] = entry
+        return entry
+
+    def record_execution(
+        self,
+        *,
+        endpoint: Optional[Any] = None,
+        method: str = "GET",
+        url: str = "",
+        path: str = "",
+        param: Optional[str] = None,
+        location: str = "query",
+        category: str = "",
+        auth_context: str = "anonymous",
+        status: str = "executed",
+        signals: Optional[Sequence[Any]] = None,
+        request_url: str = "",
+        count: int = 1,
+    ) -> Dict[str, Any]:
+        ep = self._ensure_endpoint(method=method, url=url or request_url, path=path, endpoint=endpoint)
+        sig_list = [str(s) for s in (signals or []) if s]
+        ep["execution_status"] = status or "executed"
+        ep["attempts"] = int(ep.get("attempts") or 0) + max(1, int(count or 1))
+        ep["last_executed_at"] = _utcnow_iso()
+        for sig in sig_list:
+            if sig not in ep.setdefault("signals", []):
+                ep["signals"].append(sig[:160])
+        if sig_list:
+            ep["verification_status"] = "observed"
+        cat = str(category or "generic").strip().lower()
+        cat_entry = self.data.setdefault("categories", {}).setdefault(
+            cat, {"name": cat, "status": "unverified", "executions": 0, "verified": 0, "endpoints": [], "parameters": []}
+        )
+        cat_entry["executions"] = int(cat_entry.get("executions") or 0) + max(1, int(count or 1))
+        if ep["key"] not in cat_entry["endpoints"]:
+            cat_entry["endpoints"].append(ep["key"])
+        ep_cat = ep.setdefault("categories", {}).setdefault(cat, {"status": "executed", "attempts": 0, "signals": 0})
+        ep_cat["attempts"] = int(ep_cat.get("attempts") or 0) + max(1, int(count or 1))
+        ep_cat["status"] = status or "executed"
+        if sig_list:
+            ep_cat["signals"] = int(ep_cat.get("signals") or 0) + len(sig_list)
+        param_entry: Optional[Dict[str, Any]] = None
+        if param:
+            param_entry = self._ensure_param(ep, name=str(param), location=str(location or "query"))
+            param_entry["execution_status"] = status or "executed"
+            param_entry["attempts"] = int(param_entry.get("attempts") or 0) + max(1, int(count or 1))
+            param_entry["last_executed_at"] = _utcnow_iso()
+            if sig_list:
+                param_entry["verification_status"] = "observed"
+                for sig in sig_list:
+                    if sig not in param_entry.setdefault("signals", []):
+                        param_entry["signals"].append(sig[:160])
+            pcat = param_entry.setdefault("categories", {}).setdefault(cat, {"status": "executed", "attempts": 0, "signals": 0})
+            pcat["attempts"] = int(pcat.get("attempts") or 0) + max(1, int(count or 1))
+            pcat["status"] = status or "executed"
+            if sig_list:
+                pcat["signals"] = int(pcat.get("signals") or 0) + len(sig_list)
+            pkey = param_entry["key"]
+            if pkey not in cat_entry["parameters"] and len(cat_entry["parameters"]) < 200:
+                cat_entry["parameters"].append(pkey)
+            if param_entry["location"] == "cookie":
+                ck = self._ensure_cookie(param_entry["name"])
+                ck["tested"] = True
+                ck["execution_status"] = "executed"
+                ck["attempts"] = int(ck.get("attempts") or 0) + 1
+            elif param_entry["location"] == "header":
+                hd = self._ensure_header(param_entry["name"], direction="request")
+                hd["tested"] = True
+                hd["execution_status"] = "executed"
+                hd["attempts"] = int(hd.get("attempts") or 0) + 1
+                hd.setdefault("categories", {})[cat] = {"status": "executed", "attempts": int((hd.get("categories", {}).get(cat) or {}).get("attempts") or 0) + 1}
+        ctx_key = str(auth_context or "anonymous").lower()
+        ctx = self.record_auth_context(ctx_key, authenticated=ctx_key != "anonymous")
+        ctx["executions"] = int(ctx.get("executions") or 0) + max(1, int(count or 1))
+        if ep["key"] not in ctx.setdefault("endpoints", []) and len(ctx["endpoints"]) < 200:
+            ctx["endpoints"].append(ep["key"])
+        ctx.setdefault("categories", {})[cat] = int((ctx.get("categories", {}).get(cat) or 0) + 1)
+        if cat_entry["status"] == "unverified":
+            cat_entry["status"] = "tested"
+        self._history(
+            {
+                "event": "execution",
+                "endpoint": ep["key"],
+                "param": param,
+                "location": location if param else "",
+                "category": cat,
+                "auth_context": ctx_key,
+                "status": status,
+                "signals": sig_list[:6],
+            }
+        )
+        self._touch()
+        self.save()
+        return {"endpoint": ep, "parameter": param_entry, "category": cat_entry, "auth_context": ctx}
+
+    def record_execution_from_hit(self, hit: Mapping[str, Any]) -> Dict[str, Any]:
+        h = hit if isinstance(hit, Mapping) else {}
+        url = str(h.get("url") or "")
+        endpoint_label = str(h.get("endpoint") or h.get("target_label") or "")
+        method = str(h.get("target_method") or "GET")
+        if not url and endpoint_label.startswith(("http://", "https://")):
+            url = endpoint_label
+        param = h.get("param") or h.get("parameter")
+        if isinstance(param, (list, tuple)):
+            param = None
+        return self.record_execution(
+            endpoint=endpoint_label or None,
+            method=method,
+            url=url,
+            path=str(h.get("path") or ""),
+            param=str(param) if param else None,
+            location=str(h.get("target_location") or h.get("location") or "query"),
+            category=str(h.get("category") or "generic"),
+            auth_context=str(h.get("identity") or h.get("auth_context") or "anonymous"),
+            signals=h.get("signals") or [],
+        )
+
+    def record_verification(
+        self,
+        *,
+        verified: bool = True,
+        endpoint: Optional[Any] = None,
+        method: str = "GET",
+        url: str = "",
+        path: str = "",
+        param: Optional[str] = None,
+        location: str = "query",
+        category: str = "",
+        auth_context: str = "anonymous",
+        promotion_tier: str = "",
+        outcome: str = "",
+        finding: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        if isinstance(finding, Mapping):
+            category = category or str(finding.get("category") or "generic")
+            auth_context = auth_context or str(finding.get("identity") or "anonymous")
+            verified = bool(finding.get("verified", verified))
+            promotion_tier = promotion_tier or str(finding.get("promotion_tier") or "")
+            if not url:
+                url = _finding_request_url(finding)
+            if not endpoint:
+                endpoint = url
+        ep = self._ensure_endpoint(method=method, url=url, path=path, endpoint=endpoint)
+        status = "verified" if verified else "needs_verification"
+        ep["verification_status"] = status
+        if verified:
+            ep["last_verified_at"] = _utcnow_iso()
+        cat = str(category or "generic").strip().lower()
+        cat_entry = self.data.setdefault("categories", {}).setdefault(
+            cat, {"name": cat, "status": "unverified", "executions": 0, "verified": 0, "endpoints": [], "parameters": []}
+        )
+        if verified:
+            cat_entry["verified"] = int(cat_entry.get("verified") or 0) + 1
+            cat_entry["status"] = "verified"
+        ep.setdefault("categories", {}).setdefault(cat, {"status": "executed", "attempts": 0, "signals": 0})["status"] = status
+        if param:
+            param_entry = self._ensure_param(ep, name=str(param), location=str(location or "query"))
+            param_entry["verification_status"] = status
+            if verified:
+                param_entry["last_verified_at"] = _utcnow_iso()
+            param_entry.setdefault("categories", {}).setdefault(cat, {"status": "executed", "attempts": 0, "signals": 0})["status"] = status
+            if verified and param_entry["key"] not in cat_entry["parameters"] and len(cat_entry["parameters"]) < 200:
+                cat_entry["parameters"].append(param_entry["key"])
+        ctx = self.record_auth_context(str(auth_context or "anonymous").lower(), authenticated=str(auth_context or "anonymous").lower() != "anonymous")
+        if verified:
+            ctx["verified"] = int(ctx.get("verified") or 0) + 1
+            ctx["status"] = "verified"
+        self._history(
+            {
+                "event": "verification",
+                "endpoint": ep["key"],
+                "verified": bool(verified),
+                "category": cat,
+                "promotion_tier": promotion_tier,
+                "outcome": outcome,
+            }
+        )
+        self._touch()
+        self.save()
+        return {"endpoint": ep, "category": cat_entry, "auth_context": ctx}
+
+    def record_verification_from_finding(self, finding: Mapping[str, Any]) -> Dict[str, Any]:
+        data = finding.get("data") if isinstance(finding.get("data"), Mapping) else {}
+        param = str(data.get("param") or finding.get("param") or "") or None
+        location = str(data.get("location") or finding.get("location") or "query")
+        url = _finding_request_url(finding)
+        method = "GET"
+        for key in ("evidence_refs", "traffic"):
+            for ref in finding.get(key) or []:
+                if isinstance(ref, Mapping):
+                    req = ref.get("request") if isinstance(ref.get("request"), Mapping) else None
+                    if req:
+                        if req.get("url"):
+                            url = str(req.get("url"))
+                        method = str(req.get("method") or method).upper()
+                        break
+            if url:
+                break
+        category = str(finding.get("category") or "generic")
+        verified = bool(finding.get("verified", True))
+        if str(finding.get("promotion_tier") or "") in ("lead", "needs_revalidation", "rejected"):
+            verified = False
+        return self.record_verification(
+            finding=finding,
+            verified=verified,
+            url=url,
+            method=method,
+            param=param,
+            location=location,
+            category=category,
+            auth_context=str(finding.get("identity") or "anonymous"),
+        )
+
+    # -- gaps and task generation ----------------------------------------
+    def gaps(self, desired_categories: Optional[Sequence[str]] = None) -> List[Dict[str, Any]]:
+        gaps: List[Dict[str, Any]] = []
+        endpoints = self.data.get("endpoints") or {}
+        params = self.data.get("parameters") or {}
+        headers = self.data.get("headers") or {}
+        cookies = self.data.get("cookies") or {}
+        auth_contexts = self.data.get("auth_contexts") or {}
+        desired_global = [str(c).lower() for c in (desired_categories or [])]
+
+        for key, ep in endpoints.items():
+            exec_status = str(ep.get("execution_status") or "not_tested")
+            ver_status = str(ep.get("verification_status") or "unverified")
+            url = str(ep.get("url") or "")
+            method = str(ep.get("method") or "GET")
+            path = str(ep.get("path") or _cov_url_path(url))
+            if exec_status in ("not_tested", "mapped") and not any(
+                p.get("endpoint_key") == key for p in params.values()
+            ):
+                gaps.append(
+                    {
+                        "id": f"endpoint_unexecuted:{key}",
+                        "type": "endpoint_unexecuted",
+                        "priority": 55 + min(20, int(ep.get("risk_score") or 0) // 5),
+                        "endpoint": key,
+                        "method": method,
+                        "url": url,
+                        "path": path,
+                        "reason": f"endpoint {method} {path} mapped but never executed",
+                    }
+                )
+            if ver_status in ("observed", "needs_verification") and exec_status == "executed":
+                gaps.append(
+                    {
+                        "id": f"verification_pending:{key}",
+                        "type": "verification_pending",
+                        "priority": 70,
+                        "endpoint": key,
+                        "method": method,
+                        "url": url,
+                        "path": path,
+                        "reason": f"endpoint {method} {path} has observed/needs_verification state",
+                    }
+                )
+
+        for key, p in params.items():
+            exec_status = str(p.get("execution_status") or "mapped")
+            ver_status = str(p.get("verification_status") or "unverified")
+            ep_key = str(p.get("endpoint_key") or "")
+            base = {
+                "endpoint": ep_key,
+                "method": str(p.get("method") or "GET"),
+                "url": str(p.get("url") or ""),
+                "path": str(p.get("endpoint") or _cov_url_path(str(p.get("url") or ""))),
+                "param": p.get("name"),
+                "location": p.get("location") or "query",
+            }
+            if exec_status in ("mapped", "not_tested"):
+                inferred_cat = "authz" if "authz" in (p.get("desired_categories") or []) else ""
+                gaps.append(
+                    {
+                        "id": f"param_unexecuted:{key}",
+                        "type": "parameter_unexecuted",
+                        "priority": 60,
+                        "category": inferred_cat,
+                        "reason": f"parameter {p.get('location')}:{p.get('name')} never tested",
+                        **base,
+                    }
+                )
+            if ver_status in ("observed", "needs_verification") and exec_status == "executed":
+                gaps.append(
+                    {
+                        "id": f"param_verification_pending:{key}",
+                        "type": "verification_pending",
+                        "priority": 72,
+                        "category": next((c for c, v in (p.get("categories") or {}).items() if (v or {}).get("signals")), ""),
+                        "reason": f"parameter {p.get('name')} observed signal requires verification",
+                        **base,
+                    }
+                )
+            desired = desired_global or list(p.get("desired_categories") or ["generic"])
+            tested_cats = p.get("categories") or {}
+            for cat in desired:
+                cat_entry = tested_cats.get(cat)
+                if not cat_entry or str(cat_entry.get("status") or "") in ("", "mapped", "not_tested"):
+                    gaps.append(
+                        {
+                            "id": f"category_untested:{key}:{cat}",
+                            "type": "category_untested",
+                            "priority": 48 + min(12, int(p.get("attempts") or 0)),
+                            "category": cat,
+                            "reason": f"category {cat} not yet tested on {p.get('location')}:{p.get('name')}",
+                            **base,
+                        }
+                    )
+        for key, h in headers.items():
+            if str(h.get("execution_status") or "mapped") in ("mapped", "not_tested") or not h.get("tested"):
+                gaps.append(
+                    {
+                        "id": f"header_untested:{key}",
+                        "type": "header_untested",
+                        "priority": 35,
+                        "header": h.get("name"),
+                        "location": "header",
+                        "reason": f"custom header {h.get('name')} ({h.get('direction')}) untested",
+                    }
+                )
+        for key, c in cookies.items():
+            if str(c.get("execution_status") or "mapped") in ("mapped", "not_tested") or not c.get("tested"):
+                gaps.append(
+                    {
+                        "id": f"cookie_untested:{key}",
+                        "type": "cookie_untested",
+                        "priority": 38,
+                        "cookie": c.get("name"),
+                        "param": c.get("name"),
+                        "location": "cookie",
+                        "reason": f"cookie {c.get('name')} untested",
+                    }
+                )
+        for key, ctx in auth_contexts.items():
+            if bool(ctx.get("required")) and int(ctx.get("executions") or 0) == 0:
+                gaps.append(
+                    {
+                        "id": f"auth_context_missing:{key}",
+                        "type": "auth_context_missing",
+                        "priority": 66 if key != "anonymous" else 45,
+                        "auth_context": key,
+                        "location": "cookie" if key != "anonymous" else "query",
+                        "reason": f"authentication context {key} has no executed tests",
+                    }
+                )
+        gaps.sort(key=lambda g: (-int(g.get("priority") or 0), str(g.get("id") or "")))
+        return gaps
+
+    def generate_gap_tasks(
+        self,
+        engine: Optional[Any] = None,
+        *,
+        limit: int = 10,
+        phase: Optional[str] = None,
+        desired_categories: Optional[Sequence[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Convert coverage gaps into planner/task-engine intent dictionaries."""
+        phase_name = str(phase or "middle").lower()
+        gaps = self.gaps(desired_categories=desired_categories)
+        type_weight = {
+            "early": {
+                "endpoint_unexecuted": 12, "parameter_unexecuted": 15, "header_untested": 8,
+                "cookie_untested": 8, "category_untested": 10, "auth_context_missing": 7,
+                "verification_pending": 2,
+            },
+            "middle": {
+                "endpoint_unexecuted": 8, "parameter_unexecuted": 10, "category_untested": 14,
+                "auth_context_missing": 10, "verification_pending": 8, "header_untested": 6,
+                "cookie_untested": 6,
+            },
+            "late": {
+                "verification_pending": 20, "category_untested": 9, "parameter_unexecuted": 6,
+                "endpoint_unexecuted": 4, "auth_context_missing": 8, "header_untested": 3,
+                "cookie_untested": 3,
+            },
+        }.get(phase_name, {})
+        ranked = sorted(
+            gaps,
+            key=lambda g: (-(int(g.get("priority") or 0) + int(type_weight.get(g.get("type"), 0))), str(g.get("id") or "")),
+        )
+        tasks: List[Dict[str, Any]] = []
+        target_hint = self.target or ""
+        for g in ranked:
+            if len(tasks) >= max(1, int(limit or 10)):
+                break
+            url = str(g.get("url") or "") or target_hint
+            param = g.get("param") or ""
+            location = str(g.get("location") or "query")
+            category = str(g.get("category") or "")
+            gtype = str(g.get("type") or "gap")
+            if gtype == "verification_pending" or (phase_name == "late" and gtype == "verification_pending"):
+                direction = "verify"
+            elif category == "authz":
+                direction = "authz"
+            elif gtype in ("endpoint_unexecuted", "header_untested", "cookie_untested") and not param:
+                direction = "map" if gtype == "endpoint_unexecuted" else "probe"
+            else:
+                direction = "fuzz"
+            target = url
+            if target and "FUZZ" not in target:
+                if param and location == "query":
+                    try:
+                        sep = "&" if urlparse(target).query else "?"
+                        target = f"{target}{sep}{param}=FUZZ"
+                    except Exception:
+                        target = url
+                elif param and location == "path":
+                    try:
+                        p = urlparse(target)
+                        segs = [s for s in (p.path or "/").split("/")]
+                        if segs:
+                            segs[-1] = "FUZZ"
+                        target = p._replace(path="/".join(segs)).geturl()
+                    except Exception:
+                        target = url
+            target_spec = {
+                "url": target or url,
+                "method": str(g.get("method") or "GET"),
+                "param": param,
+                "location": location,
+                "category": category,
+                "auth_context": g.get("auth_context") or "",
+                "source": "coverage_ledger",
+                "risk_score": int(g.get("priority") or 0),
+            }
+            summary = f"Coverage gap [{gtype}]: {g.get('reason')}"[:240]
+            tasks.append(
+                {
+                    "summary": summary,
+                    "direction": direction,
+                    "target": target or url,
+                    "method": str(g.get("method") or "GET"),
+                    "param": param,
+                    "location": location,
+                    "category": category,
+                    "focus": f"close coverage gap: {g.get('reason')}",
+                    "priority": max(1, min(10, int(g.get("priority") or 50) // 10)),
+                    "dedupe_key": f"coverage:{g.get('id')}",
+                    "source": "coverage_ledger",
+                    "gap_type": gtype,
+                    "gap_id": g.get("id"),
+                    "target_spec": target_spec,
+                    "policy_source": "coverage_ledger",
+                }
+            )
+        return tasks
+
+    def summary(self) -> Dict[str, Any]:
+        eps = self.data.get("endpoints") or {}
+        params = self.data.get("parameters") or {}
+        headers = self.data.get("headers") or {}
+        cookies = self.data.get("cookies") or {}
+        cats = self.data.get("categories") or {}
+        ctxs = self.data.get("auth_contexts") or {}
+        ep_executed = sum(1 for e in eps.values() if e.get("execution_status") not in ("mapped", "not_tested", None))
+        ep_verified = sum(1 for e in eps.values() if e.get("verification_status") == "verified")
+        param_total = len(params)
+        param_tested = sum(1 for p in params.values() if p.get("execution_status") not in ("mapped", "not_tested", None))
+        param_verified = sum(1 for p in params.values() if p.get("verification_status") == "verified")
+        gaps = self.gaps()
+        return {
+            "target": self.target,
+            "endpoints": {"total": len(eps), "executed": ep_executed, "verified": ep_verified},
+            "parameters": {"total": param_total, "tested": param_tested, "verified": param_verified},
+            "headers": {"total": len(headers), "tested": sum(1 for h in headers.values() if h.get("tested"))},
+            "cookies": {"total": len(cookies), "tested": sum(1 for c in cookies.values() if c.get("tested"))},
+            "categories": {
+                "total": len(cats),
+                "tested": sum(1 for c in cats.values() if c.get("executions")),
+                "verified": [name for name, c in cats.items() if int(c.get("verified") or 0) > 0],
+            },
+            "auth_contexts": {
+                name: {"executions": int(c.get("executions") or 0), "verified": int(c.get("verified") or 0)}
+                for name, c in ctxs.items()
+            },
+            "gap_count": len(gaps),
+            "gap_types": _count_by(gaps, "type"),
+            "coverage_pct": {
+                "endpoints": round(ep_executed / len(eps), 3) if eps else 0.0,
+                "parameters": round(param_tested / param_total, 3) if param_total else 0.0,
+            },
+            "updated_at": self.data.get("updated_at"),
+        }
+
+    def to_dict(self) -> Dict[str, Any]:
+        return json.loads(json.dumps(self.data))
+
+    def save(self) -> None:
+        if not self.path:
+            return
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+            tmp = f"{self.path}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.data, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+    def load(self) -> None:
+        if not self.path or not os.path.exists(self.path):
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                self.data.update(data)
+                for key in ("endpoints", "parameters", "headers", "cookies", "categories", "auth_contexts", "history"):
+                    if not isinstance(self.data.get(key), (dict, list)):
+                        self.data[key] = {} if key != "history" else []
+        except Exception:
+            return
+
+
+def _count_by(items: Iterable[Dict[str, Any]], key: str) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    for item in items or []:
+        val = str(item.get(key) or "unknown")
+        out[val] = out.get(val, 0) + 1
+    return out
+
+
+def _finding_request_url(finding: Mapping[str, Any]) -> str:
+    for key in ("evidence_refs", "traffic"):
+        for ref in finding.get(key) or []:
+            if not isinstance(ref, Mapping):
+                continue
+            req = ref.get("request") if isinstance(ref.get("request"), Mapping) else ref
+            url = req.get("url") if isinstance(req, Mapping) else ""
+            if url:
+                return str(url)
+    for key in ("url", "target"):
+        if finding.get(key):
+            return str(finding.get(key))
+    blob = " ".join(str(finding.get(k) or "") for k in ("payload", "title", "evidence"))
+    m = re.search(r"https?://[^\s'\"<>)\]]+", blob, re.I)
+    return m.group(0) if m else ""
+
+
+# ---------------------------------------------------------------------------
+# v7 #5: Adaptive exploration phases + bounded evidence-gated chaining
+# ---------------------------------------------------------------------------
+def _phase_progress(iteration: int = 0, total: Optional[int] = None, progress: Optional[float] = None) -> float:
+    if progress is not None:
+        try:
+            return max(0.0, min(1.0, float(progress)))
+        except Exception:
+            pass
+    if total:
+        try:
+            return max(0.0, min(1.0, float(iteration) / max(1.0, float(total))))
+        except Exception:
+            return 0.0
+    return 0.0
+
+
+def _evidence_count(evidence: Any) -> int:
+    if evidence is None:
+        return 0
+    if isinstance(evidence, (int, float)):
+        return int(evidence)
+    if isinstance(evidence, (list, tuple, set)):
+        return len(evidence)
+    if isinstance(evidence, Mapping):
+        for key in ("verified_findings", "confirmed", "confirmed_findings", "count", "strong_evidence", "verified"):
+            val = evidence.get(key)
+            if isinstance(val, (int, float)):
+                return int(val)
+            if isinstance(val, (list, tuple)):
+                return len(val)
+    return 0
+
+
+def select_exploration_phase(
+    iteration: int = 0,
+    total: Optional[int] = None,
+    *,
+    progress: Optional[float] = None,
+    coverage: Optional[Any] = None,
+    evidence: Any = None,
+    pending_gaps: Any = None,
+) -> Dict[str, Any]:
+    """Select deterministic exploration phase: early / middle / late.
+
+    * early  = discovery + broad coverage
+    * middle = evidence-backed investigation
+    * late   = verification + remaining coverage gaps
+    """
+    prog = _phase_progress(iteration, total, progress)
+    ev_count = _evidence_count(evidence)
+    gap_count = len(pending_gaps) if isinstance(pending_gaps, (list, tuple, set)) else int(pending_gaps or 0)
+    cov_pct = 0.0
+    if isinstance(coverage, Mapping):
+        try:
+            cov_pct = float(coverage.get("coverage_pct") or coverage.get("endpoint_coverage") or 0.0)
+            if cov_pct > 1.0:
+                cov_pct = cov_pct / 100.0
+        except Exception:
+            cov_pct = 0.0
+    if prog < 0.34:
+        phase = "early"
+    elif prog >= 0.70:
+        phase = "late"
+    elif gap_count == 0 and ev_count > 0 and prog >= 0.5:
+        phase = "late"
+    else:
+        phase = "middle"
+    allocations = {
+        "early": {"discovery": 0.45, "coverage": 0.35, "investigation": 0.10, "verification": 0.10},
+        "middle": {"discovery": 0.15, "coverage": 0.25, "investigation": 0.45, "verification": 0.15},
+        "late": {"discovery": 0.05, "coverage": 0.20, "investigation": 0.15, "verification": 0.60},
+    }[phase]
+    focuses = {
+        "early": "discovery_and_broad_coverage",
+        "middle": "evidence_backed_investigation",
+        "late": "verification_and_remaining_coverage_gaps",
+    }
+    rationale = {
+        "early": f"progress {prog:.2f} < 0.34: prioritize discovery and broad coverage",
+        "middle": f"progress {prog:.2f}: investigate evidence-backed leads and remaining coverage",
+        "late": f"progress {prog:.2f}: verify observed findings and close remaining gaps",
+    }[phase]
+    return {
+        "phase": phase,
+        "progress": round(prog, 3),
+        "focus": focuses[phase],
+        "allocations": allocations,
+        "evidence_count": ev_count,
+        "pending_gaps": gap_count,
+        "coverage_pct": round(cov_pct, 3),
+        "rationale": rationale,
+    }
+
+
+def _origin_of_url(url: str) -> str:
+    try:
+        p = urlparse(str(url or ""))
+        return f"{p.scheme}://{p.netloc}" if p.scheme and p.netloc else ""
+    except Exception:
+        return ""
+
+
+def _url_in_scope(url: str, scope_origins: Optional[Sequence[str]]) -> bool:
+    if not scope_origins:
+        return True
+    u = str(url or "")
+    if not u:
+        return False
+    if not u.startswith(("http://", "https://")):
+        return True
+    origin = _origin_of_url(u).lower().rstrip("/")
+    allowed = {str(o).lower().rstrip("/") for o in scope_origins if o}
+    if origin in allowed:
+        return True
+    host = urlparse(u).netloc.lower()
+    return any(("://" not in item and item == host) for item in allowed)
+
+
+class ChainScheduler:
+    """Bounded, evidence-gated chaining scheduler.
+
+    A chain may only proceed from a verified prerequisite with bound evidence,
+    to an in-scope candidate, within max depth and resource budgets.
+    """
+
+    def __init__(
+        self,
+        scope_origins: Optional[Sequence[str]] = None,
+        *,
+        max_depth: int = 2,
+        resource_budget: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        self.scope_origins = [str(o) for o in (scope_origins or []) if o]
+        try:
+            self.max_depth = max(1, int(max_depth or 2))
+        except Exception:
+            self.max_depth = 2
+        rb = dict(resource_budget or {})
+        self.limits = {
+            "max_tasks": int(rb.get("max_tasks", rb.get("max_chains", 20)) or 20),
+            "max_requests": int(rb.get("max_requests", 100) or 100),
+        }
+        self.used = {"tasks": 0, "requests": 0}
+        self.decisions: List[Dict[str, Any]] = []
+
+    def verify_prerequisite(self, prerequisite: Any, ledger: Optional[CoverageLedger] = None) -> Dict[str, Any]:
+        if not isinstance(prerequisite, Mapping):
+            return {"ok": False, "reason": "prerequisite_missing", "prerequisite_id": ""}
+        pid = str(prerequisite.get("finding_id") or prerequisite.get("id") or prerequisite.get("key") or "")
+        verified = bool(prerequisite.get("verified") or prerequisite.get("confirmed") or prerequisite.get("promotion_tier") in ("confirmed", "corroborated"))
+        if not verified:
+            return {"ok": False, "reason": "prerequisite_not_verified", "prerequisite_id": pid}
+        evidence_present = False
+        for key in ("evidence_refs", "evidence_ids", "traffic", "evidence_entries"):
+            val = prerequisite.get(key)
+            if isinstance(val, (list, tuple)) and len(val) > 0:
+                evidence_present = True
+                break
+        if not evidence_present:
+            data = prerequisite.get("data") if isinstance(prerequisite.get("data"), Mapping) else {}
+            for key in ("evidence_refs", "evidence_ids", "evidence"):
+                val = data.get(key)
+                if isinstance(val, (list, tuple)) and val:
+                    evidence_present = True
+                    break
+                if isinstance(val, str) and val.strip():
+                    evidence_present = True
+                    break
+        poc = prerequisite.get("poc") if isinstance(prerequisite.get("poc"), Mapping) else {}
+        if poc.get("ready") or poc.get("request"):
+            evidence_present = True
+        if not evidence_present and ledger is not None:
+            url = _finding_request_url(prerequisite)
+            cat = str(prerequisite.get("category") or "").lower()
+            for ep in (ledger.data.get("endpoints") or {}).values():
+                if url and ep.get("url") and urlparse(url).path == urlparse(ep.get("url") or "").path and ep.get("verification_status") == "verified":
+                    evidence_present = True
+                    break
+            if not evidence_present:
+                for p in (ledger.data.get("parameters") or {}).values():
+                    if cat and cat in (p.get("categories") or {}) and (p.get("categories") or {}).get(cat, {}).get("status") == "verified":
+                        evidence_present = True
+                        break
+        if not evidence_present:
+            return {"ok": False, "reason": "prerequisite_missing_bound_evidence", "prerequisite_id": pid}
+        return {"ok": True, "reason": "verified_prerequisite", "prerequisite_id": pid}
+
+    def check(
+        self,
+        prerequisite: Any,
+        candidate: Any,
+        *,
+        depth: int = 1,
+        scope_origins: Optional[Sequence[str]] = None,
+        ledger: Optional[CoverageLedger] = None,
+        consume: bool = False,
+    ) -> Dict[str, Any]:
+        prereq = self.verify_prerequisite(prerequisite, ledger=ledger)
+        if not prereq["ok"]:
+            out = {"allowed": False, "reason": prereq["reason"], "prerequisite": prereq, "depth": depth}
+            self.decisions.append(self._decision_record(out, prerequisite, candidate))
+            return out
+        try:
+            depth_i = int(depth or 1)
+        except Exception:
+            depth_i = 1
+        if depth_i < 1:
+            out = {"allowed": False, "reason": "invalid_chain_depth", "depth": depth_i}
+            self.decisions.append(self._decision_record(out, prerequisite, candidate))
+            return out
+        if depth_i > self.max_depth:
+            out = {"allowed": False, "reason": "chain_depth_exceeded", "depth": depth_i, "max_depth": self.max_depth}
+            self.decisions.append(self._decision_record(out, prerequisite, candidate))
+            return out
+        cand_url = ""
+        if isinstance(candidate, Mapping):
+            cand_url = str(candidate.get("url") or candidate.get("target") or "")
+        else:
+            cand_url = str(candidate or "")
+        scope = scope_origins if scope_origins is not None else self.scope_origins
+        if scope and not _url_in_scope(cand_url, scope):
+            out = {"allowed": False, "reason": "chain_candidate_out_of_scope", "url": cand_url[:300], "scope": list(scope)}
+            self.decisions.append(self._decision_record(out, prerequisite, candidate))
+            return out
+        req_cost = 1
+        if isinstance(candidate, Mapping):
+            try:
+                req_cost = max(1, int(candidate.get("request_cost") or candidate.get("budget_cost") or 1))
+            except Exception:
+                req_cost = 1
+        tasks_used = int(self.used.get("tasks") or 0)
+        req_used = int(self.used.get("requests") or 0)
+        if tasks_used + 1 > self.limits["max_tasks"]:
+            out = {"allowed": False, "reason": "chain_budget_exhausted", "budget": {"tasks": tasks_used, "max_tasks": self.limits["max_tasks"]}}
+            self.decisions.append(self._decision_record(out, prerequisite, candidate))
+            return out
+        if req_used + req_cost > self.limits["max_requests"]:
+            out = {"allowed": False, "reason": "chain_request_budget_exhausted", "budget": {"requests": req_used, "max_requests": self.limits["max_requests"]}}
+            self.decisions.append(self._decision_record(out, prerequisite, candidate))
+            return out
+        out = {
+            "allowed": True,
+            "reason": "verified_prerequisite_in_scope_within_budget",
+            "depth": depth_i,
+            "max_depth": self.max_depth,
+            "remaining_budget": {
+                "tasks": self.limits["max_tasks"] - tasks_used - 1,
+                "requests": self.limits["max_requests"] - req_used - req_cost,
+            },
+            "prerequisite_id": prereq.get("prerequisite_id"),
+        }
+        if consume:
+            self.used["tasks"] = tasks_used + 1
+            self.used["requests"] = req_used + req_cost
+        self.decisions.append(self._decision_record(out, prerequisite, candidate))
+        return out
+
+    def schedule_chain(self, prerequisite: Any, candidate: Any, *, depth: int = 1, **kwargs: Any) -> Dict[str, Any]:
+        return self.check(prerequisite, candidate, depth=depth, consume=True, **kwargs)
+
+    def _decision_record(self, out: Mapping[str, Any], prerequisite: Any, candidate: Any) -> Dict[str, Any]:
+        return {
+            "at": _utcnow_iso(),
+            "allowed": bool(out.get("allowed")),
+            "reason": out.get("reason"),
+            "depth": out.get("depth"),
+            "candidate": str((candidate.get("url") if isinstance(candidate, Mapping) else candidate) or "")[:300],
+            "prerequisite_id": out.get("prerequisite_id") or (prerequisite.get("id") if isinstance(prerequisite, Mapping) else ""),
+        }
+
+
+class AdaptiveExplorationScheduler:
+    """Phase-aware exploration scheduler integrated with CoverageLedger tasks."""
+
+    def __init__(
+        self,
+        coverage_ledger: Optional[CoverageLedger] = None,
+        *,
+        target_url: str = "",
+        scope_origins: Optional[Sequence[str]] = None,
+        max_chain_depth: int = 2,
+        resource_budget: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        self.ledger = coverage_ledger
+        self.target_url = target_url
+        self.scope_origins = list(scope_origins or ([_origin_of_url(target_url)] if _origin_of_url(target_url) else []))
+        self.chain_scheduler = ChainScheduler(
+            self.scope_origins, max_depth=max_chain_depth, resource_budget=resource_budget
+        )
+
+    def phase_for(
+        self,
+        iteration: int = 0,
+        total: Optional[int] = None,
+        *,
+        progress: Optional[float] = None,
+        evidence: Any = None,
+        coverage: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        pending_gaps = self.ledger.gaps() if self.ledger is not None else None
+        if coverage is None and self.ledger is not None:
+            coverage = self.ledger.summary().get("coverage_pct")
+        return select_exploration_phase(
+            iteration,
+            total,
+            progress=progress,
+            coverage=coverage,
+            evidence=evidence,
+            pending_gaps=pending_gaps,
+        )
+
+    def plan(
+        self,
+        iteration: int = 0,
+        total: Optional[int] = None,
+        *,
+        progress: Optional[float] = None,
+        evidence: Any = None,
+        limit: int = 8,
+    ) -> Dict[str, Any]:
+        phase_state = self.phase_for(iteration, total, progress=progress, evidence=evidence)
+        tasks: List[Dict[str, Any]] = []
+        if self.ledger is not None:
+            tasks = self.ledger.generate_gap_tasks(limit=limit, phase=phase_state["phase"])
+        return {"phase": phase_state, "tasks": tasks, "chain_scheduler": self.chain_scheduler}
+
+    def can_chain(self, prerequisite: Any, candidate: Any, *, depth: int = 1, consume: bool = False, ledger: Optional[CoverageLedger] = None) -> Dict[str, Any]:
+        return self.chain_scheduler.check(
+            prerequisite,
+            candidate,
+            depth=depth,
+            scope_origins=self.scope_origins,
+            ledger=ledger or self.ledger,
+            consume=consume,
+        )
 
 
 def build_state_graph(
