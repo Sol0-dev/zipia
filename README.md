@@ -59,7 +59,22 @@ Open that URL in a browser to watch real-time updates. The page is backed by liv
 
 The graph server binds to `0.0.0.0` (all interfaces). Nodes are arranged left-to-right by layer (goal → intents → facts → findings) with force-relaxed spacing, collision resolution, pan/zoom/fit and draggable nodes. Clicking a node makes it glow, highlights its connected edges and neighbour nodes (other nodes fade), and lists connections in the details panel.
 
-The **Findings** tab renders expandable report cards with severity/category/confidence metadata, description, impact, reproduction steps, proof-of-concept/request/response/evidence blocks, remediation, copy buttons and per-finding or full-list Markdown downloads. Severity filter chips narrow the list. When no live finding exists yet, two clearly labelled example cards show the report format.
+The **Findings** tab renders expandable report cards with severity/category/confidence metadata, description, impact, reproduction steps, proof-of-concept/request/response/evidence blocks, remediation, copy buttons and per-finding or full-list Markdown downloads. Severity filter chips narrow the list. When no live finding exists yet, a neutral empty state is shown.
+
+## Evidence-gated findings, PoC and edge dedup
+
+Agent findings are **accepted only with complete request+response proof** (bound evidence). Unproven model claims are routed to `findings/leads.json` and the **Unconfirmed Leads** report section — never counted as findings. Every accepted finding includes a copy-paste reproducible **PoC** (curl command, raw HTTP request and expected status/markers) generated before the intent/cycle completes.
+
+Dedup uses canonical intent keys plus exploration-graph `derived_from` / `proves` edges: a planner re-exploring the same endpoint/parameter under a reworded intent is rejected (`duplicate_explored_intent`), and findings on the same endpoint/root cause are merged into the existing finding with `occurrences` instead of creating near-duplicates.
+
+## Passive response analysis
+
+Every observed response (baseline, fuzz hits, authz, multi-parameter probes, captures) is passively analyzed. Discovery data is persisted on the asset graph and fed back to the planner:
+
+- custom response headers, cookies (flags + decoded JWT header/claims), new endpoints/API routes and parameters
+- secrets via known prefixes + Shannon entropy; only `sha256` hash + last-4 are stored (raw values never enter the graph/report); secrets are **flag-only** and never auto-used
+- SSRF signals: in-band fingerprints and timing differentials are supporting signals; only an OOB callback correlation is marked `confirmed`
+- automatic follow-ups: new endpoint → `map` intent, new parameter → scoped `fuzz` intent, JWT cookie with role claims → `authz` intent
 
 ## Request pacing / noise profile
 
@@ -198,7 +213,8 @@ Core options only; everything else is automatic with sensible defaults.
 --model NAME           Choose a model
 --insecure             Disable TLS verification
 --output DIR           Output folder (default runs/<timestamp>)
--q, --silent           Quiet progress (verbose colorful output is default)
+-q, --quiet, --silent  Suppress all output (equivalent flags; 0 bytes/0 lines)
+  --silent-verify        Bounded self-terminating silent verification (task mode, reserved verification budget)
 ```
 
 Task mode adds `--goal`, `--workers`, `--task-timeout`, `--once`, and `--no-retest`.
@@ -214,3 +230,9 @@ zipia examples    # copy/paste examples
 ```
 
 Use Zipia only against systems you are explicitly authorized to test.
+
+
+## Silent verification semantics
+
+- `-q`, `--quiet` and `--silent` are equivalent aliases: they suppress all progress and error output (0 bytes/0 lines).
+- `zipia task ... --silent-verify` (or `--silent` / `--once --silent`) runs a fast, bounded, self-terminating verification pass with a reserved verification budget, writes complete artifacts (`report.json`, `report.md`, graphs, findings) even when the planning budget expires, and exits cleanly.

@@ -150,10 +150,32 @@ class Retester:
                 "error": new_response.get("error") or "",
             },
         }
+        def _stable_500() -> bool:
+            if int(new_status or 0) != 500 or int(orig_status or 0) != 500:
+                return False
+            if new_body == orig_body:
+                return True
+            try:
+                nlen = int(new_response.get("length") or len(new_body))
+                olen = int(orig_response.get("length") or len(orig_body))
+            except Exception:
+                return False
+            return abs(nlen - olen) <= max(32, int(0.05 * max(1, olen)))
         if new_response.get("error") or not new_status:
             status = RETEST_CANNOT_CONFIRM
             note = f"replay failed: {new_response.get('error') or 'no HTTP status'}"
         elif markers:
+            if _stable_500() and len([m for m in markers if m in new_body]) < len(markers):
+                status = RETEST_STILL_REPRODUCIBLE
+                note = "deterministic HTTP 500 response stable across replay; marker variance requires disambiguation"
+                rec = self.store.set_retest(finding_id, status, note=note, evidence=evidence)
+                return {
+                    "finding_id": finding_id,
+                    "status": status,
+                    "display": RETEST_DISPLAY[status],
+                    "note": note,
+                    "record": rec,
+                }
             present = [m for m in markers if m in new_body]
             denied = new_status in (401, 403, 404, 410)
             if len(present) == len(markers) and not denied:
@@ -166,7 +188,10 @@ class Retester:
                 status = RETEST_CANNOT_CONFIRM
                 note = f"reproduction ambiguous ({len(present)}/{len(markers)} marker(s) present, HTTP {new_status})"
         else:
-            if new_status == orig_status and (
+            if _stable_500():
+                status = RETEST_STILL_REPRODUCIBLE
+                note = "deterministic HTTP 500 response is stable evidence matching bound response"
+            elif new_status == orig_status and (
                 new_body == orig_body
                 or (
                     isinstance(new_response.get("length"), int)

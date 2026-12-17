@@ -73,6 +73,13 @@ Legend: **Native** = deterministic implementation in `zipia`; **AI-guided** = mo
 - **Resilience**: JSON parse failures retry once with a strict JSON nudge; if the model still fails, deterministic payload/analysis fallbacks keep the scan running (recorded as report `warnings`, not fatal `errors`).
 - **Beginner UX**: `zipia examples`, short starter epilog in `--help`, `-prompt "..."` for follow/avoid instructions, all new layers automatic by default.
 
+## Agent evidence gate, PoC, graph-edge dedup and passive discovery
+
+- **Evidence gate**: `FindingsStore.add_finding` accepts a finding only when at least one evidence entry contains a valid request (`method`+`http(s)` URL) and response (`status > 0`) marked verified. Other claims go to `findings/leads.json` (`lN` ids) and `report["leads"]`; `bind_evidence` rejects incomplete snapshots and never marks a finding verified; `mark_verification` requires complete bound proof.
+- **Reproducible PoC**: each accepted finding carries `poc` with `curl`, `http_request`, expected status/markers, steps and credential-redaction note; the PoC is generated before the worker completes the intent and is rendered in `report.md` and the live Findings tab.
+- **Edge-backed dedup**: `ExplorationGraph.check_duplicate_intent` uses canonical `direction|method|host+path+params` keys to reject reworded re-exploration of completed intents (`duplicate_explored_intent`), while continuous deep-probe intents stay exempt. `find_related_finding` follows `derived_from`/`proves`/`yields` edges; `add_finding` dedups by `finding_id` and links the new intent to the existing node instead of creating duplicates.
+- **Passive response-analysis layer** (`agent/passive.py`): runs on every response and persists custom headers, new endpoints/API routes, parameters, cookies/JWT claims, hashed secrets (prefix + entropy detection; raw secrets never stored or exported) and SSRF probe nodes (`oob_confirmed` is the only confirmed confidence) on the asset graph. Worker queue rules auto-dispatch new endpoint → `map`, new parameter → `fuzz`, JWT role cookie → `authz`; secrets remain flag-only.
+
 ## v2.2.0 validation updates (fixers 1-5)
 
 - **Evidence-gated findings, leads and observations**: speculative model claims (low confidence, `possible`/`likely` wording, unproven prototype pollution) are separated into `findings/leads.json` and shown as **Unconfirmed leads** (not counted as findings). Anomalous observations live in `hits/observations.json`; report counts use canonical deduped lists.

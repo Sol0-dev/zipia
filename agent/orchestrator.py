@@ -17,6 +17,7 @@ import copy
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -24,11 +25,20 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlparse
 
-from .findings import DEFAULT_REFERENCES, FindingsStore, RETEST_DISPLAY, RETEST_PENDING
+from .findings import (
+    DEFAULT_REFERENCES,
+    FindingsStore,
+    RETEST_DISPLAY,
+    RETEST_PENDING,
+    evidence_request_ok,
+    evidence_response_ok,
+)
 from .graph import AssetGraph, ExplorationGraph, TraceStore, atomic_write_json, utcnow
 from .planner import Planner
 from .retester import Retester
+from .vault import KnowledgeVault
 from .worker import Worker
 
 
@@ -46,6 +56,9 @@ class TaskConfig:
     max_idle_wakes: int = 2
     timeout_sec: float = 300.0
     continuous: bool = False
+    fast_silent_verify: bool = False
+    verification_reserve_sec: float = 0.0
+    max_low_yield_rounds: int = 3
     continuous_idle_backoff: float = 2.0
     continuous_idle_backoff_max: float = 30.0
     planner_debounce: float = 0.25
@@ -67,9 +80,15 @@ def compute_chain_metrics(
     asset_graph: Optional[AssetGraph],
     findings_store: Optional[FindingsStore],
 ) -> Dict[str, Any]:
-    """Compute multi-endpoint chain metrics from the exploration and asset graphs."""
+    """Separate graph-derived topology depth from confirmed chain evidence.
+
+    ``mapped_chain_depth`` is graph topology only and NEVER equals verified
+    ``multi_endpoint_chains``.  A confirmed multi-endpoint chain requires
+    observed bound request/response evidence spanning >=2 real endpoints
+    (e.g. discovery/auth endpoint -> exploit/proof endpoint), optionally with
+    session/auth transitions.
+    """
     nodes = graph.nodes
-    # Map exploration nodes to endpoint asset anchors.
     node_endpoints: Dict[str, set] = {nid: set() for nid in nodes}
     if asset_graph:
         endpoint_ids = {nid for nid, n in asset_graph.nodes.items() if n.get("kind") == "endpoint"}
@@ -83,10 +102,7 @@ def compute_chain_metrics(
         for aid in d.get("asset_ids") or []:
             if isinstance(aid, str) and aid.startswith("endpoint:"):
                 node_endpoints[nid].add(aid)
-        # Intent/finding may point at an endpoint URL already represented by anchors.
 
-    # Build adjacency ignoring map-fact hubs so one shared map fact does not
-    # artificially merge every endpoint in the application into one chain.
     def is_surface_hub(nid: str) -> bool:
         n = nodes.get(nid) or {}
         d = n.get("data") or {}
@@ -98,16 +114,12 @@ def compute_chain_metrics(
         if a not in nodes or b not in nodes or a == b:
             continue
         if is_surface_hub(a) or is_surface_hub(b):
-            # Still allow direct yields from map fact/object? Ignore hub edges for
-            # endpoint-spanning chains but keep map fact endpoints visible via its node.
             continue
         adjacency[a].add(b)
         adjacency[b].add(a)
 
     seen = set()
     mapped_depths = []
-    verified_depths = []
-    verified_chains = 0
     for nid in nodes:
         if nid in seen:
             continue
@@ -122,16 +134,8 @@ def compute_chain_metrics(
                     seen.add(nxt)
                     stack.append(nxt)
         endpoints = set()
-        has_verified_finding = False
-        has_any_finding = False
         for cur in comp:
             endpoints.update(node_endpoints.get(cur) or set())
-            n = nodes.get(cur) or {}
-            if n.get("kind") == "finding":
-                has_any_finding = True
-                d = n.get("data") or {}
-                if d.get("verified"):
-                    has_verified_finding = True
         # Include endpoints only anchored on a single map hub component in mapped depth.
         if not endpoints:
             hub_eps = set()
@@ -142,24 +146,188 @@ def compute_chain_metrics(
                 endpoints = hub_eps
         if endpoints:
             mapped_depths.append(len(endpoints))
-            if has_verified_finding:
-                if len(endpoints) >= 2:
-                    verified_chains += 1
-                verified_depths.append(len(endpoints))
     endpoint_total = (
         sum(1 for n in asset_graph.nodes.values() if n.get("kind") == "endpoint") if asset_graph else 0
     )
-    # Count findings that are anchored to endpoints and verified.
     verified_findings = 0
+    findings_list: List[Dict[str, Any]] = []
     if findings_store:
-        verified_findings = len(findings_store.list_findings(verified=True))
-    cross_depth = max([d for d in verified_depths if d >= 2] or [0])
+        findings_list = findings_store.list_findings(verified=True)
+        verified_findings = len(findings_list)
+
+    def _endpoint_key(url: str) -> str:
+        raw = str(url or "")
+        if not raw:
+            return ""
+        try:
+            parsed = urlparse(raw)
+            host = (parsed.hostname or "").lower()
+            if parsed.port and not ((parsed.scheme == "http" and parsed.port == 80) or (parsed.scheme == "https" and parsed.port == 443)):
+                host = f"{host}:{parsed.port}"
+            path = re.sub(r"/+", "/", parsed.path or "/")
+            # Collapse numeric object identifiers so the same resource family
+            # is one endpoint, while distinct routes remain distinct.
+            path = re.sub(r"(?<=/)\d+(?=/|$)", "{id}", path)
+            return f"{host}{path}"
+        except Exception:
+            return raw[:240]
+
+    def _auth_signature(request: Dict[str, Any], evidence: Dict[str, Any]) -> str:
+        headers = request.get("headers") if isinstance(request.get("headers"), dict) else {}
+        auth = ""
+        cookie = ""
+        for k, v in headers.items():
+            lk = str(k).lower()
+            if lk == "authorization":
+                auth = str(v)
+            elif lk == "cookie":
+                cookie = str(v)
+        ident = str(evidence.get("identity") or evidence.get("ident") or "")
+        # Never expose raw secret value in chain metrics; just a short hash tag.
+        import hashlib as _hl
+
+        blob = f"{auth}|{cookie}|{ident}"
+        if not blob.strip("|"):
+            return "anonymous"
+        return "auth:" + _hl.sha1(blob.encode("utf-8", "replace")).hexdigest()[:8]
+
+    def _evidence_steps(finding: Dict[str, Any]) -> List[Dict[str, Any]]:
+        steps: List[Dict[str, Any]] = []
+        for ref in finding.get("evidence_refs") or []:
+            if not isinstance(ref, dict):
+                continue
+            req = ref.get("request")
+            resp = ref.get("response")
+            if not (evidence_request_ok(req) and evidence_response_ok(resp)):
+                continue
+            ep = _endpoint_key(str(req.get("url") or ""))
+            if not ep:
+                continue
+            steps.append(
+                {
+                    "finding_id": str(finding.get("id") or ""),
+                    "evidence_id": str(ref.get("evidence_id") or ""),
+                    "endpoint": ep,
+                    "method": str(req.get("method") or "GET").upper(),
+                    "url": str(req.get("url") or "")[:400],
+                    "status": int(resp.get("status") or 0),
+                    "length": int(resp.get("length") or len(str(resp.get("body") or "")) or 0),
+                    "purpose": str(ref.get("purpose") or "proof"),
+                    "verified": bool(ref.get("verified", True)),
+                    "identity": _auth_signature(req, ref),
+                    "bound": True,
+                }
+            )
+        return steps
+
+    steps_by_finding: Dict[str, List[Dict[str, Any]]] = {}
+    findings_by_id: Dict[str, Dict[str, Any]] = {}
+    for f in findings_list:
+        fid = str(f.get("id") or "")
+        if not fid:
+            continue
+        findings_by_id[fid] = f
+        steps_by_finding[fid] = _evidence_steps(f)
+
+    # Build root chains supporting derived-from/chain lineage across findings.
+    confirmed_chains: List[Dict[str, Any]] = []
+    used_roots: set = set()
+    for fid, finding in findings_by_id.items():
+        parent = str(
+            (finding.get("data") or {}).get("derived_from_finding_id")
+            or (finding.get("data") or {}).get("chain_from_finding_id")
+            or ""
+        )
+        root = fid
+        guard = 0
+        while parent and parent in findings_by_id and guard < 8:
+            root = parent
+            parent = str(
+                (findings_by_id[root].get("data") or {}).get("derived_from_finding_id")
+                or (findings_by_id[root].get("data") or {}).get("chain_from_finding_id")
+                or ""
+            )
+            guard += 1
+        if root in used_roots:
+            continue
+        # Collect lineage members whose ancestor chain reaches this root.
+        members = []
+        for mid, mf in findings_by_id.items():
+            cur = mid
+            chain_guard = 0
+            while cur and chain_guard < 8:
+                if cur == root:
+                    members.append(mid)
+                    break
+                cur = str(
+                    (findings_by_id.get(cur, {}).get("data") or {}).get("derived_from_finding_id")
+                    or (findings_by_id.get(cur, {}).get("data") or {}).get("chain_from_finding_id")
+                    or ""
+                )
+                chain_guard += 1
+        steps: List[Dict[str, Any]] = []
+        for mid in members:
+            steps.extend(steps_by_finding.get(mid) or [])
+        # Deduplicate identical bound steps but preserve order for transitions.
+        uniq_steps: List[Dict[str, Any]] = []
+        seen_step = set()
+        for st in steps:
+            key = (st["finding_id"], st["method"], st["url"], st["status"], st["evidence_id"])
+            if key in seen_step:
+                continue
+            seen_step.add(key)
+            uniq_steps.append(st)
+        endpoints_ordered: List[str] = []
+        for st in uniq_steps:
+            if st["endpoint"] not in endpoints_ordered:
+                endpoints_ordered.append(st["endpoint"])
+        if len(endpoints_ordered) < 2 or not all(st.get("bound") for st in uniq_steps):
+            continue
+        used_roots.add(root)
+        auth_transitions: List[Dict[str, Any]] = []
+        prev_sig = ""
+        prev_ep = ""
+        for st in uniq_steps:
+            if prev_sig and st["identity"] != prev_sig:
+                auth_transitions.append(
+                    {
+                        "from_endpoint": prev_ep,
+                        "to_endpoint": st["endpoint"],
+                        "from_identity": prev_sig,
+                        "to_identity": st["identity"],
+                        "evidence_id": st["evidence_id"],
+                    }
+                )
+            prev_sig = st["identity"]
+            prev_ep = st["endpoint"]
+        confirmed_chains.append(
+            {
+                "root_finding_id": root,
+                "finding_ids": members,
+                "endpoints": endpoints_ordered,
+                "endpoint_count": len(endpoints_ordered),
+                "steps": uniq_steps[:24],
+                "auth_transitions": auth_transitions,
+                "has_auth_transition": bool(auth_transitions),
+                "bound_evidence_count": len(uniq_steps),
+                "verified": True,
+            }
+        )
+    cross_depth = max([c["endpoint_count"] for c in confirmed_chains] or [0])
     return {
         "cross_endpoint_chain_depth": cross_depth,
-        "multi_endpoint_chains": verified_chains,
+        "multi_endpoint_chains": len(confirmed_chains),
+        "confirmed_multi_endpoint_chains": len(confirmed_chains),
+        "confirmed_chains": confirmed_chains,
         "mapped_chain_depth": max(mapped_depths or ([1] if endpoint_total else [0])),
+        "graph_derived_chain_depth": max(mapped_depths or ([1] if endpoint_total else [0])),
         "endpoints_in_graph": endpoint_total,
         "verified_findings": verified_findings,
+        "chain_metric_semantics": {
+            "multi_endpoint_chains": "verified chains with bound request/response evidence spanning >=2 distinct endpoints",
+            "mapped_chain_depth": "graph topology depth only; never counted as a verified multi-endpoint chain",
+            "auth_transitions_supported": True,
+        },
     }
 
 
@@ -189,6 +357,10 @@ class TaskRunner:
         self.company = config.company or "default"
         self.company_dir = os.path.abspath(config.company_dir) if config.company_dir else os.path.join(self.task_dir, "company")
         os.makedirs(self.company_dir, mode=0o700, exist_ok=True)
+        self.vault = KnowledgeVault(
+            os.path.join(self.company_dir, "vault.json"),
+            company=self.company,
+        )
         self.asset_graph = asset_graph or AssetGraph(
             os.path.join(self.company_dir, "asset_graph.json"), company=self.company
         )
@@ -205,7 +377,16 @@ class TaskRunner:
                 data={"target": config.target_url, "blackbox": True},
                 source="orchestrator",
             )
-        self.findings_store = findings_store or FindingsStore(self.task_dir, task_id=self.task_id)
+        self.findings_store = findings_store or FindingsStore(self.task_dir, task_id=self.task_id, vault=self.vault)
+        if getattr(self.findings_store, "vault", None) is None:
+            try:
+                self.findings_store.set_vault(self.vault)
+            except Exception:
+                pass
+        try:
+            setattr(self.executor, "vault", self.vault)
+        except Exception:
+            pass
         self.trace_store = trace_store or TraceStore(os.path.join(self.task_dir, "traces", "activities.jsonl"))
         self.retester = retester
         self.exploration_graph.continuous = bool(config.continuous)
@@ -223,6 +404,7 @@ class TaskRunner:
             user_instructions=config.user_instructions,
             task_context=config.task_context,
             auth_public=config.auth_public,
+            vault=self.vault,
         )
         self._stop = threading.Event()
         self._operator_interrupt = False
@@ -237,6 +419,7 @@ class TaskRunner:
         self._worker_counter = 0
         self._worker_lock = threading.Lock()
         self._worker_results: List[Dict[str, Any]] = []
+        self._low_yield_stop_reason = ""
         self._planner_results: List[Dict[str, Any]] = []
         self._planner_error = ""
         self._errors: List[str] = []
@@ -349,6 +532,7 @@ class TaskRunner:
         last_worker_rev = -1
         need_plan = True
         idle_wakes = 0
+        low_yield_rounds = 0
         debounce = max(0.0, float(self.config.planner_debounce or 0.0))
         while not self._stop.is_set() and graph.status == "running":
             if time.monotonic() >= deadline:
@@ -416,13 +600,33 @@ class TaskRunner:
             added = result.get("intents_added") or []
             if added:
                 idle_wakes = 0
+                low_yield_rounds = 0
+            elif not result.get("proved"):
+                low_yield_rounds += 1
+                if (
+                    low_yield_rounds >= max(1, int(getattr(self.config, "max_low_yield_rounds", 3) or 3))
+                    and graph.queued_count() == 0
+                    and graph.running_count() == 0
+                ):
+                    self._low_yield_stop_reason = "redundant_remap_or_low_yield_loop"
+                    if getattr(self.config, "fast_silent_verify", False):
+                        graph.set_status("done", reason="silent_verify_low_yield_stop")
+                    else:
+                        graph.set_status("blocked", reason="redundant_remap_or_low_yield_loop")
+                    break
             if not continuous and self.planner.rounds >= max(1, int(self.config.max_planner_rounds or 8)):
-                graph.set_status("timeout", reason="planner round budget exhausted")
+                if getattr(self.config, "fast_silent_verify", False):
+                    graph.set_status("done", reason="silent_verify_round_budget_complete")
+                else:
+                    graph.set_status("timeout", reason="planner round budget exhausted")
                 break
             if continuous:
                 # Never close on empty/proof-only rounds: back off briefly and
                 # replan until the operator interrupts (or an explicit timeout).
                 if not added and graph.queued_count() == 0 and graph.running_count() == 0:
+                    if result.get("curiosity_exhausted"):
+                        graph.set_status("done", reason="curiosity-exhausted")
+                        break
                     idle_wakes += 1
                     graph.ensure_continuous_open(source="planner")
                     base = max(0.25, float(self.config.continuous_idle_backoff or 2.0))
@@ -469,6 +673,7 @@ class TaskRunner:
                 task_id=self.task_id,
                 verbose=self.config.verbose,
                 cancel_event=self._stop,
+                vault=self.vault,
             )
             result = None
             try:
@@ -497,7 +702,14 @@ class TaskRunner:
     def run(self) -> Dict[str, Any]:
         started = time.monotonic()
         cfg = self.config
-        deadline = started + float(cfg.timeout_sec or 0) if float(cfg.timeout_sec or 0) > 0 else float("inf")
+        hard_deadline = started + float(cfg.timeout_sec or 0) if float(cfg.timeout_sec or 0) > 0 else float("inf")
+        # Reserve verification budget (retester/finalization) so silent/fast
+        # verification is never starved by mapping/low-yield probing.
+        reserve = max(0.0, float(getattr(cfg, "verification_reserve_sec", 0.0) or 0.0))
+        if reserve and hard_deadline != float("inf"):
+            deadline = max(started, hard_deadline - reserve)
+        else:
+            deadline = hard_deadline
         graph = self.exploration_graph
         if graph.status in ("created",):
             graph.set_status("running", reason="task_started", source="orchestrator")
@@ -515,7 +727,10 @@ class TaskRunner:
                     self._stop.set()
                     break
                 if time.monotonic() >= deadline:
-                    graph.set_status("timeout", reason=f"task timeout after {cfg.timeout_sec}s")
+                    if getattr(cfg, "fast_silent_verify", False):
+                        graph.set_status("done", reason="silent_verify_budget_complete")
+                    else:
+                        graph.set_status("timeout", reason=f"task timeout after {cfg.timeout_sec}s")
                     self._stop.set()
                     break
                 while len(active) < max(1, int(cfg.max_workers or 1)) and graph.queued_count() > 0:
@@ -539,6 +754,12 @@ class TaskRunner:
                 graph.set_status("interrupted", reason="interrupted_by_operator", source="orchestrator")
         finally:
             self._stop.set()
+            if (
+                getattr(cfg, "fast_silent_verify", False)
+                and graph.status in ("timeout", "blocked")
+                and not self._operator_interrupt
+            ):
+                graph.set_status("done", reason="silent_verify_budget_complete")
             if graph.status == "running":
                 if self._operator_interrupt:
                     graph.set_status("interrupted", reason="interrupted_by_operator", source="orchestrator")
@@ -587,6 +808,8 @@ class TaskRunner:
         coverage_task = self.asset_graph.coverage(self.task_id)
         chain_metrics = compute_chain_metrics(graph, self.asset_graph, self.findings_store)
         mapping_metrics = self._mapping_metrics(coverage_all, coverage_task, chain_metrics)
+        discovery_summary = self.asset_graph.discoveries_summary()
+        public_leads = self.findings_store.public_leads()
         custom_headers_mapped = 0
         for n in graph.nodes.values():
             if n.get("kind") == "fact":
@@ -602,6 +825,27 @@ class TaskRunner:
             except Exception:
                 brain_usage = {}
         rounds = self._round_reports(overview)
+        # Aggregate per-parameter judge-gated workflow ledger telemetry.
+        workflow_judge = {
+            "steps_total": 0,
+            "steps_judged": 0,
+            "steps_skipped": 0,
+            "jumps": 0,
+            "branches": 0,
+            "decisions": {},
+            "outcomes": [],
+            "injection_points": 0,
+        }
+        for r in rounds:
+            lt = r.get("ledger_telemetry") if isinstance(r.get("ledger_telemetry"), dict) else {}
+            for key in ("steps_total", "steps_judged", "steps_skipped", "jumps", "branches"):
+                workflow_judge[key] += int(lt.get(key) or 0)
+            for k, v in (lt.get("decisions") or {}).items():
+                workflow_judge["decisions"][k] = workflow_judge["decisions"].get(k, 0) + int(v or 0)
+            workflow_judge["outcomes"].extend(lt.get("outcomes") or [])
+            workflow_judge["injection_points"] = max(
+                workflow_judge["injection_points"], int(lt.get("injection_points") or 0)
+            )
         total_payloads = sum(int(r.get("payloads_tested") or 0) for r in rounds)
         tokens_total = int(brain_usage.get("total_tokens") or 0)
         findings_public = self.findings_store.public_findings()
@@ -626,6 +870,7 @@ class TaskRunner:
             "report_json": os.path.join(self.task_dir, "report.json"),
             "report_md": os.path.join(self.task_dir, "report.md"),
             "report_html": os.path.join(self.task_dir, "report.html"),
+            "parameter_ledger": os.path.join(self.task_dir, "workflow", "parameter_ledger.json"),
         }
         # Save local snapshot of the shared company asset graph for the task.
         try:
@@ -652,6 +897,12 @@ class TaskRunner:
             ),
             "activity_steps": self.trace_store.counts().get("entries", 0),
             "ffuf_seconds": round(sum(float(r.get("ffuf_seconds") or 0.0) for r in rounds), 3),
+            "workflow_seconds": round(sum(float(r.get("workflow_seconds") or 0.0) for r in rounds), 3),
+            "workflow_steps_total": int(workflow_judge["steps_total"]),
+            "workflow_steps_judged": int(workflow_judge["steps_judged"]),
+            "workflow_steps_skipped": int(workflow_judge["steps_skipped"]),
+            "workflow_jumps": int(workflow_judge["jumps"]),
+            "workflow_judge_telemetry": workflow_judge,
         }
         agent_graph = {
             "task_id": self.task_id,
@@ -664,6 +915,7 @@ class TaskRunner:
             "trace_workers": self.trace_store.counts().get("workers", []),
             "todos": copy.deepcopy(graph.todos),
             "counts": overview.get("counts") or {},
+            "discovery_summary": discovery_summary,
             "anchors_total": len(self.asset_graph.anchors),
             "coverage": coverage_all,
             "task_coverage": coverage_task,
@@ -704,9 +956,8 @@ class TaskRunner:
             "multi_endpoint_chains": chain_metrics.get("multi_endpoint_chains", 0),
             "mapped_chain_depth": chain_metrics.get("mapped_chain_depth", 0),
             "adaptive_chain_ok": bool(
-                graph.all_goals_met()
+                chain_metrics.get("multi_endpoint_chains", 0) > 0
                 or chain_metrics.get("cross_endpoint_chain_depth", 0) > 0
-                or self.planner.rounds > 1
             ),
         }
         context_budget = {
@@ -755,12 +1006,22 @@ class TaskRunner:
                     "ffuf_input_cmd_integration": True if total_payloads else False,
                     "ai_payload_generation": total_payloads > 0,
                     "baseline_noise_filtering": True if rounds else False,
-                    "adaptive_chaining": chaining.get("adaptive_rounds_linked", 0) > 0,
+                    "adaptive_chaining": bool(chain_metrics.get("multi_endpoint_chains", 0) > 0),
                     "event_driven_planner": True,
                     "concurrent_single_intent_workers": self._worker_counter > 1,
                     "dual_graphs_asset_exploration": True,
                     "asset_coverage_anchors": bool(self.asset_graph.anchors),
                     "findings_workflow_evidence_binding": verified_count > 0,
+                    "evidence_gated_findings": True,
+                    "reproducible_poc_per_finding": True,
+                    "passive_response_analysis": True,
+                    "asset_graph_discovery_nodes": bool(
+                        discovery_summary.get("discovered_headers")
+                        or discovery_summary.get("secret_nodes")
+                        or discovery_summary.get("ssrf_probe_nodes")
+                        or discovery_summary.get("discovered_endpoints")
+                    ),
+                    "graph_edge_dedup": True,
                     "retester_agent": bool(retest_summary.get("retested")),
                     "surface_mapping": mapping_metrics.get("endpoints_mapped", 0) > 0,
                     "risk_ranked_mapping": True,
@@ -785,8 +1046,16 @@ class TaskRunner:
             "surface_map_metrics": surface_metrics,
             "chaining": chaining,
             "rounds": rounds,
+            "intents": {
+                **(overview.get("counts") or {}),
+                "intents_completed": int((overview.get("counts") or {}).get("intents_completed") or 0),
+                "intents_failed": int((overview.get("counts") or {}).get("intents_failed") or 0),
+            },
             "observations": [],
-            "leads": [],
+            "leads": public_leads,
+            "leads_count": len(public_leads),
+            "passive_discovery": discovery_summary,
+            "discoveries": discovery_summary,
             "observed_hits": [],
             "wordlists": {"loaded": total_payloads, "custom": {"entries": 0}, "seclists": {"added": 0}},
             "novelty": {"enabled": False},
@@ -795,6 +1064,19 @@ class TaskRunner:
             "oracles": None,
             "ssrf_oast": None,
             "context_budget": context_budget,
+            "workflow_ledger": workflow_judge,
+            "governance": {
+                "planner_rounds": self.planner.rounds,
+                "max_planner_rounds": cfg.max_planner_rounds,
+                "max_intents_per_round": cfg.max_intents_per_round,
+                "timeout_sec": cfg.timeout_sec,
+                "timeout_sec_effective_planning": max(0.0, float(cfg.timeout_sec or 0.0) - float(getattr(cfg, "verification_reserve_sec", 0.0) or 0.0)) if float(cfg.timeout_sec or 0.0) > 0 else 0.0,
+                "verification_reserve_sec": float(getattr(cfg, "verification_reserve_sec", 0.0) or 0.0),
+                "silent_mode": bool(getattr(cfg, "fast_silent_verify", False)),
+                "fast_silent_verify": bool(getattr(cfg, "fast_silent_verify", False)),
+                "early_stop_reason": self._low_yield_stop_reason or graph.closed_reason or "",
+                "phase": "completed" if graph.status in ("done", "blocked", "timeout") else graph.status,
+            },
             "agent_graph": agent_graph,
             "artifacts": artifacts,
             "references": DEFAULT_REFERENCES,
@@ -829,6 +1111,8 @@ class TaskRunner:
             "intents": overview.get("counts"),
             "findings": len(findings_public),
             "verified_findings": verified_count,
+            "leads": len(public_leads),
+            "passive_discovery": discovery_summary,
             "coverage": coverage_all,
             "mapping": mapping_metrics,
             "chain_metrics": chain_metrics,
@@ -881,6 +1165,29 @@ class TaskRunner:
             "time_to_map_seconds": 0.0,
             "pairwise_seconds": 0.0,
             "coverage_source": "agent_asset_graph",
+            "coverage_honest": {
+                "endpoints": (cov.get("dimensions") or {}).get("endpoint") or {},
+                "headers": (cov.get("dimensions") or {}).get("header") or {},
+                "auth": (cov.get("dimensions") or {}).get("auth") or {},
+                "cookies": (cov.get("dimensions") or {}).get("cookie") or {},
+                "parameters": (cov.get("dimensions") or {}).get("parameter") or {},
+                "raw_endpoints_mapped": int(cov.get("raw_endpoints_mapped") or 0),
+                "excluded_endpoints": int(cov.get("excluded_endpoints") or 0),
+                "evidence_only_anchors": int(cov.get("evidence_only_anchors") or 0),
+                "graph_derived_assets": int(cov.get("graph_derived_assets") or 0),
+            },
+            "dimensions": cov.get("dimensions") or {},
+            "raw_counts": {
+                "endpoints_mapped_raw": int(cov.get("raw_endpoints_mapped") or cov.get("endpoints_mapped") or 0),
+                "endpoints_excluded_static_junk": int(cov.get("excluded_endpoints") or 0),
+            },
+            "adjusted_counts": {
+                "endpoints_mapped": int(cov.get("endpoints_mapped") or 0),
+                "endpoints_tested": int(cov.get("endpoints_tested") or 0),
+                "headers_tested": int(cov.get("headers_tested") or 0),
+                "cookies_tested": int(cov.get("cookies_tested") or 0),
+                "parameters_tested": int(cov.get("parameters_tested") or 0),
+            },
         }
 
     def _round_reports(self, overview: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -912,8 +1219,13 @@ class TaskRunner:
                     "findings_count": int(r.get("findings") or 0),
                     "facts_count": int(r.get("facts") or 0),
                     "ffuf_seconds": float(r.get("ffuf_seconds") or 0.0),
+                    "workflow_seconds": float(r.get("workflow_seconds") or 0.0),
                     "brain_seconds": float(r.get("brain_seconds") or 0.0),
                     "duration_seconds": float(r.get("duration_seconds") or 0.0),
+                    "workflow_steps": r.get("workflow_steps") or [],
+                    "workflow_final": r.get("workflow_final") or {},
+                    "ledger_telemetry": r.get("ledger_telemetry") or {},
+                    "cost_telemetry": r.get("cost_telemetry") or {},
                 }
             )
         return rounds

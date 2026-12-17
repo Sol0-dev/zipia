@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import datetime as dt
 import hashlib
 import html as html_lib
@@ -32,7 +33,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import quote, unquote, unquote_plus, urljoin, urlparse
 
 import requests
@@ -80,7 +81,10 @@ from zipia_mapping import (
     parse_openapi_document,
 )
 from zipia_discovery import (
+    FAMILY_CANARIES,
     NOVELTY_HIGH_THRESHOLD,
+    POLYGLOT_CANARY,
+    SIGNAL_ADJACENCY,
     NoveltyScorer,
     TIME_BASED_RE,
     annotate_payloads,
@@ -89,6 +93,7 @@ from zipia_discovery import (
     build_novelty_scorer,
     build_graph_html,
     build_state_graph,
+    curiosity_exhausted,
     decide_escalation,
     dom_xss_oracle,
     ensure_exploration_budget,
@@ -96,16 +101,46 @@ from zipia_discovery import (
     feedback_for_brain,
     generate_feedback_mutations,
     graph_ui_payload,
+    hybrid_novelty_bonus,
     novelty_summary,
+    plan_cross_category_follow_up,
+    polyglot_first_probe,
     race_oracle,
     save_state_graph,
     second_order_oracle,
+    signal_adjacency,
     start_graph_server,
     synthetic_novel_payloads,
     timing_oracle,
 )
 from agent import FindingsStore, Retester, TaskConfig, TaskRunner
-from agent.findings import FLAG_RE
+from agent.primitives import (
+    active_header_injection_tests,
+    cookie_jwt_tests,
+    evaluate_primitive_response,
+    json_auth_tests,
+    json_body_param_tests,
+    parse_set_cookies,
+)
+from agent.workflow import (
+    TARGETED_VARIANTS,
+    TestLedger,
+    baseline_summary as workflow_baseline_summary,
+    injection_point_key,
+    is_deterministic_500,
+    judge_response as workflow_judge_response,
+    next_workflow_step,
+    point_from_template,
+    response_summary as workflow_response_summary,
+    run_sequential_workflow,
+    select_normal_payload,
+)
+from agent.encoding import (
+    augment_payloads_with_encoding,
+    generate_encoding_variants,
+    summarize_encoding_library,
+)
+from agent.findings import FLAG_RE, promote_anomaly_finding
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROVIDER_PATH = os.path.join(SCRIPT_DIR, "zipia_input.py")
@@ -1121,6 +1156,8 @@ def probe_baseline(
         "norm_hash": body_hash(norm),
         "shape_signature": response_shape_signature(res["body"], res["content_type"]),
         "duration_ms": probe_ms,
+        "_raw_headers": headers,
+        "_raw_body": str(res.get("body") or "")[:200000],
         "headers_selected": {
             k: headers.get(k)
             for k in ("server", "x-powered-by", "content-type", "cache-control", "x-content-type-options", "x-frame-options", "content-security-policy")
@@ -2133,6 +2170,7 @@ def enrich_ffuf_results(
     baseline: Dict[str, Any],
     raw_results: List[Dict[str, Any]],
     target_meta: Optional[Dict[str, Any]] = None,
+    observer: Optional[Callable[..., Any]] = None,
 ) -> List[Dict[str, Any]]:
     verify_tls = not args.insecure
     fetch_limit = min(max(args.max_analyze_hits * 2, 30), 50)
@@ -2253,6 +2291,38 @@ def enrich_ffuf_results(
         if len(all_payloads) > 1:
             item["extra_payloads"] = all_payloads[1:]
         item["score"] = ffuf_result_score(item, baseline)
+        if observer is not None:
+            try:
+                obs_url = str(r.get("url") or "")
+                if not obs_url:
+                    obs_url = (
+                        tmpl.url.replace(tmpl.keyword, payload)
+                        if tmpl.keyword in tmpl.url
+                        else tmpl.url
+                    )
+                obs_headers = {
+                    k: (v.replace(tmpl.keyword, payload) if tmpl.keyword in v else v)
+                    for k, v in effective_headers(tmpl, identity, base_cookie)
+                }
+                obs_body = (
+                    tmpl.data.replace(tmpl.keyword, payload)
+                    if tmpl.data is not None and tmpl.keyword in str(tmpl.data)
+                    else tmpl.data
+                )
+                observer(
+                    {"method": tmpl.method, "url": obs_url, "headers": obs_headers, "body": obs_body},
+                    {
+                        "status": status,
+                        "headers": headers,
+                        "body": body,
+                        "length": fetched.get("length"),
+                        "content_type": content_type,
+                    },
+                    elapsed_ms=fetch_ms,
+                    baseline_ms=baseline.get("duration_ms"),
+                )
+            except Exception:
+                pass
         return item
 
     workers = min(8, len(raw_results))
@@ -3010,6 +3080,23 @@ def promote_deterministic_findings(
             for sig in signals
         )
         if not deterministic_hit:
+            anomaly = promote_anomaly_finding(hit, target_label)
+            if isinstance(anomaly, dict):
+                anomaly = normalize_finding(anomaly) or anomaly
+                fam = finding_family(anomaly)
+                covered = any(
+                    finding_family(existing) == fam and _same_root_cause(existing, anomaly)
+                    for existing in list(findings) + list(new_candidates)
+                )
+                if not covered:
+                    if not anomaly.get("owasp_refs"):
+                        anomaly["owasp_refs"] = derive_owasp_refs(
+                            str(anomaly.get("category") or fam), str(anomaly.get("title") or "")
+                        )
+                    key = ("anomaly", str(anomaly.get("payload") or ""), str(anomaly.get("title") or ""))
+                    if key not in seen_candidates:
+                        seen_candidates.add(key)
+                        new_candidates.append(anomaly)
             continue
         payload = str(hit.get("payload") or "")
         status = hit.get("status")
@@ -3064,6 +3151,7 @@ def promote_deterministic_findings(
                 }
             )
 
+        before_new = len(new_candidates)
         for signal in signals:
             if signal == "directory_listing_detected":
                 marker = _deterministic_marker(hit, signal, raw_snippet)
@@ -3193,6 +3281,80 @@ def promote_deterministic_findings(
                     marker,
                     snippet,
                 )
+            elif signal == "possible_unescaped_xss_reflection":
+                marker = _deterministic_marker(hit, signal, raw_snippet)
+                snippet = str(redact_sensitive_text(redacted_snippet_around(raw_snippet, marker, limit=220)))
+                add_candidate(
+                    "xss",
+                    "xss",
+                    f"Unescaped input reflection in response for {target_label or 'target parameter'}",
+                    "medium",
+                    0.87,
+                    "Apply context-aware output encoding and a restrictive Content-Security-Policy.",
+                    signal,
+                    marker,
+                    snippet,
+                )
+            elif signal == "possible_open_redirect_location":
+                marker = str(hit.get("location") or "Location header")[:120]
+                add_candidate(
+                    "open_redirect",
+                    "open_redirect",
+                    f"Open redirect via Location header for {target_label or 'target parameter'}",
+                    "medium",
+                    0.86,
+                    "Allowlist redirect destinations and reject external/protocol-relative URLs.",
+                    signal,
+                    marker,
+                    raw_snippet[:220],
+                )
+            elif signal == "possible_crlf_header_injection":
+                add_candidate(
+                    "crlf",
+                    "crlf",
+                    f"HTTP header injection/response splitting for {target_label or 'target parameter'}",
+                    "medium",
+                    0.85,
+                    "Strip CR/LF from header-bound input and validate against an allowlist.",
+                    signal,
+                    "header injection marker",
+                    raw_snippet[:220],
+                )
+            elif signal == "possible_ssrf_metadata_response":
+                marker = _deterministic_marker(hit, signal, raw_snippet)
+                snippet = str(redact_sensitive_text(redacted_snippet_around(raw_snippet, marker, limit=220)))
+                add_candidate(
+                    "ssrf",
+                    "ssrf",
+                    f"SSRF metadata response observed for {target_label or 'target parameter'}",
+                    "high",
+                    0.9,
+                    "Allowlist outbound destinations and block metadata/link-local ranges.",
+                    signal,
+                    marker,
+                    snippet,
+                )
+        # Promote high-signal observed anomalies / verbose errors that do not
+        # match the narrow deterministic content signals above instead of
+        # dropping them when the model stays silent.
+        if len(new_candidates) == before_new:
+            anomaly = promote_anomaly_finding(hit, target_label)
+            if isinstance(anomaly, dict):
+                anomaly = normalize_finding(anomaly) or anomaly
+                fam = finding_family(anomaly)
+                covered = any(
+                    finding_family(existing) == fam and _same_root_cause(existing, anomaly)
+                    for existing in list(findings) + list(new_candidates)
+                )
+                if not covered:
+                    if not anomaly.get("owasp_refs"):
+                        anomaly["owasp_refs"] = derive_owasp_refs(
+                            str(anomaly.get("category") or fam), str(anomaly.get("title") or "")
+                        )
+                    key = ("anomaly", str(anomaly.get("payload") or ""), str(anomaly.get("title") or ""))
+                    if key not in seen_candidates:
+                        seen_candidates.add(key)
+                        new_candidates.append(anomaly)
     if not new_candidates:
         return findings
     return merge_findings(findings, new_candidates)
@@ -4809,14 +4971,32 @@ def run_fuzz(args: argparse.Namespace) -> int:
                 extra_rules=effective_prompt_extra,
             )
             initial_generation_ok = True
-            if novelty_scorer is not None:
-                pending, expl = ensure_exploration_budget(
-                    pending,
-                    novelty_scorer,
-                    budget=float(getattr(args, "exploration_budget", 0.25) or 0.0),
+            if pending:
+                # U0 sequential judge-gated plan: the first request per
+                # injection point is ONE context-appropriate normal
+                # single-family payload.  URL-encoded/polyglot/targeted
+                # variants are conditional evidence-gated follow-ups, not an
+                # automatic batch or polyglot-first prepend.
+                point_seed = point_from_template(tmpl, {"param": getattr(tmpl, "param", "") or ""})
+                normal = select_normal_payload(
+                    point_seed,
+                    focus=focus,
+                    candidates=pending,
                     url_position=fuzz_url_mode,
                 )
-                exploration_summaries.append({"phase": "initial", **expl})
+                pending = [normal]
+                if novelty_scorer is not None:
+                    pending = annotate_payloads(pending, novelty_scorer)
+                exploration_summaries.append(
+                    {
+                        "phase": "initial_sequential_plan",
+                        "mode": "sequential_judge_gated",
+                        "normal_single_family": True,
+                        "polyglot_first": False,
+                        "auto_encoding_batch": False,
+                        "payloads": len(pending),
+                    }
+                )
             print(
                 f"[plan] AI payloads ready: {len(pending)} "
                 f"({', '.join(sorted({p.get('category', 'generic') for p in pending}))})",
@@ -4827,10 +5007,20 @@ def run_fuzz(args: argparse.Namespace) -> int:
         except BrainError as exc:
             print(f"[!] Brain error generating payloads: {sanitize_error_message(exc)}", file=sys.stderr)
             warnings.append(f"payload generation fell back to deterministic exploration set: {exc}")
-            pending = annotate_payloads(
-                synthetic_novel_payloads(count=args.count, url_position=fuzz_url_mode),
-                novelty_scorer,
-            )[: args.count]
+            fallback_normal = select_normal_payload(
+                point_from_template(tmpl, {"param": getattr(tmpl, "param", "") or ""}),
+                focus=focus,
+                url_position=fuzz_url_mode,
+            )
+            pending = annotate_payloads([fallback_normal], novelty_scorer)
+            exploration_summaries.append(
+                {
+                    "phase": "deterministic_sequential_fallback",
+                    "mode": "sequential_judge_gated",
+                    "normal_single_family": True,
+                    "payloads": len(pending),
+                }
+            )
             print(
                 f"[plan] deterministic fallback payloads ready: {len(pending)} "
                 f"({', '.join(sorted({p.get('category', 'generic') for p in pending}))})",
@@ -5322,6 +5512,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
                 "feedback_items": len(round_feedback),
                 "feedback_mutations": sum(1 for p in round_payloads if p.get("mutation") == "feedback_guided"),
                 "analysis_derived_payloads": sum(1 for p in round_payloads if p.get("mutation") == "analysis_feedback"),
+                "encoding_variants": sum(1 for p in round_payloads if p.get("mutation") == "encoding_variant"),
                 "anomaly_assessment": {
                     "score": assessment.get("score"),
                     "level": assessment.get("level"),
@@ -5388,6 +5579,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
                             "mutation": p.get("mutation"),
                             "mutation_reason": p.get("mutation_reason") or p.get("rationale"),
                             "category": p.get("category"),
+                            "encoding": p.get("encoding"),
                         }
                     )
             if len(next_payloads) < min(args.count, 5):
@@ -5606,6 +5798,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
         novelty_report["budget_met"] = True
     executed_feedback_mutations = sum(int(r.get("feedback_mutations") or 0) for r in round_reports)
     executed_analysis_mutations = sum(int(r.get("analysis_derived_payloads") or 0) for r in round_reports)
+    executed_encoding_variants = sum(int(r.get("encoding_variants") or 0) for r in round_reports)
     mutation_loop_report = {
         "feedback_items_total": len(all_feedback),
         "rounds_with_feedback": [r for r, items in sorted(feedbacks_by_round.items()) if items],
@@ -5616,6 +5809,8 @@ def run_fuzz(args: argparse.Namespace) -> int:
         ),
         "deterministic_mutations_executed": executed_feedback_mutations,
         "analysis_derived_payloads_executed": executed_analysis_mutations,
+        "encoding_variants_executed": executed_encoding_variants,
+        "encoding_engine": summarize_encoding_library(),
         "lineage": mutation_lineage[:24],
         "rounds": [
             {
@@ -5623,6 +5818,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
                 "feedback_items": r.get("feedback_items", 0),
                 "feedback_mutations": r.get("feedback_mutations", 0),
                 "analysis_derived_payloads": r.get("analysis_derived_payloads", 0),
+                "encoding_variants": r.get("encoding_variants", 0),
                 "reasoning_tier": r.get("reasoning_tier"),
                 "deep_escalation": r.get("deep_escalation"),
             }
@@ -7750,7 +7946,7 @@ def add_scan_options(ap: argparse.ArgumentParser, *, require_goal: bool = False)
     )
     g.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
     g.add_argument("--output", default=None, help="output folder (default ./runs/<timestamp>)")
-    g.add_argument("-q", "--silent", action="store_true", help="quiet progress")
+    g.add_argument("-q", "--quiet", "--silent", dest="silent", action="store_true", help="suppress all output (equivalent to -q/--quiet/--silent)")
     # Advanced tuning options were removed from the CLI; keep internal defaults.
     ap.set_defaults(
         request=None,
@@ -7950,6 +8146,11 @@ class ZipiaTaskEngine:
         self._surface_cache: Optional[Dict[str, Any]] = None
         self._payload_lock = threading.Lock()
         self._seen_payloads: Dict[str, set] = {}
+        self.vault: Any = None
+        self._vault_matches: Dict[str, Dict[str, Any]] = {}
+        self._workflow_candidates: Dict[str, List[Dict[str, Any]]] = {}
+        self._workflow_ledger: Optional[TestLedger] = None
+        self._workflow_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # helpers
@@ -8254,6 +8455,11 @@ class ZipiaTaskEngine:
                 method, base_url, base_headers, base_body, specs, {n: "1" for n in names}
             ),
         )
+        if hasattr(worker, "observe_response"):
+            try:
+                worker.observe_response(b_req, b_resp, baseline_ms=baseline.get("duration_ms"), source="multi_param_baseline")
+            except Exception:
+                pass
         baseline_norm = canonicalize_body(str(b_resp.get("body") or ""), ["1"])
         baseline_status = b_resp.get("status")
         baseline_len = b_resp.get("length") or 0
@@ -8271,6 +8477,17 @@ class ZipiaTaskEngine:
         for combo_idx, vals in enumerate(combos):
             url, headers, body = self._apply_multi_values(method, base_url, base_headers, base_body, specs, vals)
             req, resp = self._send_raw(method, url, headers, body)
+            if hasattr(worker, "observe_response"):
+                try:
+                    worker.observe_response(
+                        req,
+                        resp,
+                        baseline_ms=baseline.get("duration_ms"),
+                        baseline_body=str(baseline.get("_raw_body") or ""),
+                        source="multi_param",
+                    )
+                except Exception:
+                    pass
             resp_body = str(resp.get("body") or "")
             if not resp.get("status"):
                 continue
@@ -8522,6 +8739,53 @@ class ZipiaTaskEngine:
         data = intent.get("data") or {}
         keyword = template.keyword
         count = max(3, min(12, int(getattr(self.args, "count", 8) or 8)))
+        chain_stage = str(data.get("chain_stage") or "")
+        # Knowledge vault match is candidate context only, never a gate.
+        vault = getattr(self, "vault", None) or getattr(worker, "vault", None)
+        vault_match: Dict[str, Any] = {}
+        avoid_payloads: List[str] = []
+        if vault is not None:
+            try:
+                spec = data.get("target_spec") if isinstance(data.get("target_spec"), dict) else {}
+                try:
+                    req_headers = dict(effective_headers(template, self.primary, self.base_cookie))
+                except Exception:
+                    req_headers = {}
+                vault_target = {
+                    "url": template.url,
+                    "method": template.method,
+                    "param": data.get("param") or spec.get("param") or getattr(template, "param", "") or "",
+                    "location": data.get("location") or spec.get("location") or getattr(template, "location", "") or "",
+                    "category": data.get("category") or "",
+                    "title": intent.get("label") or data.get("focus") or "",
+                    "signals": data.get("signals") if isinstance(data.get("signals"), list) else [],
+                    "signal_family": data.get("signal_family") or "",
+                    "headers": req_headers,
+                }
+                vault_match = vault.match(vault_target)
+            except Exception:
+                vault_match = {}
+            if vault_match:
+                self._vault_matches[intent_id] = vault_match
+                store = getattr(self, "_findings_store_ref", None)
+                for marker in vault_match.get("poc_markers") or []:
+                    if not isinstance(marker, dict):
+                        continue
+                    fid = str(marker.get("finding_id") or "")
+                    if not fid or store is None:
+                        continue
+                    try:
+                        prior = store.get(fid) or {}
+                        payload_txt = str(prior.get("payload") or "")
+                    except Exception:
+                        payload_txt = ""
+                    if not payload_txt:
+                        continue
+                    if str(marker.get("status") or "") in ("failed", "fixed", "cannot_confirm") or marker.get("stale"):
+                        if payload_txt not in avoid_payloads:
+                            avoid_payloads.append(payload_txt)
+                    # Attach prior payload as hint context only (never forced).
+                    marker["prior_payload_hint"] = payload_txt[:200]
         raw_payloads = data.get("payloads") if isinstance(data.get("payloads"), list) else []
         normalized: List[Dict[str, Any]] = []
         if raw_payloads:
@@ -8536,14 +8800,15 @@ class ZipiaTaskEngine:
                     if not cat or cat in ("generic", "unknown"):
                         cat, default_tech = _payload_classify(str(item.get("payload")))
                         tech = tech or default_tech
-                    enriched_raw.append(
-                        {
-                            "payload": str(item.get("payload")),
-                            "category": cat,
-                            "technique": tech,
-                            "rationale": str(item.get("rationale") or ""),
-                        }
-                    )
+                    record = {
+                        "payload": str(item.get("payload")),
+                        "category": cat,
+                        "technique": tech,
+                        "rationale": str(item.get("rationale") or ""),
+                    }
+                    if item.get("chain_stage"):
+                        record["chain_stage"] = str(item.get("chain_stage"))
+                    enriched_raw.append(record)
                 elif isinstance(item, (list, tuple)) and item:
                     cat = str(item[1]) if len(item) > 1 and item[1] else _payload_classify(str(item[0]))[0]
                     tech = str(item[2]) if len(item) > 2 and item[2] else _payload_classify(str(item[0]))[1]
@@ -8554,7 +8819,7 @@ class ZipiaTaskEngine:
                     count=count,
                     keyword=keyword,
                     url_position=template.fuzz_in_url(),
-                    avoid=[],
+                    avoid=avoid_payloads,
                 )
             except Exception:
                 normalized = []
@@ -8563,14 +8828,29 @@ class ZipiaTaskEngine:
         if not normalized and self.brain is not None:
             focus = str(data.get("focus") or intent.get("label") or "broad web vulnerability discovery")[:500]
             ctx = self._base_context(template, baseline, intent)
+            extra_rules = "Stay non-destructive; verify with observable response evidence."
+            if vault_match:
+                ctx["vault_matches"] = {
+                    "hint_only": True,
+                    "auto_promote": False,
+                    "requires_evidence_gate": True,
+                    "target_key": vault_match.get("target_key") or {},
+                    "seeds": (vault_match.get("seeds") or [])[:5],
+                    "poc_markers": (vault_match.get("poc_markers") or [])[:5],
+                }
+                extra_rules += (
+                    " VAULT_HINTS: historical matches are candidate seeds only, never findings; "
+                    "they must pass fresh canary_signals + evidence gate. A failed/stale historical "
+                    "payload requires a new hypothesis, not a retry (see avoid list)."
+                )
             t0 = time.monotonic()
             try:
                 generated, _ = self.brain.generate_payloads(
                     ctx,
                     count=count,
                     focus=focus,
-                    avoid=[],
-                    extra_rules="Stay non-destructive; verify with observable response evidence.",
+                    avoid=avoid_payloads,
+                    extra_rules=extra_rules,
                 )
                 normalized = generated
                 source = "brain"
@@ -8589,18 +8869,265 @@ class ZipiaTaskEngine:
                 count=count,
                 keyword=keyword,
                 url_position=template.fuzz_in_url(),
-                avoid=[],
+                avoid=avoid_payloads,
             )
-            source = "generic_canaries"
-        # Deduplicate payloads already tested on this URL by another worker.
+            if not normalized and avoid_payloads:
+                normalized = normalize_payloads(
+                    synthetic_novel_payloads(count=count, url_position=template.fuzz_in_url()),
+                    count=count,
+                    keyword=keyword,
+                    url_position=template.fuzz_in_url(),
+                    avoid=avoid_payloads,
+                )
+            source = "generic_canaries" if not vault_match else "vault_fresh_hypothesis_canaries"
+        if chain_stage:
+            for p in normalized:
+                if isinstance(p, dict):
+                    p.setdefault("chain_stage", chain_stage)
+        # U0 sequential judge-gated workflow: never auto-augment encoding or
+        # prepend a polyglot / mixed-family batch.  The candidate pool is kept
+        # internally; the worker receives exactly ONE normal single-family
+        # payload and advances only through evidence-gated ledger decisions.
+        point_info = point_from_template(
+            template,
+            {
+                **(data if isinstance(data, dict) else {}),
+                "param": data.get("param") or getattr(template, "param", "") or "",
+                "location": data.get("location") or getattr(template, "location", "") or "",
+            },
+        )
+        focus = str(data.get("focus") or intent.get("label") or "")
+        pool = [dict(p) for p in normalized if isinstance(p, dict) and p.get("payload")]
+        workflow_lock = getattr(self, "_workflow_lock", None)
+        if workflow_lock is not None:
+            with workflow_lock:
+                if not hasattr(self, "_workflow_candidates") or self._workflow_candidates is None:
+                    self._workflow_candidates = {}
+                self._workflow_candidates[intent_id] = pool[: max(count, 8)]
+        else:
+            if not hasattr(self, "_workflow_candidates") or self._workflow_candidates is None:
+                self._workflow_candidates = {}
+            self._workflow_candidates[intent_id] = pool[: max(count, 8)]
+        initial = select_normal_payload(
+            point_info,
+            focus=focus,
+            candidates=pool,
+            url_position=template.fuzz_in_url(),
+        )
+        if chain_stage:
+            initial.setdefault("chain_stage", chain_stage)
+        # Deduplicate the selected initial payload against this URL's history;
+        # if already tried, pick the next fresh single-family candidate.
         with self._payload_lock:
             seen = self._seen_payloads.setdefault(template.url, set())
-            filtered = [p for p in normalized if str(p.get("payload") or "") not in seen]
-            if not filtered:
-                filtered = normalized
-            for p in filtered:
-                seen.add(str(p.get("payload") or ""))
-        return filtered[:count], brain_seconds, source
+            selected = initial
+            if str(selected.get("payload") or "") in seen:
+                for cand in pool:
+                    if str(cand.get("payload") or "") in seen:
+                        continue
+                    alt = select_normal_payload(point_info, focus=focus, candidates=[cand], url_position=template.fuzz_in_url())
+                    if str(alt.get("payload") or "") not in seen:
+                        selected = alt
+                        break
+            if chain_stage:
+                selected.setdefault("chain_stage", chain_stage)
+            seen.add(str(selected.get("payload") or ""))
+        return [selected], brain_seconds, source
+
+    # ------------------------------------------------------------------
+    # U0 sequential judge-gated workflow helpers
+    # ------------------------------------------------------------------
+    def _get_workflow_ledger(self) -> TestLedger:
+        lock = getattr(self, "_workflow_lock", None)
+        if lock is not None:
+            with lock:
+                if getattr(self, "_workflow_ledger", None) is None:
+                    path = os.path.join(self.work_root, "workflow", "parameter_ledger.json")
+                    self._workflow_ledger = TestLedger(path, task_id=os.path.basename(os.path.abspath(self.work_root or "")))
+                return self._workflow_ledger
+        if getattr(self, "_workflow_ledger", None) is None:
+            path = os.path.join(self.work_root, "workflow", "parameter_ledger.json")
+            self._workflow_ledger = TestLedger(path, task_id=os.path.basename(os.path.abspath(self.work_root or "")))
+        return self._workflow_ledger
+
+    def _brain_select_next_test(
+        self,
+        ledger_entry: Dict[str, Any],
+        baseline: Dict[str, Any],
+        point: Dict[str, Any],
+        focus: str,
+    ) -> Optional[Dict[str, Any]]:
+        brain = getattr(self, "brain", None)
+        if brain is None or not hasattr(brain, "choose_next_test"):
+            return None
+        steps = list((ledger_entry or {}).get("steps") or [])
+        if not steps:
+            return None
+        last = steps[-1]
+        judgment = last.get("judgment") or {}
+        if str(judgment.get("evidence_level") or "") == "inert":
+            return None
+        context = {
+            "injection_point": point,
+            "focus": focus[:400],
+            "baseline": {
+                k: baseline.get(k)
+                for k in ("status", "length", "content_type", "shape_signature", "duration_ms")
+                if k in baseline
+            },
+            "latest": {
+                "stage": last.get("stage"),
+                "payload": str(last.get("payload") or "")[:160],
+                "category": last.get("category"),
+                "signals": (judgment.get("signals") or [])[:8],
+                "evidence_level": judgment.get("evidence_level"),
+                "delta": {
+                    k: (judgment.get("delta") or {}).get(k)
+                    for k in ("delta_length", "status_after", "shape_changed", "body_changed", "timing_delta_ms")
+                },
+            },
+            "ledger_steps": [
+                {
+                    "stage": st.get("stage"),
+                    "payload": str(st.get("payload") or "")[:100],
+                    "decision": st.get("decision"),
+                    "signals": (st.get("judgment") or {}).get("signals") or [],
+                }
+                for st in steps[-6:]
+            ],
+            "skipped_stages": [
+                (s.get("stage") if isinstance(s, dict) else str(s))
+                for s in ((ledger_entry or {}).get("skipped_stages") or [])[-6:]
+            ],
+        }
+        try:
+            choice = brain.choose_next_test(
+                context,
+                ledger_entry=ledger_entry,
+                focus=focus,
+                tier="cheap",
+            )
+        except Exception as exc:
+            worker_msg = sanitize_error_message(exc)
+            try:
+                if hasattr(self, "_workflow_events"):
+                    self._workflow_events.append(worker_msg)
+            except Exception:
+                pass
+            return None
+        if isinstance(choice, dict) and choice.get("action") in ("send", "stop"):
+            return choice
+        return None
+
+    def _enrich_single_step(
+        self,
+        template: RequestTemplate,
+        target: FuzzTarget,
+        baseline: Dict[str, Any],
+        record: Dict[str, Any],
+        request: Dict[str, Any],
+        response: Dict[str, Any],
+        judgment: Dict[str, Any],
+        elapsed_ms: float,
+    ) -> Dict[str, Any]:
+        payload = str(record.get("payload") or "")
+        body = str(response.get("body") or "")
+        payloads = [payload]
+        norm = canonicalize_body(body, payloads)
+        headers = response.get("headers") if isinstance(response.get("headers"), dict) else {}
+        location_header = str(response.get("location") or headers.get("location") or "")
+        status = response.get("status")
+        length = response.get("length")
+        content_type = response.get("content_type") or headers.get("content-type") or ""
+        signals: List[str] = []
+        for probe_payload in payloads:
+            for sig in canary_signals(
+                probe_payload,
+                body,
+                headers=headers,
+                location=location_header,
+                target_url=template.url,
+            ):
+                if sig not in signals:
+                    signals.append(sig)
+        base_norm = baseline.get("norm_body", "")
+        if norm == base_norm:
+            signals = [
+                s
+                for s in signals
+                if s not in DETERMINISTIC_CONTENT_SIGNALS
+                and not s.startswith(BODY_CANARY_SIGNAL_PREFIXES)
+                and s != "possible_unescaped_xss_reflection"
+            ]
+        signal_markers = extract_signal_markers(body)
+        reflected = bool((judgment.get("delta") or {}).get("reflection", {}).get("raw") or (judgment.get("delta") or {}).get("reflection", {}).get("encoded"))
+        baseline_like = bool(
+            status == baseline.get("status")
+            and norm == base_norm
+            and not signals
+        )
+        item: Dict[str, Any] = {
+            "payload": payload,
+            "category": str(record.get("category") or ""),
+            "technique": str(record.get("technique") or ""),
+            "rationale": str(record.get("rationale") or ""),
+            "status": status,
+            "length": length,
+            "words": response.get("words", 0),
+            "lines": response.get("lines", 0),
+            "content_type": content_type,
+            "location": location_header,
+            "url": str(request.get("url") or template.url),
+            "baseline_status": baseline.get("status"),
+            "baseline_length": baseline.get("length"),
+            "delta_length": int(length or 0) - int(baseline.get("length") or 0),
+            "signals": signals,
+            "signal_markers": signal_markers,
+            "baseline_like": baseline_like,
+            "reflected": reflected,
+            "norm_hash": body_hash(norm),
+            "shape_signature": response_shape_signature(body, content_type),
+            "shape_changed": bool(
+                baseline.get("shape_signature")
+                and response_shape_signature(body, content_type) != baseline.get("shape_signature")
+            ),
+            "duration_ms": round(elapsed_ms, 2),
+            "body_snippet": clean_body_snippet(body, 320),
+            "fetch_error": str(response.get("error") or ""),
+            "judge": {
+                "evidence_level": judgment.get("evidence_level"),
+                "decision": judgment.get("decision"),
+                "signals": list(judgment.get("signals") or []),
+                "predicates": list(judgment.get("predicates") or []),
+                "rationale": judgment.get("rationale"),
+                "stable_identical": bool(judgment.get("stable_identical")),
+                "deterministic_500": bool(judgment.get("deterministic_500")),
+            },
+            "_request": copy.deepcopy(request),
+            "_response": copy.deepcopy(response),
+            "workflow_stage": str(record.get("workflow_stage") or ""),
+        }
+        meta = target.meta()
+        for key in (
+            "target_id",
+            "target_label",
+            "endpoint",
+            "endpoint_id",
+            "param",
+            "location",
+            "target_source",
+            "target_method",
+            "risk_tags",
+            "risk_score",
+        ):
+            if key not in meta:
+                continue
+            dest = "target_location" if key == "location" else key
+            item[dest] = meta[key]
+        item["score"] = ffuf_result_score(item, baseline)
+        if signals:
+            item["score"] = max(float(item.get("score") or 0.0), 80.0 * len(signals))
+        return item
 
     def _capture_finding(
         self,
@@ -8608,11 +9135,27 @@ class ZipiaTaskEngine:
         finding: Dict[str, Any],
         hit: Optional[Dict[str, Any]],
         enriched: List[Dict[str, Any]],
+        worker: Any = None,
     ) -> Dict[str, Any]:
         payload = str(finding.get("payload") or (hit or {}).get("payload") or "")
+        # Evidence binding must use the exact payload that produced the signal.
+        # Never bind an unrelated anomalous hit when payloads differ.
+        if hit is not None and payload and str(hit.get("payload") or "") != payload:
+            hit = None
         if not payload and enriched:
             payload = str(enriched[0].get("payload") or "")
-        request, response = self._materialize(template, payload)
+        exact_request = (hit or {}).get("_request") if isinstance((hit or {}).get("_request"), dict) else None
+        exact_response = (hit or {}).get("_response") if isinstance((hit or {}).get("_response"), dict) else None
+        if exact_request and exact_response:
+            request = copy.deepcopy(exact_request)
+            response = copy.deepcopy(exact_response)
+        else:
+            request, response = self._materialize(template, payload)
+            if worker is not None and hasattr(worker, "observe_response"):
+                try:
+                    worker.observe_response(request, response, source="capture")
+                except Exception:
+                    pass
         body = str(response.get("body") or "")
         flags = FLAG_RE.findall(body)
         flag = flags[0] if flags else ""
@@ -8640,6 +9183,10 @@ class ZipiaTaskEngine:
         if markers:
             reproduce["contains"] = markers[:8]
         data = {"signals": list((hit or {}).get("signals") or [])}
+        if hit and isinstance(hit.get("judge"), dict):
+            data["judge_evidence"] = copy.deepcopy(hit.get("judge"))
+        if hit and hit.get("workflow_stage"):
+            data["workflow_stage"] = hit.get("workflow_stage")
         if flag:
             data["flag"] = flag
         verified = bool(response.get("status"))
@@ -8775,7 +9322,7 @@ class ZipiaTaskEngine:
                     "url": url,
                     "method": str(ep.get("method") or "GET").upper(),
                     "params": ep.get("params") or [],
-                    "tested": ep.get("status") is not None,
+                    "tested": False,
                     "source": "map",
                     "status": ep.get("status"),
                     "risk_tags": list(ep.get("tags") or []),
@@ -8884,6 +9431,271 @@ class ZipiaTaskEngine:
     # ------------------------------------------------------------------
     # authz intent
     # ------------------------------------------------------------------
+    def _run_primitive_tests(self, intent: Dict[str, Any], worker: Any) -> Dict[str, Any]:
+        """Execute active header/cookie-JWT/JSON-body/JSON-auth primitives."""
+        intent_id = intent["id"]
+        started = time.monotonic()
+        data = intent.get("data") or {}
+        primitive = str(data.get("primitive") or "header").lower()
+        target = self._make_template(intent)
+        template = target.template
+        base_url = template.url.replace(template.keyword, "zipia-baseline") if template.keyword in template.url else template.url
+        method = str(template.method or "GET").upper()
+        base_headers = dict(effective_headers(template, self.primary, self.base_cookie))
+        base_body = (
+            template.data.replace(template.keyword, "zipia-baseline")
+            if template.data is not None and template.keyword in str(template.data)
+            else template.data
+        )
+        timeout = getattr(self.args, "timeout", 10)
+
+        def send(url: str, req_method: str, headers: Dict[str, str], body: Any) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+            t0 = time.perf_counter()
+            try:
+                r = zipia_egress.request(
+                    req_method,
+                    url,
+                    headers=headers,
+                    data=body,
+                    timeout=timeout,
+                    allow_redirects=False,
+                    verify=self.verify_tls,
+                )
+                content = r.content or b""
+                text = r.text if r.text is not None else content.decode("utf-8", "replace")
+                resp = {
+                    "status": r.status_code,
+                    "headers": {str(k).lower(): v for k, v in r.headers.items()},
+                    "body": text,
+                    "length": len(content),
+                    "content_type": r.headers.get("content-type", ""),
+                    "location": r.headers.get("location", ""),
+                    "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "error": "",
+                }
+            except requests.RequestException as exc:
+                resp = {"status": 0, "headers": {}, "body": "", "length": 0, "content_type": "", "error": str(exc)[:300]}
+            req = {"method": req_method, "url": url, "headers": dict(headers), "body": body}
+            if hasattr(worker, "observe_response"):
+                try:
+                    worker.observe_response(req, resp, elapsed_ms=resp.get("duration_ms"), source=f"primitive:{primitive}")
+                except Exception:
+                    pass
+            return req, resp
+
+        baseline_req, baseline_resp = send(base_url, method, base_headers, base_body)
+        base_summary = workflow_baseline_summary(baseline_resp)
+        tests: List[Dict[str, Any]] = []
+        headers_tested: List[str] = []
+        cookies_tested: List[str] = []
+        if primitive == "header":
+            names = data.get("header_names") if isinstance(data.get("header_names"), list) else []
+            tests = active_header_injection_tests(names or [], max_tests=int(data.get("max_tests") or 8))
+        elif primitive == "cookie_jwt":
+            set_cookies = parse_set_cookies(baseline_resp.get("headers") or {})
+            if not set_cookies:
+                cookie_header = base_headers.get("Cookie") or base_headers.get("cookie") or ""
+                cookies = []
+                for part in str(cookie_header).split(";"):
+                    if "=" in part:
+                        n, v = part.strip().split("=", 1)
+                        cookies.append({"name": n.strip(), "value": v.strip(), "looks_like_jwt": v.count(".") == 2 and len(v) > 20})
+                if not cookies:
+                    for ident in (self.primary, self.secondary):
+                        for cname, cval in ((ident.cookies if ident else {}) or {}).items():
+                            cookies.append({"name": str(cname), "value": str(cval), "looks_like_jwt": str(cval).count(".") == 2 and len(str(cval)) > 20})
+                set_cookies = cookies
+            tests = cookie_jwt_tests(set_cookies, max_tests=int(data.get("max_tests") or 6))
+        elif primitive == "json_body":
+            raw_json_tests = data.get("json_body_tests") if isinstance(data.get("json_body_tests"), list) else []
+            if raw_json_tests:
+                tests = [dict(t) for t in raw_json_tests if isinstance(t, dict)]
+            else:
+                params = data.get("json_params") if isinstance(data.get("json_params"), list) else []
+                if not params:
+                    spec = data.get("target_spec") if isinstance(data.get("target_spec"), dict) else {}
+                    if spec.get("param"):
+                        params = [spec.get("param")]
+                    else:
+                        try:
+                            parsed_body = json.loads(str(base_body or "{}"))
+                            if isinstance(parsed_body, dict):
+                                params = list(parsed_body.keys())[:4]
+                        except Exception:
+                            params = []
+                for pname in params:
+                    tests.extend(json_body_param_tests(base_body, str(pname)))
+        elif primitive == "json_auth":
+            endpoints = data.get("endpoints") if isinstance(data.get("endpoints"), list) else []
+            if not endpoints and base_url.startswith(("http://", "https://")):
+                endpoints = [{"url": base_url, "method": method}]
+            username = str(getattr(self.primary, "username", "") or "") if self.primary else ""
+            password = str(getattr(self.primary, "password", "") or "") if self.primary else ""
+            tests = json_auth_tests(endpoints or None, username=username, password=password, base_url=base_url, max_tests=int(data.get("max_tests") or 6))
+        else:
+            # Unknown primitive: keep bounded generic request-header tests.
+            tests = active_header_injection_tests(data.get("header_names") or [], max_tests=4)
+
+        enriched_steps: List[Dict[str, Any]] = []
+        findings: List[Dict[str, Any]] = []
+        for test in tests:
+            t_url = str(test.get("url") or base_url)
+            t_method = str(test.get("method") or method).upper()
+            t_headers = dict(base_headers)
+            if isinstance(test.get("headers"), dict):
+                t_headers.update({str(k): str(v) for k, v in test["headers"].items()})
+            if test.get("header_name"):
+                t_headers[str(test["header_name"])] = str(test.get("header_value") or test.get("payload") or "")
+            if test.get("cookie_name"):
+                cname = str(test["cookie_name"])
+                cval = str(test.get("header_value") or "").split("=", 1)[-1]
+                bases = t_headers.get("Cookie") or t_headers.get("cookie") or ""
+                parts = [x.strip() for x in bases.split(";") if x.strip() and not x.strip().startswith(f"{cname}=")]
+                parts.append(f"{cname}={cval}")
+                t_headers["Cookie"] = "; ".join(parts)
+                if header_name := test.get("header_name"):
+                    t_headers[str(header_name)] = f"{cname}={cval}"
+            t_body = test.get("body") if test.get("body") is not None else base_body
+            if test.get("primitive") == "json_body" and isinstance(test.get("body"), str):
+                t_headers.setdefault("Content-Type", "application/json")
+            req, resp = send(t_url, t_method, t_headers, t_body)
+            judgment = evaluate_primitive_response(
+                base_summary,
+                resp,
+                str(test.get("payload") or ""),
+                primitive=primitive,
+                baseline_headers=baseline_resp.get("headers") or {},
+            )
+            if test.get("header_name"):
+                headers_tested.append(str(test["header_name"]))
+            if test.get("cookie_name"):
+                cookies_tested.append(str(test["cookie_name"]))
+            step = {
+                "stage": str(test.get("mutation") or test.get("technique") or primitive),
+                "payload": str(test.get("payload") or "")[:240],
+                "category": primitive,
+                "technique": str(test.get("technique") or ""),
+                "expected_observable": str(test.get("expected_observable") or ""),
+                "rationale": str(test.get("rationale") or ""),
+                "request": req,
+                "response": resp,
+                "judgment": judgment,
+                "primitive_test": test,
+            }
+            enriched_steps.append(step)
+            strong = str(judgment.get("evidence_level")) == "strong"
+            if strong and (judgment.get("signals") or []):
+                signals = list(judgment.get("signals") or [])
+                if primitive == "header":
+                    title = f"Request header injection/handling anomaly ({test.get('header_name')})"
+                    category = "header_injection"
+                    severity = "medium"
+                elif primitive == "cookie_jwt":
+                    title = f"Cookie/JWT mutation accepted ({test.get('cookie_name') or 'cookie'})"
+                    category = "authentication"
+                    severity = "high" if "cookie_jwt_auth_bypass" in signals else "medium"
+                else:
+                    title = f"JSON-body parameter anomaly on {urlparse(t_url).path or t_url}"
+                    category = "input_handling"
+                    severity = "medium"
+                markers = [s for s in signals if isinstance(s, str) and len(s) <= 120]
+                reproduce = {"status": resp.get("status"), "length": resp.get("length")}
+                if markers:
+                    reproduce["contains"] = markers[:8]
+                traffic = [
+                    {
+                        "request": req,
+                        "response": resp,
+                        "purpose": "proof",
+                        "verified": True,
+                        "reproduce": reproduce,
+                    }
+                ]
+                findings.append(
+                    {
+                        "title": title,
+                        "severity": severity,
+                        "category": category,
+                        "summary": f"{test.get('technique')}: {judgment.get('rationale')}",
+                        "payload": str(test.get("payload") or "")[:500],
+                        "evidence_text": (
+                            f"HTTP {resp.get('status')} {resp.get('length')}B; signals={', '.join(signals)[:200]}; "
+                            f"request {t_method} {t_url[:200]}"
+                        ),
+                        "recommendation": "Validate and canonicalize untrusted headers/cookies/JSON fields server-side; enforce authorization on every request.",
+                        "confidence": 0.86,
+                        "verified": True,
+                        "poe": True,
+                        "traffic": traffic,
+                        "reproduce": reproduce,
+                        "reproduce_markers": markers[:8],
+                        "data": {"signals": signals, "primitive": primitive},
+                    }
+                )
+        elapsed = round(time.monotonic() - started, 3)
+        fact_summary = (
+            f"Active {primitive} primitive tested {len(tests)} case(s): "
+            f"{sum(1 for s in enriched_steps if str((s.get('judgment') or {}).get('evidence_level')) == 'strong')} strong signal(s), "
+            f"{len(findings)} finding(s)"
+        )
+        fact = {
+            "summary": fact_summary,
+            "source": "observed",
+            "verified": True,
+            "data": {
+                "surface_map": False,
+                "target": base_url,
+                "method": method,
+                "primitive": primitive,
+                "payload_count": len(tests),
+                "headers_tested": sorted(set(headers_tested))[:20],
+                "cookies_tested": sorted(set(cookies_tested))[:20],
+                "steps": [
+                    {
+                        "stage": s["stage"],
+                        "payload": s["payload"][:120],
+                        "expected_observable": s["expected_observable"][:160],
+                        "evidence_level": (s.get("judgment") or {}).get("evidence_level"),
+                        "decision": (s.get("judgment") or {}).get("decision"),
+                        "signals": (s.get("judgment") or {}).get("signals") or [],
+                    }
+                    for s in enriched_steps[:10]
+                ],
+            },
+        }
+        endpoint_url = f"{urlparse(base_url).scheme}://{urlparse(base_url).netloc}{urlparse(base_url).path or '/'}"
+        assets = [
+            {
+                "url": endpoint_url,
+                "method": method,
+                "tested": True,
+                "source": f"primitive:{primitive}",
+                "status": baseline_resp.get("status"),
+            }
+        ]
+        worker.activity(
+            intent_id,
+            "primitive",
+            target=base_url,
+            status="completed",
+            summary=fact_summary,
+            extra={"primitive": primitive, "headers_tested": len(set(headers_tested)), "cookies_tested": len(set(cookies_tested))},
+        )
+        return {
+            "status": "completed",
+            "summary": fact_summary,
+            "facts": [fact],
+            "findings": findings,
+            "assets": assets,
+            "payloads_tested": len(tests),
+            "responses": len(tests) + 1,
+            "signals": sum(1 for s in enriched_steps if (s.get("judgment") or {}).get("signals")),
+            "headers_tested": sorted(set(headers_tested)),
+            "cookies_tested": sorted(set(cookies_tested)),
+            "primitive": primitive,
+            "duration_seconds": elapsed,
+        }
+
     def _run_authz(self, intent: Dict[str, Any], worker: Any) -> Dict[str, Any]:
         if not self.secondary or not (self.secondary.authenticated or self.secondary.cookies or self.secondary.headers):
             return self._run_fuzz(intent, worker)
@@ -8954,6 +9766,11 @@ class ZipiaTaskEngine:
                 except requests.RequestException as exc:
                     resp = {"status": 0, "headers": {}, "body": "", "length": 0, "content_type": "", "error": str(exc)[:300]}
                 req = {"method": base_method, "url": url, "headers": dict(headers), "body": data.get("data")}
+                if hasattr(worker, "observe_response"):
+                    try:
+                        worker.observe_response(req, resp, source="authz")
+                    except Exception:
+                        pass
                 return req, resp
 
             p_req, p_resp = send(req_primary_headers)
@@ -9026,8 +9843,546 @@ class ZipiaTaskEngine:
             "payloads_tested": tested * 3,
             "responses": tested * 3,
             "signals": len(findings),
+            "auth_identities": [
+                x
+                for x in (
+                    {"name": self.primary.name, "mode": "primary"} if self.primary else None,
+                    {"name": self.secondary.name, "mode": "secondary"} if self.secondary else None,
+                    {"name": "anonymous", "mode": "anonymous"},
+                )
+                if x
+            ],
             "duration_seconds": round(time.monotonic() - started, 3),
         }
+
+    # ------------------------------------------------------------------
+    # chain/combo intent: replay stored PoC once, then branch families
+    # ------------------------------------------------------------------
+    def _replay_stored_request(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        method = str(request.get("method") or "GET").upper()
+        url = str(request.get("url") or "")
+        headers = request.get("headers") if isinstance(request.get("headers"), dict) else {}
+        body = request.get("body")
+        if not url:
+            return {"status": 0, "headers": {}, "body": "", "length": 0, "content_type": "", "error": "missing replay url"}
+        try:
+            resp = zipia_egress.request(
+                method,
+                url,
+                headers=headers,
+                data=body,
+                timeout=self.args.timeout,
+                allow_redirects=False,
+                verify=self.verify_tls,
+            )
+        except Exception as exc:
+            return {"status": 0, "headers": {}, "body": "", "length": 0, "content_type": "", "error": str(exc)[:300]}
+        content = resp.content or b""
+        text = resp.text if resp.text is not None else content.decode("utf-8", "replace")
+        return {
+            "status": resp.status_code,
+            "headers": {str(k).lower(): v for k, v in resp.headers.items()},
+            "body": text,
+            "length": len(content),
+            "content_type": resp.headers.get("content-type", ""),
+            "error": "",
+        }
+
+    def _chain_replay_outcome(self, finding: Dict[str, Any], resp: Dict[str, Any]) -> Tuple[bool, str, str]:
+        """Return (still_live, vault_outcome, detail) from a single PoC replay."""
+        status = int(resp.get("status") or 0)
+        if resp.get("error") or not status:
+            return False, "cannot_confirm", f"replay failed: {resp.get('error') or 'no HTTP status'}"
+        poc = finding.get("poc") if isinstance(finding.get("poc"), dict) else {}
+        reproduce = finding.get("reproduce") if isinstance(finding.get("reproduce"), dict) else {}
+        data = finding.get("data") if isinstance(finding.get("data"), dict) else {}
+        orig_response: Dict[str, Any] = {}
+        for ref in finding.get("evidence_refs") or []:
+            if not isinstance(ref, dict):
+                continue
+            candidate = ref.get("response") if isinstance(ref.get("response"), dict) else {}
+            if candidate and int(candidate.get("status") or 0):
+                orig_response = candidate
+                if ref.get("purpose") in ("proof", "poe", "exploit"):
+                    break
+        markers: List[str] = []
+        for val in (poc.get("expected_markers"), reproduce.get("contains"), reproduce.get("markers"),
+                    reproduce.get("verify_contains"), data.get("verify_contains"), data.get("reproduce_markers")):
+            if isinstance(val, list):
+                markers.extend(str(x) for x in val if x)
+            elif isinstance(val, str) and val:
+                markers.append(val)
+        if not markers:
+            body_s = str(orig_response.get("body") or orig_response.get("body_snippet") or "")
+            m = FLAG_RE.search(body_s)
+            if m:
+                markers.append(m.group(0))
+        markers = list(dict.fromkeys(m for m in markers if m and len(m) <= 400))[:8]
+        body = str(resp.get("body") or "")
+        expected_status = poc.get("expected_status") or poc.get("response_status") or orig_response.get("status")
+        try:
+            expected_status = int(expected_status or 0)
+        except (TypeError, ValueError):
+            expected_status = 0
+        # Identical/deterministic HTTP 500 is stable evidence: require
+        # deterministic confirmation or one minimal disambiguating variant,
+        # never an automatic cannot_confirm / blind family rotation.
+        stable_500 = bool(
+            status == 500
+            and (expected_status == 500 or int(orig_response.get("status") or 0) == 500)
+            and is_deterministic_500(orig_response or {"status": 500, "body": ""}, resp, str(finding.get("payload") or ""))
+        )
+        present = [m for m in markers if m in body] if markers else []
+        if stable_500:
+            return (
+                True,
+                "stable_500",
+                f"deterministic HTTP 500 response is stable evidence ({len(present)}/{len(markers) if markers else 0} marker(s)); minimal same-class disambiguation required",
+            )
+        if markers:
+            denied = status in (401, 403, 404, 410)
+            if len(present) == len(markers) and not denied:
+                return True, "confirmed", f"all {len(markers)} marker(s) still present (HTTP {status})"
+            if not present and denied:
+                return False, "fixed", f"marker(s) gone and HTTP {status}"
+            if not present:
+                return False, "failed", f"marker(s) gone (HTTP {status})"
+            return False, "cannot_confirm", f"ambiguous markers {len(present)}/{len(markers)} (HTTP {status})"
+        if expected_status and status == expected_status and status < 400:
+            return True, "confirmed", f"response status still matches (HTTP {status})"
+        if status in (401, 403, 404, 410):
+            return False, "fixed", f"response denied/gone (HTTP {status})"
+        if expected_status and status != expected_status:
+            return False, "failed", f"response changed (HTTP {expected_status} -> {status})"
+        return False, "cannot_confirm", f"response changed ambiguously (HTTP {status})"
+
+    def _chain_target_spec(
+        self,
+        finding: Dict[str, Any],
+        request: Dict[str, Any],
+        fallback_data: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Preserve exact originating method/URL/param/location/headers/body."""
+        fdata = finding.get("data") if isinstance(finding.get("data"), dict) else {}
+        fdata = fdata if isinstance(fdata, dict) else {}
+        method = str(request.get("method") or fdata.get("method") or fallback_data.get("method") or "GET").upper()
+        url = str(request.get("url") or fdata.get("url") or fdata.get("target") or fallback_data.get("target") or "")
+        body = request.get("body") if request.get("body") is not None else fdata.get("body")
+        raw_headers = request.get("headers") if isinstance(request.get("headers"), dict) else {}
+        param = str(fdata.get("param") or fallback_data.get("param") or "")
+        location = str(fdata.get("location") or fallback_data.get("location") or "").lower()
+        payload = str(finding.get("payload") or "")
+        if not param and url:
+            try:
+                from urllib.parse import parse_qsl as _parse_qsl
+                qnames = [k for k, _v in _parse_qsl(urlparse(url).query, keep_blank_values=True) if k]
+                if qnames:
+                    param = qnames[0]
+                    location = location or "query"
+            except Exception:
+                pass
+        if not param and isinstance(body, str):
+            for hk, hv in raw_headers.items():
+                if payload and payload in str(hv):
+                    param = str(hk)
+                    location = location or "header"
+                    break
+        keyword = "FUZZ"
+        variants = [payload]
+        if payload:
+            for v in (quote(payload, safe=""), quote(payload, safe=""), unquote(payload), unquote_plus(payload)):
+                if v and v not in variants:
+                    variants.append(v)
+        if url:
+            for v in variants:
+                if v and v in url:
+                    url = url.replace(v, keyword)
+                    break
+        if body is not None:
+            body_s = str(body)
+            for v in variants:
+                if v and v in body_s:
+                    body_s = body_s.replace(v, keyword)
+                    break
+            else:
+                if param:
+                    # Preserve exact non-target body fields, only parameterize target key if present.
+                    try:
+                        parsed = json.loads(body_s)
+                    except Exception:
+                        parsed = None
+                    if isinstance(parsed, dict) and param in parsed:
+                        parsed[param] = keyword
+                        body_s = json.dumps(parsed, ensure_ascii=False)
+                    elif location == "form" and f"{param}=" in body_s:
+                        body_s = re.sub(rf"(^|&){re.escape(param)}=[^&]*", lambda m: f"{m.group(1)}{param}={keyword}", body_s)
+            body = body_s
+        if keyword not in url and param:
+            location = location or ("query" if "?" in url or body is None else "body")
+            if location in ("query", "url", ""):
+                url = _replace_query_param(url, param, keyword)
+            elif body is None:
+                # Non-query parameter location without a matching body/url token:
+                # keep the originating URL and represent the parameter in spec.
+                url = url
+        headers_list: List[List[str]] = []
+        for k, v in raw_headers.items():
+            val = str(v)
+            for variant in variants:
+                if variant and variant in val:
+                    val = val.replace(variant, keyword)
+                    break
+            headers_list.append([str(k), val])
+        try:
+            p = urlparse(url.replace(keyword, "zipia_probe"))
+            endpoint = f"{p.scheme}://{p.netloc}{p.path or '/'}" if p.scheme and p.netloc else str(fallback_data.get("endpoint") or url)
+        except Exception:
+            endpoint = str(fallback_data.get("endpoint") or url)
+        return {
+            "id": f"chain-context-{_safe_label(str(finding.get('id') or ''))}",
+            "label": f"{method} {urlparse(url).path or '/'} [{location or 'query'}:{param}]",
+            "url": url,
+            "method": method,
+            "headers": headers_list,
+            "data": body,
+            "keyword": keyword,
+            "param": param,
+            "location": location or ("query" if param else ""),
+            "endpoint": endpoint,
+            "source": "chain-context-preserved",
+        }
+
+    def _run_chain(self, intent: Dict[str, Any], worker: Any) -> Dict[str, Any]:
+        intent_id = intent["id"]
+        data = intent.get("data") or {}
+        started = time.monotonic()
+        finding_id = str(data.get("chain_from_finding_id") or "")
+        chain_stage = str(data.get("chain_stage") or "chain:follow_up")
+        graph = getattr(worker, "graph", None)
+        lineage_ok = False
+        if graph is not None:
+            try:
+                for edge in graph.edges:
+                    if edge.get("from") != intent_id or edge.get("type") != "derived_from":
+                        continue
+                    pnode = graph.nodes.get(edge.get("to")) or {}
+                    pd = pnode.get("data") or {}
+                    if (
+                        pnode.get("kind") == "finding"
+                        and bool(pd.get("verified"))
+                        and bool(pd.get("evidence_ids") or pd.get("evidence_refs"))
+                        and (not finding_id or str(pd.get("finding_id") or "") == finding_id)
+                    ):
+                        lineage_ok = True
+                        finding_id = finding_id or str(pd.get("finding_id") or "")
+                        break
+            except Exception:
+                lineage_ok = False
+        else:
+            lineage_ok = bool(finding_id)
+        if not lineage_ok:
+            return {
+                "status": "failed",
+                "summary": "chain lineage rejected: chain intents require derived_from a verified finding",
+                "facts": [{
+                    "summary": "Chain intent rejected: no derived_from verified finding lineage",
+                    "source": "observed",
+                    "verified": True,
+                    "data": {"chain_stage": chain_stage, "lineage_ok": False, "surface_map": False},
+                }],
+                "assets": [],
+                "duration_seconds": round(time.monotonic() - started, 3),
+            }
+        store = None
+        for candidate in (getattr(worker, "findings_store", None), getattr(self, "_findings_store_ref", None)):
+            if candidate is not None and hasattr(candidate, "get"):
+                store = candidate
+                break
+        finding = store.get(finding_id) if store and finding_id else None
+        if not isinstance(finding, dict):
+            return {
+                "status": "failed",
+                "summary": f"chain source finding {finding_id or '(unknown)'} not found in FindingsStore",
+                "facts": [{
+                    "summary": f"Chain replay skipped: source finding {finding_id} missing",
+                    "source": "observed",
+                    "verified": True,
+                    "data": {"chain_stage": chain_stage, "lineage_ok": True, "surface_map": False},
+                }],
+                "assets": [],
+                "duration_seconds": round(time.monotonic() - started, 3),
+            }
+        request: Dict[str, Any] = {}
+        for ref in finding.get("evidence_refs") or []:
+            req = (ref or {}).get("request") if isinstance(ref, dict) else None
+            if isinstance(req, dict) and req.get("url"):
+                request = dict(req)
+                if (ref or {}).get("purpose") in ("proof", "poe", "exploit"):
+                    break
+        if not request:
+            poc = finding.get("poc") if isinstance(finding.get("poc"), dict) else {}
+            if poc.get("url"):
+                request = {
+                    "method": poc.get("method") or "GET",
+                    "url": poc.get("url"),
+                    "headers": poc.get("headers") or {},
+                    "body": poc.get("body"),
+                }
+        resp = self._replay_stored_request(request)
+        still_live, outcome, detail = self._chain_replay_outcome(finding, resp)
+        status_word = "still_reproducible" if outcome in ("confirmed", "stable_500") else outcome
+        vault = getattr(self, "vault", None) or getattr(worker, "vault", None)
+        wrote_via_store = False
+        if store is not None and hasattr(store, "set_retest"):
+            try:
+                store.set_retest(
+                    finding_id,
+                    status_word,
+                    note=f"chain replay: {detail}",
+                    by="chain_executor",
+                )
+                wrote_via_store = True
+            except Exception:
+                wrote_via_store = False
+        if vault is not None and (not wrote_via_store or getattr(store, "vault", None) is not vault):
+            try:
+                vault.record_outcome(finding_id, status_word, note=f"chain replay: {detail}")
+            except Exception:
+                pass
+        try:
+            worker.activity(
+                intent_id,
+                "chain_replay",
+                target=str(request.get("url") or ""),
+                status="signal" if still_live else "no_signal",
+                summary=f"replayed stored PoC for {finding_id} once: still_live={still_live} outcome={outcome} ({detail})",
+            )
+        except Exception:
+            pass
+        if not still_live:
+            return {
+                "status": "completed",
+                "summary": f"Chain replay for {finding_id} did not confirm: {outcome} ({detail}); outcome written back to decay",
+                "facts": [{
+                    "summary": f"Chain replay {finding_id}: outcome={outcome} still_live=false",
+                    "source": "observed",
+                    "verified": True,
+                    "data": {
+                        "surface_map": False,
+                        "chain_stage": chain_stage,
+                        "chain_from_finding_id": finding_id,
+                        "replay_outcome": outcome,
+                        "replay_status": resp.get("status"),
+                        "still_live": False,
+                        "lineage_ok": True,
+                    },
+                }],
+                "assets": [],
+                "payloads_tested": 1,
+                "responses": 1,
+                "duration_seconds": round(time.monotonic() - started, 3),
+            }
+        fdata = finding.get("data") if isinstance(finding.get("data"), dict) else {}
+        raw_family = str(
+            fdata.get("canonical_category")
+            or fdata.get("signal_family")
+            or data.get("chain_parent_family")
+            or fdata.get("category")
+            or finding.get("category")
+            or ""
+        ).lower().replace("-", "_").replace(" ", "_")
+        raw_family = {
+            "sql_injection": "sqli",
+            "command_injection": "cmdi",
+            "broken_access_control": "authz",
+            "access_control": "authz",
+            "nosql_injection": "nosqli",
+            "directory_listing": "info",
+            "sensitive_data_exposure": "info",
+        }.get(raw_family, raw_family)
+        next_family = str(data.get("chain_family") or "").lower()
+        if not next_family and chain_stage.startswith("chain:"):
+            next_family = chain_stage.split(":", 1)[1].strip().lower()
+        # Chain follow-ups execute a matching-class evidence-justified next step;
+        # never rotate to an unrelated family just because a chain intent asked.
+        if raw_family and raw_family not in ("generic", "info", "information_disclosure"):
+            next_family = raw_family
+        if not next_family or next_family in ("follow_up", "follow_up_step"):
+            next_family = raw_family or "sqli"
+        stage = chain_stage if chain_stage not in ("chain:follow_up", "") else f"chain:{next_family}"
+        target_spec = self._chain_target_spec(finding, request, data)
+        point = {
+            "endpoint": target_spec.get("endpoint"),
+            "url": target_spec.get("url"),
+            "method": target_spec.get("method"),
+            "param": target_spec.get("param"),
+            "location": target_spec.get("location"),
+            "key": injection_point_key(
+                str(target_spec.get("endpoint") or target_spec.get("url") or ""),
+                str(target_spec.get("method") or "GET"),
+                str(target_spec.get("param") or ""),
+                str(target_spec.get("location") or ""),
+            ),
+        }
+        url_pos = "?" in str(target_spec.get("url") or "")
+        focus = f"chain {next_family} continuation from verified finding {finding_id}"
+        canaries = list(FAMILY_CANARIES.get(next_family) or [])
+        if not canaries:
+            canaries = [(p, c, t) for p, c, t in GENERIC_CANARY_FALLBACK if c == next_family]
+        candidate_records = [
+            {
+                "payload": p,
+                "category": cat,
+                "technique": tech,
+                "rationale": f"chain matching-class candidate for {next_family}",
+                "chain_stage": stage,
+            }
+            for p, cat, tech in canaries[:4]
+        ]
+        normal_record = select_normal_payload(point, focus=focus, candidates=candidate_records, url_position=url_pos)
+        normal_record["chain_stage"] = stage
+        normal_record["chain_family"] = next_family
+        payload_records: List[Dict[str, Any]] = []
+        disambiguation = outcome == "stable_500"
+        if disambiguation:
+            # Deterministic HTTP 500 stable evidence: ONE minimal same-class
+            # disambiguating variant with a response-derived expected observable.
+            targeted = TARGETED_VARIANTS.get(next_family) or []
+            alt_payload = ""
+            alt_tech = ""
+            for cand_payload, cand_tech in targeted:
+                p = cand_payload.replace(" ", "%20") if url_pos else cand_payload
+                if p != str(normal_record.get("payload") or ""):
+                    alt_payload, alt_tech = p, cand_tech
+                    break
+            if not alt_payload:
+                alt_payload = str(normal_record.get("payload") or "")
+                alt_tech = "minimal same-class confirmation probe"
+            payload_records.append(
+                {
+                    "payload": alt_payload,
+                    "category": next_family,
+                    "technique": f"minimal disambiguating variant: {alt_tech}",
+                    "rationale": (
+                        "identical deterministic HTTP 500 is stable evidence requiring deterministic "
+                        "confirmation or one minimal disambiguating same-class variant"
+                    ),
+                    "expected_observable": (
+                        "deterministic HTTP 500 persists or changes consistently in response to the "
+                        "minimal same-class variant (no blind family rotation)"
+                    ),
+                    "chain_stage": stage,
+                    "chain_family": next_family,
+                    "disambiguation": True,
+                }
+            )
+        else:
+            payload_records.append(normal_record)
+            targeted = TARGETED_VARIANTS.get(next_family) or []
+            for cand_payload, cand_tech in targeted[:2]:
+                p = cand_payload.replace(" ", "%20") if url_pos else cand_payload
+                if p == str(normal_record.get("payload") or ""):
+                    continue
+                payload_records.append(
+                    {
+                        "payload": p,
+                        "category": next_family,
+                        "technique": cand_tech,
+                        "rationale": f"targeted same-class confirmation after replay of {finding_id}",
+                        "expected_observable": "same-class signal/control observable derived from replay response",
+                        "chain_stage": stage,
+                        "chain_family": next_family,
+                    }
+                )
+        hypothesis = (
+            f"replay response HTTP {resp.get('status')} ({outcome}) keeps {raw_family or next_family} "
+            f"evidence {'stable on deterministic 500' if disambiguation else 'live'}; continue same-class confirmation on the exact bound injection point"
+        )
+        expected_observable = (
+            str(payload_records[0].get("expected_observable") or "")
+            if disambiguation
+            else f"same-class {next_family} delta/reflection/error from a controlled variant of the originating request"
+        )
+        branch_data = copy.deepcopy(data)
+        branch_data["payloads"] = payload_records
+        branch_data["chain_stage"] = stage
+        branch_data["chain_family"] = next_family
+        branch_data["chain_parent_family"] = raw_family or next_family
+        branch_data["chain_hypothesis"] = hypothesis
+        branch_data["chain_expected_observable"] = expected_observable
+        branch_data["chain_disambiguation"] = disambiguation
+        branch_data["chain_context_preserved"] = True
+        branch_data["target_spec"] = target_spec
+        branch_data["target"] = target_spec.get("url")
+        branch_data["method"] = target_spec.get("method")
+        branch_data["param"] = target_spec.get("param")
+        branch_data["location"] = target_spec.get("location")
+        branch_data["headers"] = target_spec.get("headers") or []
+        branch_data["data"] = target_spec.get("data")
+        branch_data["focus"] = f"{focus}: {hypothesis}"
+        if branch_data.get("direction") in (None, "", "exploit"):
+            branch_data["direction"] = "fuzz"
+        branch_intent = dict(intent)
+        branch_intent["data"] = branch_data
+        branch_result = self._run_fuzz(branch_intent, worker)
+        if not isinstance(branch_result, dict):
+            branch_result = {"status": "completed", "summary": str(branch_result)}
+        replay_fact = {
+            "summary": (
+                f"Chain replay for {finding_id}: still_live=true (HTTP {resp.get('status')}, outcome={outcome}); "
+                f"matching-class {next_family} next step on preserved context"
+                + (" (deterministic 500 minimal disambiguation)" if disambiguation else "")
+            ),
+            "source": "observed",
+            "verified": True,
+            "data": {
+                "surface_map": False,
+                "chain_stage": stage,
+                "chain_from_finding_id": finding_id,
+                "replay_outcome": outcome,
+                "replay_status": resp.get("status"),
+                "still_live": True,
+                "next_family": next_family,
+                "lineage_ok": True,
+                "context_preserved": True,
+                "hypothesis": hypothesis,
+                "expected_observable": expected_observable,
+                "disambiguation": disambiguation,
+                "target_context": {
+                    "method": target_spec.get("method"),
+                    "url": target_spec.get("url"),
+                    "param": target_spec.get("param"),
+                    "location": target_spec.get("location"),
+                },
+            },
+        }
+        facts = list(branch_result.get("facts") or [])
+        branch_result["facts"] = [replay_fact] + facts
+        branch_result["chain_lineage"] = {
+            "derived_from_finding_id": finding_id,
+            "chain_stage": stage,
+            "chain_family": next_family,
+            "replay_outcome": outcome,
+            "replay_status": resp.get("status"),
+            "still_live": True,
+            "context_preserved": True,
+            "hypothesis": hypothesis,
+            "expected_observable": expected_observable,
+            "disambiguation": disambiguation,
+            "target_context": {
+                "method": target_spec.get("method"),
+                "url": target_spec.get("url"),
+                "param": target_spec.get("param"),
+                "location": target_spec.get("location"),
+            },
+        }
+        branch_result["summary"] = (
+            f"chain replay still-live -> {next_family} branch: {str(branch_result.get('summary') or '')}"
+        )[:1000]
+        branch_result.setdefault("payloads_tested", 1)
+        branch_result.setdefault("responses", 1)
+        branch_result["duration_seconds"] = round(time.monotonic() - started, 3)
+        return branch_result
 
     # ------------------------------------------------------------------
     # fuzz / probe / verify / exploit / enumerate intent
@@ -9047,6 +10402,38 @@ class ZipiaTaskEngine:
             summary=f"executing {data.get('direction') or 'fuzz'} intent: {str(intent.get('label') or '')[:200]}",
         )
         baseline = probe_baseline(template, self.primary, self.base_cookie, self.args.timeout, self.verify_tls)
+        if baseline.get("status") and hasattr(worker, "observe_response"):
+            try:
+                base_payload = "__zipia_baseline__"
+                base_url = (
+                    template.url.replace(template.keyword, base_payload)
+                    if template.keyword in template.url
+                    else template.url
+                )
+                base_headers = {
+                    k: (v.replace(template.keyword, base_payload) if template.keyword in v else v)
+                    for k, v in effective_headers(template, self.primary, self.base_cookie)
+                }
+                base_body = (
+                    template.data.replace(template.keyword, base_payload)
+                    if template.data is not None and template.keyword in str(template.data)
+                    else template.data
+                )
+                worker.observe_response(
+                    {"method": template.method, "url": base_url, "headers": base_headers, "body": base_body},
+                    {
+                        "status": baseline.get("status"),
+                        "headers": baseline.get("_raw_headers") or baseline.get("headers_selected") or {},
+                        "body": baseline.get("_raw_body") or baseline.get("snippet") or "",
+                        "length": baseline.get("length"),
+                        "content_type": baseline.get("content_type") or "",
+                    },
+                    elapsed_ms=baseline.get("duration_ms"),
+                    baseline_ms=None,
+                    source="baseline",
+                )
+            except Exception:
+                pass
         if not baseline.get("status"):
             msg = f"baseline failed for {template.url}: {baseline.get('error') or 'no status'}"
             worker.activity(intent_id, "baseline_error", target=template.url, status="error", summary=msg)
@@ -9072,36 +10459,128 @@ class ZipiaTaskEngine:
             summary=f"prepared {len(payloads)} payload(s) source={payload_source}",
             extra={"payload_source": payload_source},
         )
-        label = f"{_safe_label(worker.worker_id)}_{_safe_label(intent_id)}"
-        ffuf_seconds = 0.0
-        raw_results: List[Dict[str, Any]] = []
+        meta = target.meta()
+        base_for_workflow = {
+            "status": baseline.get("status"),
+            "length": baseline.get("length"),
+            "content_type": baseline.get("content_type") or "",
+            "headers": baseline.get("_raw_headers") or baseline.get("headers_selected") or {},
+            "body": baseline.get("_raw_body") or baseline.get("snippet") or "",
+            "location": baseline.get("location") or "",
+            "duration_ms": baseline.get("duration_ms"),
+        }
+        point_info = point_from_template(
+            template,
+            {
+                **data,
+                "param": data.get("param") or getattr(template, "param", "") or "",
+                "location": data.get("location") or getattr(template, "location", "") or "",
+            },
+        )
+        ledger = self._get_workflow_ledger()
+        focus_text = str(data.get("focus") or intent.get("label") or "")
+        candidate_pool = self._workflow_candidates.get(intent_id) or list(payloads)
+
+        def _send_step(record: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+            t_step = time.perf_counter()
+            req, resp = self._materialize(template, str(record.get("payload") or ""))
+            elapsed_ms = (time.perf_counter() - t_step) * 1000.0
+            resp = dict(resp or {})
+            resp["duration_ms"] = round(elapsed_ms, 2)
+            if hasattr(worker, "observe_response"):
+                try:
+                    worker.observe_response(
+                        req,
+                        resp,
+                        elapsed_ms=elapsed_ms,
+                        baseline_ms=baseline.get("duration_ms"),
+                        baseline_body=str(baseline.get("_raw_body") or ""),
+                        source="fuzz",
+                    )
+                except Exception:
+                    pass
+            return req, resp
+
+        def _brain_selector(entry: Dict[str, Any], base: Dict[str, Any], point: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            return self._brain_select_next_test(entry, base, point, focus_text)
+
+        workflow_seconds = 0.0
         try:
-            raw_results, ffuf_seconds = run_ffuf_once(
-                self.args, template, self.primary, self.base_cookie, out_dir, label, payloads
+            t_wf = time.perf_counter()
+            workflow = run_sequential_workflow(
+                key=point_info["key"],
+                point=point_info,
+                baseline=base_for_workflow,
+                ledger=ledger,
+                send=_send_step,
+                candidates=candidate_pool,
+                focus=focus_text,
+                url_position=template.fuzz_in_url(),
+                brain_selector=_brain_selector if hasattr(self.brain, "choose_next_test") else None,
             )
+            workflow_seconds = time.perf_counter() - t_wf
         except Exception as exc:
             msg = sanitize_error_message(exc)
-            worker.activity(intent_id, "ffuf_error", target=template.url, status="error", summary=msg)
+            worker.activity(intent_id, "workflow_error", target=template.url, status="error", summary=msg)
             return {
                 "status": "failed",
-                "summary": f"ffuf failed: {msg}",
+                "summary": f"sequential workflow failed: {msg}",
                 "facts": [
                     {
-                        "summary": f"ffuf failed on {template.url}: {msg}",
+                        "summary": f"sequential workflow failed on {template.url}: {msg}",
                         "source": "observed",
                         "verified": True,
                         "data": {"target": template.url, "error": msg, "surface_map": False},
                     }
                 ],
                 "assets": [{"url": template.url.replace(template.keyword, "test"), "method": template.method, "tested": False}],
-                "payloads_tested": len(payloads),
-                "ffuf_seconds": round(ffuf_seconds, 3),
+                "payloads_tested": 0,
                 "duration_seconds": round(time.monotonic() - started, 3),
             }
-        meta = target.meta()
-        enriched = enrich_ffuf_results(
-            self.args, template, self.primary, self.base_cookie, baseline, raw_results, target_meta=meta
+        enriched: List[Dict[str, Any]] = []
+        workflow_steps: List[Dict[str, Any]] = []
+        for step in workflow.get("steps") or []:
+            record = step.get("payload_record") or {}
+            req = step.get("request") or {}
+            resp = step.get("response") or {}
+            judgment = step.get("judgment") or {}
+            elapsed_ms = float(resp.get("duration_ms") or 0.0)
+            hit = self._enrich_single_step(template, target, baseline, record, req, resp, judgment, elapsed_ms)
+            hit["workflow_stage"] = step.get("stage")
+            hit["workflow_branch"] = step.get("branch")
+            enriched.append(hit)
+            workflow_steps.append(
+                {
+                    "stage": step.get("stage"),
+                    "payload": str(record.get("payload") or "")[:200],
+                    "category": record.get("category"),
+                    "decision": judgment.get("decision"),
+                    "evidence_level": judgment.get("evidence_level"),
+                    "rationale": judgment.get("rationale"),
+                    "expected_observable": record.get("rationale") or judgment.get("expected_observable"),
+                    "skipped_stages": step.get("skipped_stages") or [],
+                    "branch": step.get("branch"),
+                }
+            )
+        # The executed sequential steps replace the single-payload plan.
+        payloads = [step.get("payload_record") or {} for step in workflow.get("steps") or []]
+        ledger_telemetry = copy.deepcopy(workflow.get("ledger_telemetry") or {})
+        workflow_final = copy.deepcopy(workflow.get("final") or {})
+        worker.activity(
+            intent_id,
+            "workflow",
+            target=template.url,
+            summary=(
+                f"shallow sequential workflow: steps={len(workflow_steps)} final={workflow_final.get('decision') or workflow_final.get('reason')} "
+                f"ledger_steps={ledger_telemetry.get('steps_total', 0)} skipped={ledger_telemetry.get('steps_skipped', 0)}"
+            ),
+            extra={
+                "workflow_steps": workflow_steps[:10],
+                "final_decision": workflow_final.get("decision") or workflow_final.get("reason"),
+                "ledger_telemetry": ledger_telemetry,
+            },
         )
+        ffuf_seconds = 0.0
         anomalous = [h for h in enriched if not h.get("baseline_like") or h.get("signals")]
         selected = select_hits_for_brain(enriched, max(1, min(int(getattr(self.args, "max_analyze_hits", 8) or 8), 8)))
         brain_hits = [hit_for_brain(h) for h in selected]
@@ -9145,14 +10624,46 @@ class ZipiaTaskEngine:
                 continue
             f_payload = str(f.get("payload") or "")
             hit = next((h for h in enriched if str(h.get("payload") or "") == f_payload), None)
-            if hit is None and anomalous:
-                hit = anomalous[0]
+            if hit is None and not f_payload and len(enriched) == 1 and enriched[0].get("signals"):
+                # Only bind sole hit when the finding has no payload field.
+                hit = enriched[0]
+            if hit is None:
+                worker.activity(
+                    intent_id,
+                    "finding_evidence_mismatch",
+                    target=template.url,
+                    payload=f_payload[:200],
+                    status="rejected",
+                    summary="model/deterministic finding payload does not match any executed signal-bearing step; not bound",
+                )
+                continue
             try:
-                item = self._capture_finding(template, f, hit, enriched)
+                item = self._capture_finding(template, f, hit, enriched, worker=worker)
                 if item.get("verified"):
+                    if data.get("chain_stage") or data.get("chain_from_finding_id"):
+                        item.setdefault("data", {})
+                        item["data"]["chain_stage"] = str(data.get("chain_stage") or "")
+                        item["data"]["derived_from_finding_id"] = str(data.get("chain_from_finding_id") or "")
+                        item["data"]["chain_family"] = str(data.get("chain_family") or "")
                     findings_payload.append(item)
             except Exception as exc:
                 worker.activity(intent_id, "evidence_error", target=template.url, status="error", summary=str(exc)[:300])
+        # Write observed failure back to the vault so stale historical patterns decay.
+        vault_match = self._vault_matches.get(intent_id) or {}
+        signals_count = sum(1 for h in enriched if h.get("signals"))
+        if vault_match and not findings_payload and signals_count == 0:
+            vault = getattr(self, "vault", None) or getattr(worker, "vault", None)
+            if vault is not None:
+                for marker in vault_match.get("poc_markers") or []:
+                    if not isinstance(marker, dict):
+                        continue
+                    fid = str(marker.get("finding_id") or "")
+                    if not fid:
+                        continue
+                    try:
+                        vault.record_outcome(fid, "failed", note="vault-seeded fresh verification produced no signal")
+                    except Exception:
+                        pass
         top_hits = [
             {
                 "payload": str(h.get("payload") or "")[:180],
@@ -9185,6 +10696,21 @@ class ZipiaTaskEngine:
                 "analysis_error": analysis_error,
                 "top_hits": top_hits,
                 "signals": sorted({s for h in enriched for s in (h.get("signals") or [])})[:20],
+                "workflow": {
+                    "injection_point": point_info,
+                    "steps": workflow_steps,
+                    "final": workflow_final,
+                    "telemetry": ledger_telemetry,
+                },
+                **(
+                    {
+                        "chain_stage": str(data.get("chain_stage") or ""),
+                        "chain_from_finding_id": str(data.get("chain_from_finding_id") or ""),
+                        "chain_family": str(data.get("chain_family") or ""),
+                    }
+                    if data.get("chain_stage") or data.get("chain_from_finding_id")
+                    else {}
+                ),
             },
         }
         endpoint_url = f"{urlparse(template.url).scheme}://{urlparse(template.url).netloc}{urlparse(template.url).path or '/'}"
@@ -9205,21 +10731,34 @@ class ZipiaTaskEngine:
             }
         ]
         elapsed = round(time.monotonic() - started, 3)
-        signals_count = sum(1 for h in enriched if h.get("signals"))
         worker.activity(
             intent_id,
             "probe",
             target=template.url,
             status="completed",
-            summary=f"ffuf={len(payloads)} payloads responses={len(enriched)} anomalies={len(anomalous)} findings={len(findings_payload)} in {elapsed}s",
+            summary=f"sequential={len(payloads)} payloads responses={len(enriched)} anomalies={len(anomalous)} findings={len(findings_payload)} in {elapsed}s",
             extra={
                 "payloads_tested": len(payloads),
                 "responses": len(enriched),
                 "signals": signals_count,
                 "ffuf_seconds": round(ffuf_seconds, 3),
+                "workflow_seconds": round(workflow_seconds, 3),
                 "brain_seconds": round(brain_seconds, 3),
+                "workflow_steps": workflow_steps[:10],
+                "ledger_telemetry": ledger_telemetry,
             },
         )
+        headers_tested: List[str] = []
+        cookies_tested: List[str] = []
+        if target.location == "header" and target.param:
+            headers_tested.append(str(target.param))
+        for hname, hval in template.headers:
+            if template.keyword in str(hval) and hname not in headers_tested:
+                headers_tested.append(str(hname))
+        if target.location == "cookie" and target.param:
+            cookies_tested.append(str(target.param))
+            if "Cookie" not in headers_tested:
+                headers_tested.append("Cookie")
         return {
             "status": "completed",
             "summary": fact_summary,
@@ -9227,6 +10766,8 @@ class ZipiaTaskEngine:
             "findings": findings_payload,
             "assets": assets,
             "params_tested": params_testing,
+            "headers_tested": headers_tested,
+            "cookies_tested": cookies_tested,
             "payloads_tested": len(payloads),
             "responses": len(enriched),
             "signals": signals_count,
@@ -9234,7 +10775,11 @@ class ZipiaTaskEngine:
             "baseline_like_responses": max(0, len(enriched) - len(anomalous)),
             "hits_sent_to_brain": len(brain_hits),
             "ffuf_seconds": round(ffuf_seconds, 3),
+            "workflow_seconds": round(workflow_seconds, 3),
             "brain_seconds": round(brain_seconds, 3),
+            "workflow_steps": workflow_steps[:10],
+            "workflow_final": workflow_final,
+            "ledger_telemetry": ledger_telemetry,
             "duration_seconds": elapsed,
         }
 
@@ -9295,6 +10840,10 @@ class ZipiaTaskEngine:
         direction = str(data.get("direction") or "fuzz").lower()
         if direction == "sleep":
             return self._run_sleep(intent, worker)
+        if data.get("primitive") or data.get("primitive_tests") or direction == "primitive":
+            return self._run_primitive_tests(intent, worker)
+        if data.get("chain_stage") or data.get("chain_intent") or direction == "chain":
+            return self._run_chain(intent, worker)
         if direction == "map":
             return self._run_map(intent, worker)
         if direction == "authz":
@@ -9449,9 +10998,26 @@ def _task_ui_graph(runner: Any) -> Dict[str, Any]:
             "retest_status",
             "source",
             "decision",
+            "url",
+            "method",
+            "param",
+            "parameter",
+            "parameter_location",
         ):
             if key in data and not isinstance(data[key], (dict, list)):
                 ui_node[key] = data[key]
+        poc = data.get("poc") if isinstance(data.get("poc"), dict) else {}
+        if poc.get("ready"):
+            ui_node["poc"] = str(poc.get("curl") or "")
+            ui_node["steps_to_reproduce"] = list(poc.get("steps") or [])
+            ui_node["request"] = str(poc.get("http_request") or "")
+            ui_node["response"] = str(poc.get("response_snippet") or "")
+            ui_node["method"] = str(poc.get("method") or ui_node.get("method") or "")
+            if poc.get("url"):
+                ui_node["url"] = str(poc.get("url"))
+            if poc.get("requires_credentials"):
+                ui_node["poc_requires_credentials"] = True
+                ui_node["poc_redacted_headers"] = list(poc.get("redacted_headers") or [])
         tags: List[str] = []
         if node.get("status"):
             tags.append(str(node.get("status")))
@@ -9559,12 +11125,23 @@ def run_task_command(args: argparse.Namespace) -> int:
         target=tmpl.url,
     )
     engine = ZipiaTaskEngine(args, tmpl, primary, secondary, base_cookie, brain, args.output)
-    continuous = not bool(getattr(args, "once", False))
+    explicit_silent_verify = bool(getattr(args, "silent_verify", False))
+    if explicit_silent_verify:
+        args.silent = True
+    # Silenced task runs are bounded, self-terminating verification runs so
+    # scripts never hang and a reserved verification budget is always honored.
+    silent_verify = bool(
+        explicit_silent_verify
+        or (getattr(args, "silent", False) and not bool(getattr(args, "once", False)))
+    )
+    continuous = not bool(getattr(args, "once", False) or silent_verify)
     raw_task_timeout = getattr(args, "task_timeout", None)
     if raw_task_timeout is None:
-        timeout_sec = 0.0 if continuous else 300.0
+        timeout_sec = 0.0 if continuous else (30.0 if silent_verify else 300.0)
     else:
         timeout_sec = float(raw_task_timeout or 0.0)
+    fast_silent_verify = bool(silent_verify or (getattr(args, "silent", False) and not continuous))
+    verification_reserve = min(10.0, max(1.0, timeout_sec * 0.2)) if (fast_silent_verify and timeout_sec > 0) else 0.0
     config = TaskConfig(
         goal=str(task_goal),
         target_url=tmpl.url,
@@ -9573,11 +11150,13 @@ def run_task_command(args: argparse.Namespace) -> int:
         company=company,
         company_dir=company_dir,
         max_workers=max(1, int(args.workers or 1)),
-        max_planner_rounds=0 if continuous else max(1, int(args.max_planner_rounds or 8)),
+        max_planner_rounds=0 if continuous else max(1, min(int(args.max_planner_rounds or 8), 3 if silent_verify else 8)),
         max_intents_per_round=max(1, int(args.max_intents or 4)),
         max_idle_wakes=max(1, int(args.max_idle_wakes or 2)),
         timeout_sec=timeout_sec,
         continuous=continuous,
+        fast_silent_verify=fast_silent_verify,
+        verification_reserve_sec=verification_reserve,
         planner_debounce=max(0.0, float(args.planner_debounce or 0.25)),
         worker_grace_sec=max(0.0, float(getattr(args, "worker_grace", 5.0) or 5.0)),
         retest=not bool(getattr(args, "no_retest", False)),
@@ -9597,6 +11176,7 @@ def run_task_command(args: argparse.Namespace) -> int:
     )
     runner = TaskRunner(config, engine, brain=brain)
     engine._findings_store_ref = runner.findings_store
+    engine.vault = runner.vault
     if graph_server is not None:
         try:
             graph_server["activity"](f"Task started: {task_goal}", "task")
@@ -9712,6 +11292,8 @@ def run_task_command(args: argparse.Namespace) -> int:
         print(f":: Assets  : {summary.get('artifacts', {}).get('asset_graph')} (shared: {summary.get('artifacts', {}).get('shared_asset_graph')})", file=sys.stderr)
         print(f":: Tokens  : {_token_summary_line(brain.usage_summary())}", file=sys.stderr)
     status = summary.get("status")
+    if fast_silent_verify and status in ("done", "blocked", "timeout"):
+        return 0
     if status == "done":
         return 0
     if status == "interrupted":
@@ -9769,7 +11351,7 @@ def run_retest_command(args: argparse.Namespace) -> int:
         )
         for r in summary.get("results") or []:
             print(f"  {r.get('finding_id')}: {r.get('display')} — {r.get('note')}", file=sys.stderr)
-    if args.json:
+    if args.json and not getattr(args, "silent", False):
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
@@ -10053,43 +11635,47 @@ def run_self_tests() -> None:
     # v4: separate root causes (SQLi vs verbose SQL error disclosure) and
     # deterministic promotion of injection canaries.
     info_sql = {
-        "title": "Verbose SQLite error disclosure on malformed search input",
+        "title": "Verbose database error disclosure on malformed search input",
         "severity": "medium",
         "confidence": 0.9,
         "category": "info-disclosure",
         "payload": "' OR 1=1-- ",
-        "evidence": "HTTP 500 SQLITE_ERROR incomplete input with Express banner",
+        "evidence": "HTTP 500 syntax error incomplete input",
         "deterministic": False,
     }
     merged_roots = merge_findings([], [sqli_a, info_sql])
     assert len(merged_roots) == 2, merged_roots
     assert {finding_family(f) for f in merged_roots} == {"sqli", "info"}, merged_roots
-    sqli_dup = dict(sqli_a, title="SQL injection in product search (SQLite)", payload="' OR '1'='1")
+    sqli_dup = dict(sqli_a, title="SQL injection in search endpoint", payload="' OR '1'='1")
     merged_sqli = merge_findings([], [sqli_a, sqli_dup])
     assert len(merged_sqli) == 1 and len(merged_sqli[0]["occurrences"]) == 2, merged_sqli
 
-    sql_body = "Error: SQLITE_ERROR: incomplete input OWASP Juice Shop (Express ^4.22.1) 500"
+    sql_body = "Error: SQL syntax error: incomplete input (HTTP 500)"
     sql_hit = {
         "payload": "' OR 1=1--",
         "status": 500,
         "length": 942,
-        "signals": ["sql_error_signature:SQLITE_ERROR"],
+        "signals": ["sql_error_signature:syntax error"],
         "signal_markers": {},
         "baseline_like": False,
         "body_snippet": sql_body,
     }
-    det = promote_deterministic_findings([sql_hit], [], "http://127.0.0.1:3000/rest/products/search?q=FUZZ")
+    det = promote_deterministic_findings([sql_hit], [], "http://t.example/search?q=FUZZ")
     assert len(det) == 2, det
     assert {finding_family(f) for f in det} == {"sqli", "info"}, det
     assert all(f["deterministic"] is True for f in det), det
     assert any("SQL injection" in f["title"] for f in det), det
     assert any("error disclosure" in f["title"].lower() for f in det), det
-    again = promote_deterministic_findings([sql_hit], det, "http://127.0.0.1:3000/rest/products/search?q=FUZZ")
+    again = promote_deterministic_findings([sql_hit], det, "http://t.example/search?q=FUZZ")
     assert len(again) == 2, again
     baseline_sql_hit = dict(sql_hit, baseline_like=True)
     assert promote_deterministic_findings([baseline_sql_hit], [], "http://target/") == []
     non_sql_payload_hit = dict(sql_hit, payload="hello")
-    assert promote_deterministic_findings([non_sql_payload_hit], [], "http://target/") == []
+    non_sql_promoted = promote_deterministic_findings([non_sql_payload_hit], [], "http://target/")
+    # A non-SQL-metachar payload must not be promoted as SQL injection; verbose
+    # error disclosure is still promoted as its own anomaly root cause.
+    assert not any(finding_family(f) == "sqli" for f in non_sql_promoted), non_sql_promoted
+    assert any(finding_family(f) == "info" for f in non_sql_promoted), non_sql_promoted
 
     ssti_hit = {
         "payload": "{{7*7}}",
@@ -10128,7 +11714,7 @@ def run_self_tests() -> None:
         "baseline_length": 30,
         "delta_length": 912,
         "content_type": "text/html",
-        "signals": ["sql_error_signature:SQLITE_ERROR"],
+        "signals": ["sql_error_signature:syntax error"],
         "baseline_like": False,
         "body_snippet": sql_body,
         "score": 150.0,
@@ -10281,6 +11867,189 @@ def run_self_tests() -> None:
     so_no = second_order_oracle([lambda: {"status": 200, "length": 2, "body": "no"}], "zipia-canary")
     assert so_no["confirmed"] is False, so_no
 
+    # Agent feature regressions: evidence gate + PoC, edge dedup, passive discovery.
+    import tempfile as _tempfile
+
+    from agent.graph import AssetGraph as _AssetGraph
+    from agent.graph import ExplorationGraph as _ExplorationGraph
+    from agent.passive import analyze_response as _analyze_passive
+    from agent.planner import Planner as _AgentPlanner
+
+    _tmp = _tempfile.mkdtemp(prefix="zipia-selftest-")
+    _store = FindingsStore(_tmp, task_id="selftest")
+    _lead_id = _store.add_finding(
+        title="Unproven claim",
+        category="sqli",
+        severity="high",
+        verified=True,
+        data={"url": "http://t.example/search"},
+    )
+    assert _lead_id.startswith("l") and not _store.list_findings() and len(_store.list_leads()) == 1
+    _proof = {
+        "request": {"method": "GET", "url": "http://t.example/search?q=%27", "headers": {}},
+        "response": {"status": 500, "headers": {}, "body": "SQLITE_ERROR near q"},
+        "purpose": "proof",
+        "verified": True,
+    }
+    _fid = _store.add_finding(
+        title="SQL injection",
+        category="sqli",
+        severity="high",
+        verified=True,
+        evidence_entries=[_proof],
+        data={"url": "http://t.example/search"},
+    )
+    assert _fid.startswith("f") and _store.get(_fid)["poc"]["ready"]
+    assert "curl" in _store.get(_fid)["poc"]["curl"]
+    assert _store.bind_evidence(_fid, request={}, response={"status": 200}) is None
+    _exp = _AssetGraph(os.path.join(_tmp, "asset_graph.json"), company="selftest")
+    _body = (
+        '<a href="/api/v2/users?debug=1">u</a> '
+        "AKIAIOSFODNN7EXAMPLE "
+        "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYWRtaW4ifQ.abcdefgh"
+    )
+    _resp = {
+        "status": 200,
+        "headers": {
+            "X-Debug": "1",
+            "Set-Cookie": "sid=eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYWRtaW4ifQ.abcdefgh; HttpOnly",
+        },
+        "body": _body,
+    }
+    _req = {"method": "GET", "url": "http://t.example/home", "headers": {}, "body": None}
+    _analysis = _analyze_passive(_req, _resp)
+    assert _analysis["custom_headers"] and _analysis["endpoints"]
+    assert any(s["secret_type"] == "aws_access_key" for s in _analysis["secrets"])
+    assert "AKIAIOSFODNN7EXAMPLE" not in json.dumps(_analysis)
+    _rec = _exp.record_response_discoveries(_analysis, request=_req, response=_resp, task_id="selftest", worker_id="w1")
+    assert _rec["new_endpoints"] and _rec["new_parameters"] and _rec["new_secrets"] and _rec["new_jwt_cookies"]
+    assert "AKIAIOSFODNN7EXAMPLE" not in json.dumps(_exp.to_dict())
+    _over = _ExplorationGraph(os.path.join(_tmp, "exploration.json"), task_id="selftest", goal="prove it")
+    _gid = _over.goals()[0]["id"]
+    _i1, _ok1 = _over.add_intent(
+        "Fuzz search q",
+        {"direction": "fuzz", "target": "http://t.example/search?q=FUZZ", "method": "GET", "param": "q", "location": "query", "dedupe_key": "a"},
+        goal_id=_gid,
+    )
+    _over.complete_intent(_i1, status="completed")
+    _i2, _ok2 = _over.add_intent(
+        "Reworded same endpoint",
+        {"direction": "fuzz", "target": "http://t.example/search?q=FUZZ", "method": "GET", "param": "q", "location": "query", "dedupe_key": "b"},
+        goal_id=_gid,
+    )
+    assert _ok1 and not _ok2
+    _fnode = _over.add_finding(
+        _i1,
+        "SQL injection",
+        data={"finding_id": _fid, "category": "sqli", "path_key": "t.example/search"},
+        verified=True,
+        evidence_ids=["ev1"],
+        finding_id=_fid,
+    )
+    assert _over.find_related_finding(_i1, category="sqli", path_key="t.example/search") == _fid
+    _over.prove_goal(_gid, _fnode, reason="proof")
+    _promote = _store.add_finding(
+        title="SQLi reworded",
+        category="sqli",
+        severity="high",
+        verified=True,
+        evidence_entries=[_proof],
+        data={"url": "http://t.example/search"},
+        dedupe_into=_fid,
+    )
+    assert _promote == _fid and len(_store.list_findings()) == 1
+    _over2 = _ExplorationGraph(os.path.join(_tmp, "exploration2.json"), task_id="selftest2", goal="find new surface")
+    assert _over2.enqueue_discovery("parameter", "http://t.example/home", method="GET", param="debug", location="query")
+    _planner = _AgentPlanner(_over2, _exp, None, max_intents=4, target_url="http://t.example/")
+    _planned = _planner.plan_once("graph_change")
+    assert _planned["intents_added"], _planned
+    assert any(
+        (_over2.nodes[i].get("data") or {}).get("param") == "debug"
+        for i in _planned["intents_added"]
+    ), _planned
+    _exports = _store.write_exports(extra={"target": "http://t.example", "goal": "selftest"})
+    _report_obj = json.load(open(_exports["report_json"], encoding="utf-8"))
+    assert _report_obj["counts"]["findings"] == 1 and _report_obj["findings"][0]["poc"]["ready"]
+    assert os.path.exists(_exports["leads_json"])
+
+    # Knowledge vault: 9-kind fingerprints, redaction, atomic persistence,
+    # historical hints never auto-promote, chain lineage + curiosity bounds.
+    from agent.vault import KnowledgeVault as _KnowledgeVault
+    from agent.vault import POC_KIND as _POC_KIND
+    from agent.vault import secret_fingerprint as _secret_fp
+    from agent.findings import RETEST_FIXED as _RETEST_FIXED
+
+    _vault = _KnowledgeVault(os.path.join(_tmp, "company", "vault.json"), company="selftest")
+    _raw_token = "SELFTEST-BEARER-TOKEN-ABCD1234"
+    _raw_cookie = "SELFTESTCOOKIEVALUE9876"
+    _vobs = {
+        "endpoint": "http://t.example/api/users/1",
+        "custom_headers": [{"name": "X-Debug", "name_lower": "x-debug", "value": "1", "value_hash": "abc123", "redacted": False}],
+        "cookies": [{"name": "sid", "value_hash": "cdcdcdcdcdcdcdcd", "last4": "9876", "flags": {"HttpOnly": True}, "looks_like": "session"}],
+        "endpoints": [
+            {"url": "http://t.example/home", "method": "GET", "path": "/home", "is_api": False},
+            {"url": "http://t.example/api/users/1", "method": "GET", "path": "/api/users/1", "is_api": True},
+        ],
+        "api_endpoints": [{"url": "http://t.example/api/users/1", "method": "GET", "path": "/api/users/1", "is_api": True}],
+        "parameters": [
+            {"name": "q", "location": "query", "source": "url", "endpoint_hint": "http://t.example/home"},
+            {"name": "role", "location": "json", "source": "json_body", "endpoint_hint": "http://t.example/api/users/1"},
+        ],
+        "secrets": [],
+        "_request": {
+            "method": "GET",
+            "url": "http://t.example/home?q=1",
+            "headers": {"Authorization": f"Bearer {_raw_token}", "Cookie": f"sid={_raw_cookie}"},
+            "body": None,
+        },
+    }
+    _vault.ingest(_vobs)
+    for _kind in ("header", "bearer", "cookie", "param", "url_endpoint", "url_param", "api_endpoint", "api_param"):
+        assert _vault.records[_kind], _kind
+    assert _secret_fp(_raw_token)[0] in _vault.records["bearer"]
+    _vstore = FindingsStore(os.path.join(_tmp, "vault_task"), task_id="vault-self", vault=_vault)
+    _vfid = _vstore.add_finding(
+        title="SQL injection",
+        category="sqli",
+        severity="high",
+        verified=True,
+        evidence_entries=[{
+            "request": {"method": "GET", "url": "http://t.example/api/users/1?uid=%27", "headers": {"Authorization": f"Bearer {_raw_token}"}},
+            "response": {"status": 500, "headers": {}, "body": "SQLITE_ERROR"},
+            "purpose": "proof",
+            "verified": True,
+        }],
+        data={"param": "uid", "location": "query", "signals": ["sql_error_signature:SQLITE_ERROR"]},
+    )
+    assert _vfid.startswith("f") and _vault.records[_POC_KIND]
+    _vmatch = _vault.match({"url": "http://t.example/api/users/2?uid=FUZZ", "method": "GET", "param": "uid", "location": "query", "category": "sqli"})
+    assert [m["finding_id"] for m in _vmatch["poc_matches"]] == [_vfid], _vmatch
+    assert _vmatch["hint_only"] and not _vmatch["auto_promote"]
+    assert _vault.match({"url": "http://t.example/api/users/2?uid=FUZZ", "method": "GET", "param": "uid", "location": "query", "category": "xss"})["poc_matches"] == []
+    _vdisk = open(_vault.path, encoding="utf-8").read()
+    assert _raw_token not in _vdisk and _raw_cookie not in _vdisk and _raw_token not in json.dumps(_vault.export())
+    _vreloaded = _KnowledgeVault(_vault.path, company="selftest")
+    assert _vreloaded.records[_POC_KIND]
+    _vstore.set_retest(_vfid, _RETEST_FIXED, note="selftest fixed")
+    assert _vault.match({"url": "http://t.example/api/users/1?uid=FUZZ", "method": "GET", "param": "uid", "location": "query", "category": "sqli"})["poc_matches"] == []
+    _cad = plan_cross_category_follow_up(["possible_unescaped_xss_reflection"], limit=8)
+    assert any(x["adjacent_family"] == "xss" for x in _cad) and any(x["adjacent_family"] == "redirect" for x in _cad), _cad
+    assert curiosity_exhausted(["sql_error_signature:SQLITE_ERROR"], tried_families=["nosql", "orm"])
+    _poly = "'\"{{7*7}}${7*7}}<svg/onload=confirm(1)>../../etc/passwd;id"
+    assert hybrid_novelty_bonus(_poly)[0] > 0 and NoveltyScorer().score(_poly)["hybrid"] is True
+    _over_chain = _ExplorationGraph(os.path.join(_tmp, "chain.json"), task_id="chain", goal="chain")
+    _cg = _over_chain.add_goal("chain")
+    _ci, _ = _over_chain.add_intent("seed", {"direction": "verify", "target": "http://t.example/x"}, goal_id=_cg)
+    _cf = _over_chain.add_finding(_ci, "SQLi", data={"finding_id": "f1", "category": "sqli"}, verified=True, evidence_ids=["ev1"], finding_id="f1")
+    _cun = _over_chain.add_finding(_ci, "lead", data={"finding_id": "l1", "category": "xss"}, verified=False, evidence_ids=[], finding_id="l1")
+    try:
+        _over_chain.add_intent("bad chain", {"direction": "exploit", "chain_stage": "chain:xss"}, parent_ids=[_cun], goal_id=_cg)
+        raise AssertionError("unverified chain intent should be rejected")
+    except ValueError:
+        pass
+    _ccid, _cok = _over_chain.add_intent("ok chain", {"direction": "exploit", "chain_stage": "chain:xss", "chain_intent": True}, parent_ids=[_cf], goal_id=_cg)
+    assert _cok and any(e.get("from") == _ccid and e.get("to") == _cf and e.get("type") == "derived_from" for e in _over_chain.edges)
+
 
 EXAMPLES_TEXT = """zipia examples - copy/paste friendly
 
@@ -10354,7 +12123,7 @@ Key options:
   --authz                Test IDOR/BOLA between two accounts
   --free / --model NAME  Use a free model or pick one
   --output DIR           Output folder (default runs/<timestamp>)
-  -q, --silent           Quiet output (verbose color is default)
+  -q, --quiet, --silent  Suppress all output (0 bytes/0 lines; flags are equivalent)
 
 Good to know:
   - Mapping (URLs, endpoints, URL parameters, parameters, custom headers) runs first automatically.
@@ -10385,7 +12154,7 @@ Key options:
   --show-credentials     Show generated passwords
   --noise-profile NAME   Request pacing: off, quiet, balanced, aggressive
   --timeout N / --insecure   Timeout / skip TLS verification
-  -q, --silent           Quiet output (verbose color is default)
+  -q, --quiet, --silent  Suppress all output (0 bytes/0 lines; flags are equivalent)
 
 Good to know:
   - Secrets are redacted unless --show-credentials is set.
@@ -10418,7 +12187,7 @@ Key options:
   --user/--user2, --cookie/--user2-cookie, --bearer/--user2-bearer   Identities
   --free / --model NAME  Use a free model or pick one
   --output DIR           Output folder (default runs/task_<timestamp>)
-  -q, --silent           Quiet output (verbose color is default)
+  -q, --quiet, --silent  Suppress all output (0 bytes/0 lines; flags are equivalent)
 
 Good to know:
   - Continuous mode keeps digging (goal proofs renew as milestones) until Ctrl+C; on interrupt it stops and writes the report.
@@ -10446,7 +12215,7 @@ Options:
   --goal "..."           Goal to attach/update for retest (saved to default task)
   --insecure             Disable TLS verification
   --json                 Print results as JSON
-  -q, --silent           Quiet output (verbose color is default)
+  -q, --quiet, --silent  Suppress all output (0 bytes/0 lines; flags are equivalent)
 
 Good to know:
   - Updates report.json / report.md and findings history in place.
@@ -10642,11 +12411,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     subcommands = {"fuzz", "auth", "task", "retest", "doctor", "models"}
     if (
         len(raw_args) > 1
-        and raw_args[0] in ("-q", "--silent")
+        and raw_args[0] in ("-q", "--quiet", "--silent")
         and raw_args[1] in subcommands
     ):
         # Allow global quiet flag before the subcommand (`zipia -q auth ...`).
-        raw_args = [raw_args[1], raw_args[0]] + raw_args[2:]
+        raw_args = [raw_args[1], "-q"] + raw_args[2:]
     if raw_args and raw_args[0] not in subcommands and raw_args[0] not in ("-h", "--help", "--h", "--version"):
         if raw_args[0].startswith(("http://", "https://")) or "FUZZ" in raw_args[0]:
             raw_args = ["fuzz", "-u", raw_args[0]] + raw_args[1:]
@@ -10699,7 +12468,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=None,
         help="target request pacing/noise profile (default: env ZIPIA_NOISE_PROFILE or off)",
     )
-    auth_p.add_argument("-q", "--silent", action="store_true")
+    auth_p.add_argument("-q", "--quiet", "--silent", dest="silent", action="store_true")
     auth_p.add_argument("--show-credentials", action="store_true", help="show generated account passwords in output (default: redacted)")
     auth_p.set_defaults(
         verbose=True,
@@ -10742,6 +12511,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="stop after goals are proven instead of running continuously until Ctrl+C",
     )
     task_p.add_argument("--no-retest", action="store_true", help="skip retester agent pass on verified findings")
+    task_p.add_argument(
+        "--silent-verify",
+        action="store_true",
+        help="bounded self-terminating silent verification run with reserved verification budget and zero output",
+    )
     task_p.set_defaults(
         max_planner_rounds=8,
         max_intents=4,
@@ -10774,7 +12548,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="target request pacing/noise profile (default: env ZIPIA_NOISE_PROFILE or off)",
     )
     retest_p.add_argument("--json", action="store_true", help="print results as JSON")
-    retest_p.add_argument("-q", "--silent", action="store_true")
+    retest_p.add_argument("-q", "--quiet", "--silent", dest="silent", action="store_true")
     retest_p.set_defaults(timeout=10.0, delay=0.0, all_findings=False, verbose=True)
 
     # Beginner-friendly help: every command owns a short help + examples.
@@ -10810,9 +12584,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not args.output:
             stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
             args.output = os.path.join(os.getcwd(), "runs", stamp)
-        orig_stderr = sys.stderr
-        if getattr(args, "silent", False):
-            sys.stderr = open(os.devnull, "w")
+        orig_stderr, orig_stdout = sys.stderr, sys.stdout
+        silent = bool(getattr(args, "silent", False))
+        devnull = None
+        if silent:
+            devnull = open(os.devnull, "w")
+            sys.stderr = devnull
+            sys.stdout = devnull
         elif _should_color(bool(getattr(args, "verbose", False))):
             sys.stderr = _ColorizingStream(orig_stderr)
         try:
@@ -10822,18 +12600,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sys.stderr.flush()
             except Exception:
                 pass
-            sys.stderr = orig_stderr
-            print("\n[!] Interrupted", file=sys.stderr)
+            sys.stderr, sys.stdout = orig_stderr, orig_stdout
+            if not silent:
+                print("\n[!] Interrupted", file=sys.stderr)
             return 130
         except Exception as exc:
             try:
                 sys.stderr.flush()
             except Exception:
                 pass
-            sys.stderr = orig_stderr
-            if getattr(args, "silent", False):
-                print(f"[!] Error: {sanitize_error_message(exc)}", file=sys.stderr)
-            else:
+            sys.stderr, sys.stdout = orig_stderr, orig_stdout
+            if not silent:
                 raise
             return 2
         finally:
@@ -10841,7 +12618,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sys.stderr.flush()
             except Exception:
                 pass
-            sys.stderr = orig_stderr
+            sys.stderr, sys.stdout = orig_stderr, orig_stdout
+            if devnull is not None:
+                try:
+                    devnull.close()
+                except Exception:
+                    pass
 
     if args.command == "task":
         if not args.url and not args.request:
@@ -10849,9 +12631,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not args.output:
             stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
             args.output = os.path.join(os.getcwd(), "runs", f"task_{stamp}")
-        orig_stderr = sys.stderr
-        if getattr(args, "silent", False):
-            sys.stderr = open(os.devnull, "w")
+        orig_stderr, orig_stdout = sys.stderr, sys.stdout
+        silent = bool(getattr(args, "silent", False) or getattr(args, "silent_verify", False))
+        if getattr(args, "silent_verify", False):
+            args.silent = True
+        devnull = None
+        if silent:
+            devnull = open(os.devnull, "w")
+            sys.stderr = devnull
+            sys.stdout = devnull
         elif _should_color(bool(getattr(args, "verbose", False))):
             sys.stderr = _ColorizingStream(orig_stderr)
         try:
@@ -10861,18 +12649,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sys.stderr.flush()
             except Exception:
                 pass
-            sys.stderr = orig_stderr
-            print("\n[!] Interrupted", file=sys.stderr)
+            sys.stderr, sys.stdout = orig_stderr, orig_stdout
+            if not silent:
+                print("\n[!] Interrupted", file=sys.stderr)
             return 130
         except Exception as exc:
             try:
                 sys.stderr.flush()
             except Exception:
                 pass
-            sys.stderr = orig_stderr
-            if getattr(args, "silent", False):
-                print(f"[!] Error: {sanitize_error_message(exc)}", file=sys.stderr)
-            else:
+            sys.stderr, sys.stdout = orig_stderr, orig_stdout
+            if not silent:
                 raise
             return 2
         finally:
@@ -10880,12 +12667,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sys.stderr.flush()
             except Exception:
                 pass
-            sys.stderr = orig_stderr
+            sys.stderr, sys.stdout = orig_stderr, orig_stdout
+            if devnull is not None:
+                try:
+                    devnull.close()
+                except Exception:
+                    pass
 
     if args.command == "retest":
-        orig_stderr = sys.stderr
-        if getattr(args, "silent", False):
-            sys.stderr = open(os.devnull, "w")
+        orig_stderr, orig_stdout = sys.stderr, sys.stdout
+        silent = bool(getattr(args, "silent", False))
+        devnull = open(os.devnull, "w") if silent else None
+        if silent:
+            sys.stderr = devnull
+            sys.stdout = devnull
         elif _should_color(bool(getattr(args, "verbose", True))):
             sys.stderr = _ColorizingStream(orig_stderr)
         try:
@@ -10895,7 +12690,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sys.stderr.flush()
             except Exception:
                 pass
-            sys.stderr = orig_stderr
+            sys.stderr, sys.stdout = orig_stderr, orig_stdout
+            if devnull is not None:
+                try:
+                    devnull.close()
+                except Exception:
+                    pass
 
     if args.command == "doctor":
         return run_doctor()
@@ -10904,9 +12704,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return run_models()
 
     if args.command == "auth":
-        orig_stderr = sys.stderr
-        if getattr(args, "silent", False):
-            sys.stderr = open(os.devnull, "w")
+        orig_stderr, orig_stdout = sys.stderr, sys.stdout
+        silent = bool(getattr(args, "silent", False))
+        devnull = open(os.devnull, "w") if silent else None
+        if silent:
+            sys.stderr = devnull
+            sys.stdout = devnull
         elif _should_color(bool(getattr(args, "verbose", True))):
             sys.stderr = _ColorizingStream(orig_stderr)
         try:
@@ -10972,7 +12775,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 4
             return 0
         finally:
-            sys.stderr = orig_stderr
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
+            sys.stderr, sys.stdout = orig_stderr, orig_stdout
+            if devnull is not None:
+                try:
+                    devnull.close()
+                except Exception:
+                    pass
     ap.print_help()
     return 1
 

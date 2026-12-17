@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 from .findings import FLAG_RE
 from .graph import AssetGraph, ExplorationGraph, TraceStore, utcnow
 
-INTENT_DIRECTIONS = ("map", "fuzz", "probe", "authz", "verify", "exploit", "enumerate", "sleep")
+INTENT_DIRECTIONS = ("map", "fuzz", "probe", "authz", "verify", "exploit", "enumerate", "primitive", "sleep")
 DEFAULT_TARGET_HINT = "Map the target, test discovered URLs/endpoints/parameters, verify findings with bound evidence, and chain follow-ups across endpoints."
 CONTINUOUS_PROBE_CATEGORIES = (
     ("sqli", "SQL injection depth probes: error/boolean/time-based, comments, quote/encoding variants, second-order flows"),
@@ -94,6 +94,10 @@ def _bounded_json(obj: Any, max_chars: int) -> str:
     # Keep the structural head/tail; callers only need an overview.
     keep = max(200, max_chars - 80)
     return raw[: int(keep * 0.72)] + '..."(trimmed)"...' + raw[-int(keep * 0.28) :]
+
+
+def _slug(value: Any) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", str(value or "item")).strip("-.")[:80] or "item"
 
 
 def extract_goal_hints(goal: str) -> Dict[str, Any]:
@@ -281,28 +285,50 @@ def _surface_targets(overview: Dict[str, Any]) -> List[Dict[str, Any]]:
             if key in seen:
                 continue
             seen.add(key)
-            targets.append(
-                {
-                    "id": spec.get("id") or "",
-                    "label": str(spec.get("label") or "")[:220],
-                    "url": url[:420],
-                    "method": str(spec.get("method") or "GET").upper(),
-                    "headers": spec.get("headers") if isinstance(spec.get("headers"), dict) else {},
-                    "data": spec.get("data"),
-                    "keyword": spec.get("keyword") or "FUZZ",
-                    "param": spec.get("param") or "",
-                    "location": spec.get("location") or "",
-                    "endpoint": spec.get("endpoint") or "",
-                    "endpoint_id": spec.get("endpoint_id") or "",
-                    "source": spec.get("source") or "",
-                    "risk_tags": list(spec.get("risk_tags") or spec.get("tags") or []),
-                    "risk_score": int(spec.get("risk_score") or 0),
-                    "fact_id": fact.get("id"),
-                    "asset_ids": fact.get("asset_ids") or [],
-                }
-            )
+            try:
+                from .graph import classify_endpoint_node, endpoint_priority, is_payload_named_param
+                parsed = urlparse(url.replace("FUZZ", "1"))
+                ep_class = classify_endpoint_node({"path": parsed.path or "/", "label": url})
+                if is_payload_named_param(str(spec.get("param") or "")):
+                    ep_class = "payload_param"
+                prio = endpoint_priority(
+                    {
+                        "path": parsed.path or "/",
+                        "label": url,
+                        "source": spec.get("source") or "",
+                        "is_api": bool(spec.get("is_api")),
+                        "params": [1] if spec.get("param") else [],
+                        "risk_score": spec.get("risk_score") or 0,
+                    }
+                )
+            except Exception:
+                ep_class, prio = "real", 0
+            target = {
+                "id": spec.get("id") or "",
+                "label": str(spec.get("label") or "")[:220],
+                "url": url[:420],
+                "method": str(spec.get("method") or "GET").upper(),
+                "headers": spec.get("headers") if isinstance(spec.get("headers"), dict) else {},
+                "data": spec.get("data"),
+                "keyword": spec.get("keyword") or "FUZZ",
+                "param": spec.get("param") or "",
+                "location": spec.get("location") or "",
+                "endpoint": spec.get("endpoint") or "",
+                "endpoint_id": spec.get("endpoint_id") or "",
+                "source": spec.get("source") or "",
+                "risk_tags": list(spec.get("risk_tags") or spec.get("tags") or []),
+                "risk_score": int(spec.get("risk_score") or 0),
+                "classification": ep_class,
+                "priority_score": int(prio),
+                "low_value": ep_class in ("static", "self_generated", "junk", "payload_param"),
+                "fact_id": fact.get("id"),
+                "asset_ids": fact.get("asset_ids") or [],
+            }
+            targets.append(target)
     targets.sort(
         key=lambda t: (
+            1 if t.get("low_value") else 0,
+            -int(t.get("priority_score") or 0),
             -int(t.get("risk_score") or 0),
             0 if "FUZZ" in str(t.get("url") or "") else 1,
             t.get("url") or "",
@@ -326,11 +352,13 @@ class Planner:
         user_instructions: str = "",
         task_context: str = "",
         auth_public: Optional[Dict[str, Any]] = None,
+        vault: Optional[Any] = None,
     ) -> None:
         self.graph = graph
         self.asset_graph = asset_graph
         self.brain = brain
         self.trace_store = trace_store
+        self.vault = vault
         self.max_intents = max(1, int(max_intents or 4))
         # max_rounds <= 0 means unlimited (continuous digging mode).
         if max_rounds is None:
@@ -380,11 +408,18 @@ class Planner:
         goals = self.graph.goals()
         goal_text = "\n".join(str(g.get("label") or "") for g in goals) or "(no goal)"
         continuous = bool(getattr(self.graph, "continuous", False))
+        vault_summary: Dict[str, Any] = {}
+        if self.vault is not None:
+            try:
+                vault_summary = self.vault.prompt_summary(top_k=8, max_chars=1600)
+            except Exception:
+                vault_summary = {}
         context = {
             "task_id": self.graph.task_id,
             "trigger": trigger,
             "target": self.target_url,
             "goal": goal_text,
+            "vault_summary": vault_summary,
             "goal_hints": extract_goal_hints(goal_text),
             "continuous_mode": continuous,
             "goal_cycles": {
@@ -457,6 +492,18 @@ class Planner:
             "5b. Use direction:'sleep' (optional seconds 1-3600, default 1) only to wait for a delayed/time-based "
             "effect, callback, rate-limit reset or cooldown; the wait is interruptible on pause/stop and completes "
             "with a tool-output fact. Do not choose sleep as a substitute for testing.\n"
+            "5c. Knowledge vault matches in vault_summary are historical hints only, never findings. Use them as "
+            "candidate seeds (re-verify with fresh canaries/evidence; a failed historical payload needs a new "
+            "hypothesis, not a retry). Chain/combo intents must set chain_stage and parent_ids to an existing "
+            "verified finding node (derived_from lineage); never spawn chain intents from leads/unverified claims.\n"
+            "5d. U0 sequential judge-gated workflow: per injection point (endpoint + method + parameter/location) "
+            "dispatch ONE direction with at most ONE context-appropriate normal/single-family payload. Never enqueue "
+            "9-12 unrelated payload families or a polyglot-first/mixed-family batch by default. The worker sends a "
+            "benign baseline first, judges response predicates, persists a per-parameter ledger, and only then "
+            "takes conditional same-class URL-encoded/polyglot/targeted variants or evidence-driven jumps. Escalate "
+            "within the class that produced the signal; never rotate families without new response evidence. Chain "
+            "follow-ups preserve exact originating method/URL/parameter/location/headers/body and continue the same "
+            "class with a response-derived hypothesis and expected observable.\n"
             + (
                 "6. CONTINUOUS MODE: keep digging nonstop. On every wake-up emit NEW high-value intents even after a "
                 "goal was proven or a finding was verified: untested endpoints/parameters, deeper payload variants and "
@@ -552,6 +599,402 @@ class Planner:
             return True
         return False
 
+    # ------------------------------------------------------------------
+    # Knowledge vault hints, curiosity follow-ups and chain lineage
+    # ------------------------------------------------------------------
+    def _surface_target_for_path(self, path_key: str, overview: Dict[str, Any]) -> Dict[str, Any]:
+        path = ""
+        if "/" in str(path_key or ""):
+            path = "/" + str(path_key).split("/", 1)[1].lstrip("/")
+        if path and path != "/":
+            for spec in _surface_targets(overview):
+                try:
+                    if re.sub(r"/+", "/", urlparse(str(spec.get("url") or "").replace("FUZZ", "1")).path or "/") == path:
+                        return spec
+                except Exception:
+                    continue
+        return {}
+
+    def _observed_signal_context(self) -> List[Dict[str, Any]]:
+        """Collect observed signals with their graph source/target context."""
+        out: List[Dict[str, Any]] = []
+        for nid, n in self.graph.nodes.items():
+            kind = n.get("kind")
+            d = n.get("data") or {}
+            if kind not in ("fact", "finding"):
+                continue
+            target = str(d.get("target") or d.get("url") or "")
+            method = str(d.get("method") or "GET").upper()
+            param = str(d.get("param") or "")
+            location = str(d.get("location") or "")
+            if kind == "fact":
+                for hit in d.get("top_hits") or []:
+                    if not isinstance(hit, dict):
+                        continue
+                    htarget = str(hit.get("url") or target or "")
+                    for sig in hit.get("signals") or []:
+                        out.append(
+                            {
+                                "signal": str(sig),
+                                "node_id": nid,
+                                "target": htarget,
+                                "method": method,
+                                "param": str(hit.get("param") or param),
+                                "location": str(hit.get("target_location") or location),
+                            }
+                        )
+                for sig in d.get("signals") or []:
+                    out.append(
+                        {
+                            "signal": str(sig),
+                            "node_id": nid,
+                            "target": target,
+                            "method": method,
+                            "param": param,
+                            "location": location,
+                        }
+                    )
+            else:
+                for sig in d.get("signals") or []:
+                    out.append(
+                        {
+                            "signal": str(sig),
+                            "node_id": nid,
+                            "target": target,
+                            "method": method,
+                            "param": param,
+                            "location": location,
+                        }
+                    )
+                if d.get("category"):
+                    out.append(
+                        {
+                            "signal": str(d.get("category")),
+                            "node_id": nid,
+                            "target": target,
+                            "method": method,
+                            "param": param,
+                            "location": location,
+                        }
+                    )
+        return out
+
+    def _curiosity_intents(self, limit: int) -> Tuple[List[Dict[str, Any]], bool]:
+        """Evidence-triggered same-class follow-ups (no blind family rotation)."""
+        try:
+            from zipia_discovery import (
+                FAMILY_CANARIES,
+                signal_trigger_families,
+            )
+        except Exception:
+            return [], False
+        observed = self._observed_signal_context()
+        signals = [o["signal"] for o in observed]
+        if not signals:
+            return [], False
+        tried: List[str] = []
+        existing_keys: List[str] = []
+        for n in self.graph.nodes.values():
+            if n.get("kind") != "intent":
+                continue
+            d = n.get("data") or {}
+            if d.get("dedupe_key"):
+                existing_keys.append(str(d.get("dedupe_key")).lower())
+            if d.get("cross_category_follow_up") or d.get("sequential_follow_up"):
+                if d.get("dedupe_key"):
+                    tried.append(str(d.get("dedupe_key")).lower())
+                if d.get("adjacent_family"):
+                    tried.append(str(d.get("adjacent_family")).lower())
+                if d.get("signal_family"):
+                    tried.append(str(d.get("signal_family")).lower())
+        trigger_family_alias = {
+            "sql_error": "sqli",
+            "reflection": "xss",
+            "timing": "cmdi",
+            "open_redirect": "open_redirect",
+        }
+        specs: List[Dict[str, Any]] = []
+        max_specs = max(0, int(limit or 0))
+        for item in observed:
+            if len(specs) >= max_specs:
+                break
+            triggers = signal_trigger_families([item.get("signal")])
+            trigger = triggers[0] if triggers else str(item.get("signal") or "generic")
+            same_family = trigger_family_alias.get(trigger, trigger)
+            key = f"sequential-followup:{same_family}".lower()
+            if key in tried or key in existing_keys or any(str(sp.get("dedupe_key") or "").lower() == key for sp in specs):
+                continue
+            canaries = list(FAMILY_CANARIES.get(same_family) or [])
+            # Single payload only: the worker runs baseline -> normal -> judge
+            # gates and must not receive a mixed-family batch.
+            payloads = [list(canaries[0])] if canaries else []
+            specs.append(
+                {
+                    "type": "sequential_follow_up",
+                    "action": "sequential_follow_up",
+                    "cross_category_follow_up": True,
+                    "sequential_follow_up": True,
+                    "signal_family": trigger,
+                    "adjacent_family": same_family,
+                    "family": same_family,
+                    "category": same_family,
+                    "rationale": (
+                        f"{item.get('signal')} evidence on the same injection point justifies a "
+                        f"judge-gated same-class {same_family} follow-up; do not rotate to unrelated families"
+                    ),
+                    "dedupe_key": key,
+                    "payloads": payloads,
+                    "source_item": item,
+                }
+            )
+        tried_set = set(tried)
+        exhausted = bool(specs) and all(
+            str(sp.get("dedupe_key") or "").lower() in tried_set
+            for sp in specs
+        )
+        if not specs:
+            exhausted = True
+        overview = self.graph.overview(max_facts=20, max_findings=12, max_intents=60)
+        surface = _surface_targets(overview)
+        out: List[Dict[str, Any]] = []
+        for spec in specs:
+            trigger = str(spec.get("signal_family") or "")
+            family = str(spec.get("adjacent_family") or spec.get("family") or "")
+            source = spec.get("source_item") or next(
+                (o for o in observed if trigger in signal_trigger_families([o.get("signal")])),
+                observed[0],
+            )
+            target = str(source.get("target") or self.target_url or "")
+            method = str(source.get("method") or "GET").upper()
+            param = str(source.get("param") or "")
+            location = str(source.get("location") or "")
+            target_spec: Dict[str, Any] = {}
+            if target and surface:
+                for s in surface:
+                    if str(s.get("url") or "") == target:
+                        target_spec = {
+                            k: copy.deepcopy(s.get(k))
+                            for k in (
+                                "id", "label", "url", "method", "headers", "data", "keyword",
+                                "param", "location", "endpoint", "endpoint_id", "source",
+                                "risk_tags", "risk_score",
+                            )
+                            if s.get(k) is not None
+                        }
+                        break
+            direction = "authz" if family in ("authz", "idor") and self._secondary_available() else "fuzz"
+            payloads = [list(t) for t in (spec.get("payloads") or []) if isinstance(t, (list, tuple)) and t]
+            item: Dict[str, Any] = {
+                "summary": (
+                    f"Same-class evidence follow-up [{trigger} -> {family}] on "
+                    f"{method} {urlparse(target).path or target or '(target)'}"
+                )[:240],
+                "direction": direction,
+                "target": target,
+                "method": method,
+                "param": param,
+                "location": location,
+                "payloads": payloads,
+                "focus": str(spec.get("rationale") or "")[:300],
+                "parent_ids": [source.get("node_id")] if source.get("node_id") else [],
+                "priority": 6,
+                "todo_index": 1,
+                "dedupe_key": str(spec.get("dedupe_key") or ""),
+                "intent_kind": "cross_category_follow_up",
+                "type": "cross_category_follow_up",
+                "action": "cross_category_follow_up",
+                "cross_category_follow_up": True,
+                "sequential_follow_up": True,
+                "signal_family": trigger,
+                "adjacent_family": family,
+                "family": family,
+                "category": family,
+                "rationale": str(spec.get("rationale") or "")[:300],
+                "workflow_stage": "targeted",
+                "expected_observable": f"same-class {family} confirmation/control observable",
+            }
+            if target_spec:
+                item["target_spec"] = target_spec
+            out.append(item)
+            if len(out) >= max_specs:
+                break
+        return out, bool(exhausted or not out)
+
+    def _chain_intents(self, limit: int) -> List[Dict[str, Any]]:
+        """Deterministic chain intents spawned only from verified findings."""
+        try:
+            from zipia_discovery import FAMILY_CANARIES
+        except Exception:
+            return []
+        overview = self.graph.overview(max_facts=20, max_findings=20, max_intents=60)
+        existing_pairs: set = set()
+        existing_keys: set = set()
+        for n in self.graph.nodes.values():
+            if n.get("kind") != "intent":
+                continue
+            d = n.get("data") or {}
+            if d.get("dedupe_key"):
+                existing_keys.add(str(d.get("dedupe_key")).lower())
+            if d.get("chain_from_finding_id") and d.get("chain_family"):
+                existing_pairs.add(
+                    (str(d.get("chain_from_finding_id")), str(d.get("chain_family")).lower())
+                )
+        out: List[Dict[str, Any]] = []
+        for nid, n in self.graph.nodes.items():
+            if n.get("kind") != "finding":
+                continue
+            d = n.get("data") or {}
+            if not d.get("verified") or not (d.get("evidence_ids") or d.get("evidence_refs")):
+                continue
+            store_id = str(d.get("finding_id") or "")
+            if not store_id:
+                continue
+            raw_family = str(d.get("signal_family") or d.get("canonical_category") or d.get("category") or "").lower().replace("-", "_").replace(" ", "_")
+            family_alias = {
+                "sql_injection": "sqli",
+                "command_injection": "cmdi",
+                "broken_access_control": "authz",
+                "access_control": "authz",
+            }
+            family = family_alias.get(raw_family, raw_family)
+            # Chain follow-ups continue the SAME verified class with one
+            # evidence-justified next step (no unrelated-family rotation).
+            next_family = family or d.get("category") or "sqli"
+            if next_family in ("info", "information_disclosure"):
+                next_family = "sqli"
+            if (store_id, next_family) in existing_pairs:
+                continue
+            dedupe_key = f"chain:{store_id}:{next_family}".lower()
+            if dedupe_key in existing_keys:
+                continue
+            target_info = self._surface_target_for_path(str(d.get("path_key") or ""), overview)
+            target_url = str(
+                target_info.get("url")
+                or d.get("url")
+                or d.get("target")
+                or self.target_url
+                or ""
+            )
+            if not target_url:
+                continue
+            same_class = list(FAMILY_CANARIES.get(next_family) or [])[:1]
+            payloads = [list(t) for t in same_class]
+            item: Dict[str, Any] = {
+                "summary": (
+                    f"Chain follow-up from verified {store_id} [same-class {next_family}] on "
+                    f"{urlparse(target_url).path or target_url}"
+                )[:240],
+                "direction": "exploit",
+                "target": target_url,
+                "method": str(target_info.get("method") or d.get("method") or "GET").upper(),
+                "param": str(target_info.get("param") or d.get("param") or ""),
+                "location": str(target_info.get("location") or d.get("location") or ""),
+                "payloads": payloads,
+                "focus": (
+                    f"replay exact bound request for {store_id} once, preserve method/url/param/location/headers/body, "
+                    f"then execute one evidence-justified {next_family} same-class next step; bind fresh evidence"
+                ),
+                "parent_ids": [nid],
+                "asset_ids": list(d.get("asset_ids") or []),
+                "priority": 8,
+                "todo_index": 1,
+                "dedupe_key": dedupe_key,
+                "chain_stage": f"chain:{next_family}",
+                "chain_intent": True,
+                "chain_from_finding_id": store_id,
+                "chain_family": next_family,
+                "chain_parent_family": next_family,
+                "chain_hypothesis": f"verified {next_family} evidence remains reproducible on its bound injection point",
+                "chain_expected_observable": f"same-class {next_family} confirmation/control observable on the originating request",
+                "workflow_mode": "sequential_judge_gated",
+            }
+            if target_info:
+                item["target_spec"] = {
+                    k: copy.deepcopy(target_info.get(k))
+                    for k in (
+                        "id", "label", "url", "method", "headers", "data", "keyword",
+                        "param", "location", "endpoint", "endpoint_id", "source",
+                        "risk_tags", "risk_score",
+                    )
+                    if target_info.get(k) is not None
+                }
+            out.append(item)
+            existing_pairs.add((store_id, next_family))
+            existing_keys.add(dedupe_key)
+            if len(out) >= max(0, int(limit)):
+                return out
+        return out
+
+    def _intent_low_value_reason(self, data: Dict[str, Any], direction: str) -> str:
+        """Return a skip reason for static/self-generated/junk/payload targets."""
+        try:
+            from .graph import (
+                classify_endpoint_node,
+                is_payload_named_param,
+                is_self_generated_probe_path,
+                is_static_asset_path,
+            )
+        except Exception:
+            return ""
+        spec = data.get("target_spec") if isinstance(data.get("target_spec"), dict) else {}
+        raw_target = str(data.get("target") or data.get("url") or spec.get("url") or "")
+        param = str(data.get("param") or spec.get("param") or "")
+        if not raw_target:
+            return ""
+        if is_payload_named_param(param):
+            return "payload_named_parameter"
+        try:
+            path = urlparse(raw_target.replace("FUZZ", "1")).path or "/"
+        except Exception:
+            path = raw_target
+        if is_static_asset_path(path):
+            return "static_asset_target"
+        if is_self_generated_probe_path(path) or is_self_generated_probe_path(raw_target):
+            return "self_generated_probe_target"
+        cls = classify_endpoint_node({"path": path, "label": raw_target})
+        if cls == "junk":
+            return "junk_target"
+        if cls == "root" and direction in ("fuzz", "probe", "exploit", "verify", "enumerate") and not param and "?" not in raw_target:
+            # Root mapping is allowed once (dedupe handles repeats), but do not
+            # spend payload rounds on bare root targets without parameters.
+            return "root_target_low_priority"
+        return ""
+
+    def _sanitize_intent_workflow(self, data: Dict[str, Any], summary: str) -> Dict[str, Any]:
+        """Enforce the sequential single-normal-payload workflow on intents."""
+        direction = str(data.get("direction") or "fuzz").lower()
+        if direction in ("fuzz", "probe", "exploit", "verify", "enumerate"):
+            data["workflow_mode"] = "sequential_judge_gated"
+            raw_payloads = data.get("payloads")
+            if isinstance(raw_payloads, list) and raw_payloads:
+                original = list(raw_payloads)
+                single = None
+                try:
+                    from .workflow import select_normal_payload
+
+                    single = select_normal_payload(
+                        {
+                            "param": data.get("param") or "",
+                            "location": data.get("location") or "",
+                            "method": data.get("method") or "GET",
+                            "url": data.get("target") or data.get("url") or "",
+                        },
+                        focus=str(data.get("focus") or summary or ""),
+                        candidates=[p for p in original if isinstance(p, (dict, list, tuple, str))],
+                    )
+                except Exception:
+                    single = None
+                if isinstance(single, dict) and single.get("payload"):
+                    data["payloads"] = [[single["payload"], single.get("category") or "generic", single.get("technique") or "normal payload"]]
+                    data["workflow_initial_payload"] = {
+                        "payload": single.get("payload"),
+                        "category": single.get("category"),
+                        "technique": single.get("technique"),
+                    }
+                data["payload_candidates_considered"] = len(original)
+                data["payload_batch_reduced"] = len(original) > 1
+        return data
+
     def _apply_decision(self, decision: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(decision, dict):
             decision = {}
@@ -605,6 +1048,11 @@ class Planner:
             data = {k: copy.deepcopy(v) for k, v in item.items() if k not in ("summary", "parent_ids", "priority", "goal_id", "todo_index")}
             direction = str(data.get("direction") or "fuzz").lower().strip()
             data["direction"] = direction if direction in INTENT_DIRECTIONS else "fuzz"
+            data = self._sanitize_intent_workflow(data, summary)
+            low_value_reason = self._intent_low_value_reason(data, direction)
+            if low_value_reason:
+                skipped.append({"summary": summary[:120], "reason": low_value_reason})
+                continue
             target = str(data.get("target") or data.get("url") or "").strip()
             if target:
                 data["target"] = target
@@ -623,6 +1071,26 @@ class Planner:
             parent_ids = self._valid_parent_ids(item.get("parent_ids"), default_goal or "")
             if item.get("parent_ids") and not parent_ids and not isinstance(item.get("parent_ids"), list):
                 parent_ids = self._valid_parent_ids([item.get("parent_ids")], default_goal or "")
+            # Chain intents can only spawn from a verified finding via derived_from.
+            if data.get("chain_stage") or data.get("chain_intent"):
+                chain_parent = None
+                for pid in parent_ids:
+                    pn = self.graph.nodes.get(pid) or {}
+                    pd = pn.get("data") or {}
+                    if (
+                        pn.get("kind") == "finding"
+                        and bool(pd.get("verified"))
+                        and bool(pd.get("evidence_ids") or pd.get("evidence_refs"))
+                    ):
+                        chain_parent = pid
+                        break
+                if not chain_parent:
+                    skipped.append({"summary": summary[:120], "reason": "chain_requires_verified_finding"})
+                    continue
+                data.setdefault("chain_from_finding_id", str((self.graph.nodes[chain_parent].get("data") or {}).get("finding_id") or ""))
+                data["chain_intent"] = True
+                if not data.get("chain_stage"):
+                    data["chain_stage"] = "chain:follow_up"
             if not self._intent_in_scope(data, summary):
                 skipped.append({"summary": summary[:120], "reason": "outside_seed_scope"})
                 continue
@@ -651,7 +1119,14 @@ class Planner:
                     for aid in self._valid_asset_ids(anchor_ids):
                         self.asset_graph.anchor(intent_id, aid, self.graph.task_id, kind="targeted", meta={"reason": "planner_intent"})
             else:
-                skipped.append({"summary": summary[:120], "reason": "duplicate_active_intent"})
+                dup_info = self.graph.check_duplicate_intent(summary, data) or {}
+                skip = {
+                    "summary": summary[:120],
+                    "reason": dup_info.get("reason") or "duplicate_active_intent",
+                }
+                if dup_info.get("id"):
+                    skip["duplicate_of"] = dup_info["id"]
+                skipped.append(skip)
 
         # A model may signal completion explicitly; only close with real evidence.
         if not proved and (decision.get("complete") is True or decision.get("goal_met") is True):
@@ -903,6 +1378,227 @@ class Planner:
                 }
             )
             if len(out) >= cap:
+                break
+        return out
+
+    def _discovery_intents(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Turn passive asset-graph discoveries into planner intents.
+
+        Rules:
+          * new custom endpoint  -> map intent
+          * new custom parameter -> fuzz intent scoped to that parameter
+          * JWT cookie with role claims -> authz intent (role/privilege check)
+          * secrets are NEVER auto-used (flag only, no intent)
+        """
+        if not hasattr(self.graph, "pop_discoveries"):
+            return []
+        items = self.graph.pop_discoveries(limit or self.max_intents)
+        try:
+            from .graph import (
+                classify_endpoint_node,
+                endpoint_priority,
+                is_payload_named_param,
+                is_self_generated_probe_path,
+                is_static_asset_path,
+            )
+        except Exception:
+            classify_endpoint_node = endpoint_priority = None  # type: ignore
+            is_payload_named_param = is_self_generated_probe_path = is_static_asset_path = None  # type: ignore
+        filtered_items = []
+        for item in items or []:
+            target = str(item.get("target") or "")
+            param_name = str(item.get("param") or "")
+            if is_payload_named_param and is_payload_named_param(param_name):
+                continue
+            try:
+                path = urlparse(target.replace("FUZZ", "1")).path or "/"
+            except Exception:
+                path = target
+            if (is_static_asset_path and is_static_asset_path(path)) or (
+                is_self_generated_probe_path and is_self_generated_probe_path(path)
+            ):
+                continue
+            prio = 0
+            if endpoint_priority and target.startswith(("http://", "https://")):
+                try:
+                    prio = endpoint_priority({"path": path, "label": target, "source": (item.get("meta") or {}).get("source") or item.get("source") or ""})
+                except Exception:
+                    prio = 0
+            filtered_items.append((prio, item))
+        filtered_items.sort(key=lambda pair: pair[0], reverse=True)
+        out: List[Dict[str, Any]] = []
+        for _prio, item in filtered_items:
+            kind = str(item.get("kind") or "").lower()
+            target = str(item.get("target") or "")
+            method = str(item.get("method") or "GET").upper()
+            parent_ids = list(item.get("parent_ids") or [])
+            dedupe_key = f"discovery:{item.get('key') or kind}"
+            meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+            if not target:
+                continue
+            if kind == "endpoint":
+                endpoint_spec = {
+                    "id": f"discovered-endpoint-{_slug(target[:60])}",
+                    "label": f"{method} {target}",
+                    "method": method,
+                    "url": target,
+                    "headers": [],
+                    "data": None,
+                    "keyword": "FUZZ",
+                    "endpoint": target,
+                    "source": "passive-discovered",
+                }
+                out.append(
+                    {
+                        "summary": f"Map discovered endpoint {method} {target}",
+                        "direction": "map",
+                        "target": target,
+                        "method": method,
+                        "focus": "map discovered endpoint surface (parameters, links, API routes) and capture request/response evidence",
+                        "parent_ids": parent_ids,
+                        "priority": 8,
+                        "dedupe_key": dedupe_key,
+                        "target_spec": endpoint_spec,
+                    }
+                )
+                # Active primitives wired generically from discovery metadata.
+                custom_headers = meta.get("custom_headers") if isinstance(meta.get("custom_headers"), list) else []
+                cookies = meta.get("cookies") if isinstance(meta.get("cookies"), list) else []
+                if custom_headers:
+                    out.append(
+                        {
+                            "summary": f"Actively test request headers on discovered endpoint {method} {target}",
+                            "direction": "primitive",
+                            "primitive": "header",
+                            "header_names": custom_headers[:8],
+                            "target": target,
+                            "method": method,
+                            "focus": "active request-header injection/override testing from passive discovery",
+                            "parent_ids": parent_ids,
+                            "priority": 7,
+                            "dedupe_key": f"{dedupe_key}:header",
+                            "target_spec": copy.deepcopy(endpoint_spec),
+                        }
+                    )
+                if cookies:
+                    out.append(
+                        {
+                            "summary": f"Actively analyze/mutate cookies & JWT on {method} {target}",
+                            "direction": "primitive",
+                            "primitive": "cookie_jwt",
+                            "cookie_names": [str(c.get("name")) for c in cookies if isinstance(c, dict) and c.get("name")][:8],
+                            "target": target,
+                            "method": method,
+                            "focus": "cookie flag analysis and JWT claim analysis/mutation replay from discovery",
+                            "parent_ids": parent_ids,
+                            "priority": 7,
+                            "dedupe_key": f"{dedupe_key}:cookie_jwt",
+                            "target_spec": copy.deepcopy(endpoint_spec),
+                        }
+                    )
+                path_lower = str(urlparse(target).path or "").lower()
+                if any(tok in path_lower for tok in ("login", "signin", "sign-in", "auth", "session", "token", "register", "signup", "sign-up")):
+                    out.append(
+                        {
+                            "summary": f"Actively test JSON login/register credential handling on {method} {target}",
+                            "direction": "primitive",
+                            "primitive": "json_auth",
+                            "endpoints": [{"url": target, "method": method}],
+                            "target": target,
+                            "method": method,
+                            "focus": "JSON login/register/credential handling from discovered auth endpoint",
+                            "parent_ids": parent_ids,
+                            "priority": 8,
+                            "dedupe_key": f"{dedupe_key}:json_auth",
+                            "target_spec": copy.deepcopy(endpoint_spec),
+                        }
+                    )
+            elif kind == "parameter":
+                param = str(item.get("param") or "")
+                loc = str(item.get("location") or "query").lower()
+                if not param:
+                    continue
+                from urllib.parse import quote as _quote
+
+                url = target
+                if loc == "query":
+                    sep = "&" if "?" in url else "?"
+                    url = f"{url}{sep}{_quote(param)}=FUZZ"
+                headers_spec = None
+                headers_dict = None
+                data_spec = None
+                if loc == "header":
+                    headers_spec = [[param, "FUZZ"]]
+                    headers_dict = {param: "FUZZ"}
+                elif loc == "cookie":
+                    headers_spec = [["Cookie", f"{param}=FUZZ"]]
+                elif loc == "json":
+                    data_spec = json.dumps({param: "FUZZ"}, separators=(",", ":"))
+                    headers_spec = [["Content-Type", "application/json"]]
+                    headers_dict = {"Content-Type": "application/json"}
+                from .primitives import id_like_param as _id_like_param
+                param_direction = "authz" if (loc in ("query", "json", "form", "path") and _id_like_param(param) and self._secondary_available()) else "fuzz"
+                out.append(
+                    {
+                        "summary": f"Test discovered parameter {param} ({loc}) on {method} {target}",
+                        "direction": param_direction,
+                        "target": url,
+                        "method": method,
+                        "param": param,
+                        "location": loc,
+                        "headers": headers_dict,
+                        "focus": f"test discovered {loc} parameter {param} on {target} with input-handling canaries and capture proof",
+                        "parent_ids": parent_ids,
+                        "priority": 7,
+                        "dedupe_key": dedupe_key,
+                        "target_spec": {
+                            "id": f"discovered-{loc}-{_slug(param)}",
+                            "label": f"{method} {urlparse(target).path or '/'} [{loc}:{param}]",
+                            "method": method,
+                            "url": url,
+                            "headers": headers_spec,
+                            "data": data_spec,
+                            "keyword": "FUZZ",
+                            "param": param,
+                            "location": loc,
+                            "endpoint": target,
+                            "source": "passive-discovered",
+                        },
+                    }
+                )
+            elif kind == "jwt_authz":
+                cookie_name = str(meta.get("cookie") or "jwt")
+                role_claims = list(meta.get("role_claims") or [])
+                out.append(
+                    {
+                        "summary": f"Actively test JWT cookie {cookie_name} claims/mutations on {method} {target}",
+                        "direction": "primitive",
+                        "primitive": "cookie_jwt",
+                        "cookie_names": [cookie_name],
+                        "jwt_role_claims": role_claims,
+                        "target": target,
+                        "method": method,
+                        "focus": (
+                            f"JWT cookie {cookie_name} decodes with role claims {', '.join(role_claims) or 'present'}; "
+                            "analyze flags/claims and actively replay alg-none/role-tampered mutations; bind proof for any finding"
+                        ),
+                        "parent_ids": parent_ids,
+                        "priority": 8,
+                        "dedupe_key": dedupe_key,
+                        "target_spec": {
+                            "id": f"discovered-jwt-{_slug(cookie_name)}",
+                            "label": f"{method} {target} [jwt-authz:{cookie_name}]",
+                            "method": method,
+                            "url": target,
+                            "headers": [],
+                            "data": None,
+                            "keyword": "FUZZ",
+                            "endpoint": target,
+                            "source": "passive-discovered",
+                        },
+                    }
+                )
+            if len(out) >= (limit or self.max_intents):
                 break
         return out
 
@@ -1283,8 +1979,21 @@ class Planner:
         source = "brain"
         decision: Dict[str, Any]
         decision_error = ""
+        plan_started = time.monotonic()
+        brain_started = 0.0
+        usage_before = {}
+        if self.brain is not None and hasattr(self.brain, "usage_summary"):
+            try:
+                u = self.brain.usage_summary() or {}
+                usage_before = {
+                    "total_tokens": int(u.get("total_tokens") or 0),
+                    "calls": int(u.get("calls") or 0),
+                }
+            except Exception:
+                usage_before = {}
         if self.brain is not None:
             prompt = self._build_prompt(trigger, coverage)
+            brain_started = time.monotonic()
             try:
                 raw = self.brain.ask(
                     prompt,
@@ -1312,9 +2021,49 @@ class Planner:
             source = "fallback"
             decision = self._fallback_decision("no model provided")
 
+        discovery_intents = self._discovery_intents(self.max_intents)
+        chain_intents = self._chain_intents(self.max_intents)
+        curiosity_intents, curiosity_done = self._curiosity_intents(self.max_intents)
+        injected = chain_intents + curiosity_intents + discovery_intents
+        if injected:
+            existing_intents = decision.get("intents")
+            if isinstance(existing_intents, dict):
+                existing_intents = [existing_intents]
+            if not isinstance(existing_intents, list):
+                existing_intents = []
+            decision["intents"] = injected + existing_intents
         result = self._apply_decision(decision)
+        usage_after = {}
+        if self.brain is not None and hasattr(self.brain, "usage_summary"):
+            try:
+                u2 = self.brain.usage_summary() or {}
+                usage_after = {
+                    "total_tokens": int(u2.get("total_tokens") or 0),
+                    "calls": int(u2.get("calls") or 0),
+                }
+            except Exception:
+                usage_after = {}
+        skipped_reasons: Dict[str, int] = {}
+        for sk in result.get("intents_skipped") or []:
+            reason = str((sk or {}).get("reason") or "unknown")
+            skipped_reasons[reason] = skipped_reasons.get(reason, 0) + 1
+        result["telemetry"] = {
+            "round_seconds": round(time.monotonic() - plan_started, 3),
+            "brain_seconds": round(time.monotonic() - brain_started, 3) if brain_started else 0.0,
+            "tokens_delta": max(0, int(usage_after.get("total_tokens") or 0) - int(usage_before.get("total_tokens") or 0)),
+            "calls_delta": max(0, int(usage_after.get("calls") or 0) - int(usage_before.get("calls") or 0)),
+            "intents_added": len(result.get("intents_added") or []),
+            "intents_skipped": len(result.get("intents_skipped") or []),
+            "skipped_reasons": skipped_reasons,
+            "curiosity_follow_ups": len(curiosity_intents),
+            "chain_intents": len(chain_intents),
+            "discovery_intents": len(discovery_intents),
+        }
         result["source"] = source
         result["round"] = self.rounds
+        result["curiosity_exhausted"] = bool(curiosity_done)
+        result["curiosity_follow_ups"] = len(curiosity_intents)
+        result["chain_intents"] = len(chain_intents)
         if decision_error:
             result.setdefault("errors", []).append(f"model planning failed, fallback used: {decision_error}")
         if source == "brain":
@@ -1339,7 +2088,12 @@ class Planner:
             if self.graph.all_goals_met():
                 self.graph.ensure_continuous_open(source="planner")
             result["closed"] = False
-            if not result.get("intents_added") and self.graph.queued_count() == 0 and self.graph.running_count() == 0:
+            if (
+                not result.get("intents_added")
+                and self.graph.queued_count() == 0
+                and self.graph.running_count() == 0
+                and not result.get("curiosity_exhausted")
+            ):
                 probes = self._continuous_probe_intents(self.max_intents)
                 if probes:
                     injected = self._apply_decision({"intents": probes})

@@ -50,9 +50,8 @@ REGISTER_PATHS = [
     "/api/register",
     "/api/auth/register",
 ]
-# JSON/API endpoints commonly used by SPA/REST applications (e.g. OWASP Juice Shop).
+# Generic JSON/API auth endpoints commonly used by SPA/REST applications.
 JSON_LOGIN_PATHS = [
-    "/rest/user/login",
     "/api/login",
     "/api/auth/login",
     "/api/v1/login",
@@ -65,11 +64,9 @@ JSON_LOGIN_PATHS = [
     "/login",
 ]
 JSON_REGISTER_PATHS = [
-    "/api/Users",
     "/api/users",
     "/api/register",
     "/api/auth/register",
-    "/rest/user/register",
     "/api/v1/users",
     "/api/v1/register",
     "/signup",
@@ -653,7 +650,7 @@ def authenticate(
     if not found:
         identity.notes.append("no HTML login form found; trying JSON API login discovery")
 
-    # Fallback: JSON/REST login endpoints (SPA apps, Juice Shop, etc.).
+    # Fallback: generic JSON/REST login endpoints (SPA apps, etc.).
     json_session = new_session(verify_tls)
     jresp = _json_login(json_session, identity, target_url, login_url, timeout=timeout)
     if jresp is not None:

@@ -12,7 +12,8 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from .findings import FLAG_RE, FindingsStore
+from . import passive
+from .findings import FLAG_RE, FindingsStore, canonical_category, finding_path_key
 from .graph import AssetGraph, ExplorationGraph, TraceStore, utcnow
 from .sleep import clamp_sleep_seconds, run_sleep
 
@@ -30,6 +31,7 @@ class Worker:
         task_id: Optional[str] = None,
         verbose: bool = False,
         cancel_event: Optional[threading.Event] = None,
+        vault: Optional[Any] = None,
     ) -> None:
         self.worker_id = str(worker_id)
         self.graph = graph
@@ -40,6 +42,7 @@ class Worker:
         self.task_id = task_id or graph.task_id
         self.verbose = verbose
         self.cancel_event = cancel_event
+        self.vault = vault
         self.current_intent: Optional[Dict[str, Any]] = None
         self._step = 0
         self._ran = False
@@ -48,6 +51,222 @@ class Worker:
         self.sleep_started_at = ""
         self.sleep_until = ""
         self._last_sleep: Dict[str, Any] = {}
+        # Passive response-analysis discoveries accumulated for this intent.
+        self._passive_observed = 0
+        self._passive_counts: Dict[str, int] = {}
+        self._passive_new: Dict[str, List[Dict[str, Any]]] = {
+            "endpoints": [],
+            "parameters": [],
+            "jwt_cookies": [],
+            "secrets": [],
+            "ssrf_probes": [],
+        }
+        self._passive_headers: set = set()
+        self._passive_cookies: List[Dict[str, Any]] = []
+        self._passive_asset_ids: List[str] = []
+
+    # ------------------------------------------------------------------
+    # Passive response analysis (runs on every observed response)
+    # ------------------------------------------------------------------
+    def observe_response(
+        self,
+        request: Optional[Dict[str, Any]],
+        response: Optional[Dict[str, Any]],
+        *,
+        elapsed_ms: Optional[float] = None,
+        baseline_ms: Optional[float] = None,
+        baseline_body: str = "",
+        oob_confirmed: bool = False,
+        evidence_ref: str = "",
+        source: str = "passive",
+    ) -> Dict[str, Any]:
+        """Extract discovery data from one response and persist to asset graph."""
+        if not isinstance(response, dict):
+            return {}
+        try:
+            analysis = passive.analyze_response(
+                request if isinstance(request, dict) else {},
+                response,
+                elapsed_ms=elapsed_ms,
+                baseline_ms=baseline_ms,
+                baseline_body=baseline_body,
+                oob_confirmed=oob_confirmed,
+                evidence_ref=evidence_ref,
+                vault=self.vault,
+            )
+        except Exception:
+            return {}
+        self._passive_observed += 1
+        for k, v in (analysis.get("stats") or {}).items():
+            try:
+                self._passive_counts[k] = int(self._passive_counts.get(k) or 0) + int(v or 0)
+            except Exception:
+                pass
+        for h in analysis.get("custom_headers") or []:
+            if isinstance(h, dict) and h.get("name"):
+                self._passive_headers.add(str(h["name"]).lower())
+        for c in analysis.get("cookies") or []:
+            if isinstance(c, dict) and c.get("name"):
+                self._passive_cookies.append(
+                    {
+                        "name": str(c.get("name")),
+                        "looks_like": str(c.get("looks_like") or "unknown"),
+                        "flags": dict(c.get("flags") or {}),
+                    }
+                )
+        recorded: Dict[str, Any] = {}
+        if self.asset_graph is not None:
+            try:
+                recorded = self.asset_graph.record_response_discoveries(
+                    analysis,
+                    request=request if isinstance(request, dict) else {},
+                    response=response,
+                    task_id=self.task_id,
+                    worker_id=self.worker_id,
+                    source=str(source or "passive"),
+                )
+            except Exception as exc:
+                self.activity(
+                    str(self.current_intent.get("id") if self.current_intent else ""),
+                    "passive_discovery_error",
+                    status="warning",
+                    summary=f"{type(exc).__name__}: {exc}"[:300],
+                )
+                recorded = {}
+        if isinstance(recorded, dict):
+            for e in recorded.get("new_endpoints") or []:
+                self._passive_new["endpoints"].append(e)
+                if e.get("asset_id"):
+                    self._passive_asset_ids.append(str(e["asset_id"]))
+            for p in recorded.get("new_parameters") or []:
+                self._passive_new["parameters"].append(p)
+            for j in recorded.get("new_jwt_cookies") or []:
+                self._passive_new["jwt_cookies"].append(j)
+            for s in recorded.get("new_secrets") or []:
+                self._passive_new["secrets"].append(s)
+            for sp in recorded.get("new_ssrf_probes") or []:
+                self._passive_new["ssrf_probes"].append(sp)
+        return recorded
+
+    def _write_passive_discoveries(self, intent_id: str) -> List[str]:
+        """Write one discovery fact per intent and queue planner follow-ups."""
+        if not self._passive_observed:
+            return []
+        new_eps = self._passive_new.get("endpoints") or []
+        new_params = self._passive_new.get("parameters") or []
+        jwt_cookies = self._passive_new.get("jwt_cookies") or []
+        new_secrets = self._passive_new.get("secrets") or []
+        ssrf_probes = self._passive_new.get("ssrf_probes") or []
+        summary = (
+            f"Passive response analysis ({self._passive_observed} response(s)): "
+            f"{len(new_eps)} new endpoint(s), {len(new_params)} new parameter(s), "
+            f"{len(jwt_cookies)} JWT role cookie(s), {len(new_secrets)} secret(s), "
+            f"{len(ssrf_probes)} SSRF probe signal(s)"
+        )
+        fact_id = ""
+        data: Dict[str, Any] = {
+            "surface_map": False,
+            "passive_discovery": True,
+            "responses_analyzed": self._passive_observed,
+            "counts": dict(self._passive_counts),
+            "custom_headers": sorted(self._passive_headers)[:40],
+            "cookies": self._passive_cookies[:30],
+            "new_endpoints": new_eps[:30],
+            "new_parameters": new_params[:40],
+            "jwt_role_cookies": jwt_cookies[:20],
+            # Secret facts carry only redacted metadata (hash/last-4).
+            "secrets": [
+                {
+                    "id": s.get("id"),
+                    "secret_type": s.get("secret_type"),
+                    "value_hash": s.get("value_hash"),
+                    "endpoint": s.get("endpoint"),
+                }
+                for s in new_secrets[:20]
+            ],
+            "ssrf_probes": ssrf_probes[:20],
+            "queue_policy": "new endpoint->map, new parameter->fuzz, jwt role cookie->authz, secrets flag-only",
+        }
+        try:
+            fact_id = self.graph.add_fact(
+                intent_id,
+                summary,
+                data=data,
+                source_name="passive_response_analysis",
+                verified=True,
+                asset_ids=self._passive_asset_ids[:20],
+            )
+            self._anchor_node(fact_id, self._passive_asset_ids[:20], kind="evidence")
+            self.activity(
+                intent_id,
+                "passive_discovery",
+                status="observed",
+                summary=summary,
+                extra={"fact_id": fact_id, "counts": dict(self._passive_counts)},
+            )
+        except Exception:
+            fact_id = ""
+        parent_ids = [fact_id] if fact_id else []
+        for e in new_eps[:10]:
+            try:
+                self.graph.enqueue_discovery(
+                    "endpoint",
+                    str(e.get("url") or ""),
+                    method=str(e.get("method") or "GET"),
+                    parent_ids=parent_ids,
+                    source="passive",
+                    meta={
+                        "asset_id": e.get("asset_id"),
+                        "source": e.get("source"),
+                        "custom_headers": sorted(self._passive_headers)[:12],
+                        "cookies": [
+                            {"name": c.get("name"), "looks_like": c.get("looks_like"), "flags": c.get("flags")}
+                            for c in (self._passive_cookies or [])[:8]
+                            if isinstance(c, dict) and c.get("name")
+                        ],
+                        "passive_analysis": True,
+                    },
+                )
+            except Exception:
+                pass
+        for p in new_params[:10]:
+            try:
+                self.graph.enqueue_discovery(
+                    "parameter",
+                    str(p.get("url") or ""),
+                    method=str(p.get("method") or "GET"),
+                    param=str(p.get("name") or ""),
+                    location=str(p.get("location") or "query"),
+                    parent_ids=parent_ids,
+                    source="passive",
+                    meta={"source": p.get("source")},
+                )
+            except Exception:
+                pass
+        for j in jwt_cookies[:6]:
+            try:
+                self.graph.enqueue_discovery(
+                    "jwt_authz",
+                    str(j.get("endpoint_url") or ""),
+                    method=str(j.get("method") or "GET"),
+                    parent_ids=parent_ids,
+                    source="passive",
+                    meta={
+                        "cookie": j.get("cookie"),
+                        "role_claims": list(j.get("role_claims") or []),
+                        "claim_names": list(j.get("claim_names") or []),
+                    },
+                )
+            except Exception:
+                pass
+        # Secrets are flag-only: never auto-queued/auto-used.
+        self._passive_observed = 0
+        self._passive_counts = {}
+        self._passive_new = {"endpoints": [], "parameters": [], "jwt_cookies": [], "secrets": [], "ssrf_probes": []}
+        self._passive_headers = set()
+        self._passive_cookies = []
+        self._passive_asset_ids = []
+        return [fact_id] if fact_id else []
 
     # ------------------------------------------------------------------
     # Interruptible sleep (agent `sleep` tool)
@@ -267,6 +486,18 @@ class Worker:
         )
         if item.get("flag"):
             data["flag"] = item.get("flag")
+        canonical_cat = canonical_category(item.get("category"), item.get("title"))
+        path_key = finding_path_key(evidence_entries, data)
+        data["canonical_category"] = canonical_cat
+        data["path_key"] = path_key
+        dedupe_into = None
+        if path_key:
+            try:
+                dedupe_into = self.graph.find_related_finding(
+                    intent_id, category=canonical_cat, path_key=path_key
+                )
+            except Exception:
+                dedupe_into = None
         existing_ids = set(self.findings_store.findings.keys())
         finding_store_id = self.findings_store.add_finding(
             title=str(item.get("title") or "Untitled finding"),
@@ -285,44 +516,77 @@ class Worker:
             reproduce=reproduce,
             data=data,
             evidence_entries=evidence_entries,
+            dedupe_into=dedupe_into,
         )
-        verified = bool(self.findings_store.get(finding_store_id).get("verified"))
-        poe = bool(self.findings_store.get(finding_store_id).get("poe"))
-        evidence_ids = list((self.findings_store.get(finding_store_id) or {}).get("evidence_ids") or [])
-        if finding_store_id in existing_ids:
-            # Same root cause/endpoint already reported: evidence was merged into
-            # the existing finding, so do not create a duplicate graph finding node.
-            existing = self.findings_store.get(finding_store_id) or {}
+        if self.findings_store.is_lead(finding_store_id):
+            lead = self.findings_store.leads.get(finding_store_id) or {}
+            lead_fact_id = ""
+            try:
+                lead_fact_id = self.graph.add_fact(
+                    intent_id,
+                    f"Unconfirmed lead: {lead.get('title')} ({lead.get('reason')})",
+                    data={
+                        "lead": True,
+                        "lead_id": finding_store_id,
+                        "reason": lead.get("reason") or "missing_request_response_proof",
+                        "category": lead.get("category"),
+                        "canonical_category": lead.get("canonical_category"),
+                        "path_key": lead.get("path_key"),
+                        "evidence_gate": "rejected: request+response proof required",
+                        "worker_id": self.worker_id,
+                    },
+                    source_name="model_claim",
+                    verified=False,
+                    asset_ids=asset_ids,
+                )
+                self._anchor_node(lead_fact_id, asset_ids, kind="evidence")
+            except Exception:
+                lead_fact_id = ""
             self.activity(
                 intent_id,
-                "finding_duplicate",
+                "lead",
                 target=str(item.get("url") or item.get("target") or ""),
                 payload=str(item.get("payload") or "")[:200],
-                status="merged",
-                summary=f"merged duplicate into {finding_store_id}: {existing.get('title')}",
+                status="lead",
+                summary=f"{finding_store_id}: {lead.get('title')} routed to leads ({lead.get('reason')})",
             )
             return {
-                "finding_id": finding_store_id,
-                "node_id": existing.get("exploration_node_id") or "",
-                "verified": verified,
-                "poe": poe,
-                "evidence_ids": evidence_ids,
-                "title": existing.get("title"),
-                "duplicate": True,
+                "finding_id": "",
+                "lead_id": finding_store_id,
+                "node_id": lead_fact_id,
+                "verified": False,
+                "poe": False,
+                "evidence_ids": [],
+                "title": lead.get("title") or item.get("title"),
+                "duplicate": False,
             }
+        stored = self.findings_store.get(finding_store_id) or {}
+        verified = bool(stored.get("verified"))
+        poe = bool(stored.get("poe"))
+        evidence_ids = list(stored.get("evidence_ids") or [])
+        poc = stored.get("poc") or {}
+        existing_node_id = ""
+        for nid, n in self.graph.nodes.items():
+            if n.get("kind") == "finding" and str((n.get("data") or {}).get("finding_id") or "") == str(finding_store_id):
+                existing_node_id = nid
+                break
         node_id = self.graph.add_finding(
             intent_id,
-            str(item.get("title") or "Untitled finding"),
+            str(stored.get("title") or item.get("title") or "Untitled finding"),
             data={
                 **data,
                 "finding_id": finding_store_id,
-                "severity": item.get("severity") or "info",
-                "category": item.get("category") or "generic",
-                "summary": str(item.get("summary") or "")[:800],
-                "evidence": str(item.get("evidence_text") or item.get("summary") or "")[:1200],
-                "payload": str(item.get("payload") or "")[:500],
+                "severity": stored.get("severity") or item.get("severity") or "info",
+                "category": stored.get("category") or item.get("category") or "generic",
+                "canonical_category": canonical_cat,
+                "path_key": path_key,
+                "summary": str(stored.get("summary") or item.get("summary") or "")[:800],
+                "evidence": str(stored.get("evidence") or item.get("evidence_text") or item.get("summary") or "")[:1200],
+                "payload": str(stored.get("payload") or item.get("payload") or "")[:500],
                 "evidence_ids": evidence_ids,
                 "asset_ids": asset_ids,
+                "poc": copy.deepcopy(poc),
+                "has_poc": bool(poc.get("ready")),
             },
             verified=verified,
             poe=poe,
@@ -332,20 +596,46 @@ class Worker:
         )
         self.findings_store.set_exploration_node(finding_store_id, node_id)
         self._anchor_node(node_id, asset_ids, kind="evidence")
+        if existing_node_id or finding_store_id in existing_ids:
+            # Same root cause/endpoint already reported: evidence was merged into
+            # the existing finding, so no duplicate graph finding node was created.
+            self.activity(
+                intent_id,
+                "finding_duplicate",
+                target=str(item.get("url") or item.get("target") or ""),
+                payload=str(item.get("payload") or "")[:200],
+                status="merged",
+                summary=f"merged duplicate into {finding_store_id}: {stored.get('title')}",
+            )
+            return {
+                "finding_id": finding_store_id,
+                "node_id": existing_node_id or node_id,
+                "verified": verified,
+                "poe": poe,
+                "evidence_ids": evidence_ids,
+                "poc_ready": bool(poc.get("ready")),
+                "title": stored.get("title"),
+                "duplicate": True,
+            }
         self.activity(
             intent_id,
             "finding",
             target=str(item.get("url") or item.get("target") or ""),
             payload=str(item.get("payload") or "")[:200],
             status="verified" if verified else "candidate",
-            summary=f"{finding_store_id}: {item.get('title')} [{item.get('severity', 'info')}] verified={verified} evidence={len(evidence_ids)}",
+            summary=(
+                f"{finding_store_id}: {stored.get('title')} [{stored.get('severity', 'info')}] "
+                f"verified={verified} evidence={len(evidence_ids)} poc={'yes' if poc.get('ready') else 'no'}"
+            ),
         )
         return {
             "finding_id": finding_store_id,
             "node_id": node_id,
             "verified": verified,
+            "poe": poe,
             "evidence_ids": evidence_ids,
-            "title": item.get("title"),
+            "poc_ready": bool(poc.get("ready")),
+            "title": stored.get("title") or item.get("title"),
         }
 
     # ------------------------------------------------------------------
@@ -382,7 +672,9 @@ class Worker:
                     pre_meta["param"] = str(param_name)
                     pre_meta["param_location"] = data.get("location") or spec.get("location") or "query"
                 for aid in pre_asset_ids:
-                    self.asset_graph.anchor(intent_id, aid, self.task_id, kind="tested", meta=pre_meta)
+                    # Execution target is anchored as targeted until an active
+                    # request actually succeeds; mapping alone is not tested coverage.
+                    self.asset_graph.anchor(intent_id, aid, self.task_id, kind="targeted", meta=pre_meta)
             except Exception:
                 pre_asset_ids = []
 
@@ -476,29 +768,48 @@ class Worker:
                 elif isinstance(p, str) and p:
                     params_tested.append({"name": p, "location": "query"})
         if pre_asset_ids and self.asset_graph:
+            direction_name = str(data.get("direction") or "fuzz").lower()
+            active_responses = int(result.get("responses") or 0) > 0 or int(result.get("payloads_tested") or 0) > 0
+            if direction_name == "map":
+                anchor_kind = "mapped"
+            elif status == "completed" and active_responses:
+                anchor_kind = "tested"
+            else:
+                anchor_kind = "targeted"
             for aid in pre_asset_ids:
                 meta: Dict[str, Any] = {"worker_id": self.worker_id}
                 spec = data.get("target_spec") if isinstance(data.get("target_spec"), dict) else {}
                 param_name = data.get("param") or spec.get("param")
-                if param_name and str(data.get("direction") or "") != "map":
+                if param_name and direction_name != "map":
                     meta["param"] = str(param_name)
                     meta["param_location"] = data.get("location") or spec.get("location") or "query"
                 if params_tested:
                     meta["params_tested"] = params_tested
-                self.asset_graph.anchor(intent_id, aid, self.task_id, kind="tested", meta=meta)
+                for key in ("headers_tested", "cookies_tested", "auth_identities"):
+                    if isinstance(result.get(key), list) and result.get(key):
+                        meta[key] = copy.deepcopy(result.get(key))
+                self.asset_graph.anchor(intent_id, aid, self.task_id, kind=anchor_kind, meta=meta)
 
         status = str(result.get("status") or "completed")
         if status not in ("completed", "failed", "cancelled"):
             status = "completed"
-        for fitem in result.get("findings") or []:
-            if isinstance(fitem, dict) and fitem.get("verified") and not fitem.get("traffic") and not fitem.get("request"):
-                # No bound evidence -> cannot count as verified.
-                pass
-        final_summary = str(result.get("summary") or f"executed {len(fact_ids)} fact(s), {len(finding_ids)} finding(s)")[:1000]
+        # Passive response analysis runs on every observed response; write its
+        # fact and queue planner follow-ups before the intent completes.
+        try:
+            passive_fact_ids = self._write_passive_discoveries(intent_id)
+        except Exception:
+            passive_fact_ids = []
+        for pf in passive_fact_ids:
+            if pf and pf not in fact_ids:
+                fact_ids.append(pf)
+        accepted = [x for x in finding_ids if isinstance(x, dict) and x.get("finding_id")]
+        lead_claims = [x for x in finding_ids if isinstance(x, dict) and x.get("lead_id")]
+        final_summary = str(result.get("summary") or f"executed {len(fact_ids)} fact(s), {len(accepted)} finding(s)")[:1000]
         result_stats = {
             "facts": len(fact_ids),
             "fact_ids": fact_ids,
-            "findings": len(finding_ids),
+            "findings": len(accepted),
+            "leads": len(lead_claims),
             "findings_detail": finding_ids,
             "assets": len(pre_asset_ids),
             "payloads_tested": int(result.get("payloads_tested") or 0),
@@ -508,8 +819,20 @@ class Worker:
             "baseline_like_responses": int(result.get("baseline_like_responses") or 0),
             "hits_sent_to_brain": int(result.get("hits_sent_to_brain") or 0),
             "ffuf_seconds": result.get("ffuf_seconds") or 0.0,
+            "workflow_seconds": result.get("workflow_seconds") or 0.0,
             "brain_seconds": result.get("brain_seconds") or 0.0,
             "duration_seconds": result.get("duration_seconds") or 0.0,
+            "workflow_steps": result.get("workflow_steps") or [],
+            "workflow_final": result.get("workflow_final") or {},
+            "ledger_telemetry": result.get("ledger_telemetry") or {},
+            "cost_telemetry": {
+                "duration_seconds": float(result.get("duration_seconds") or 0.0),
+                "brain_seconds": float(result.get("brain_seconds") or 0.0),
+                "workflow_seconds": float(result.get("workflow_seconds") or 0.0),
+                "payloads_tested": int(result.get("payloads_tested") or 0),
+                "responses": int(result.get("responses") or 0),
+                "signals": int(result.get("signals") or 0),
+            },
         }
         self.graph.complete_intent(intent_id, status=status, summary=final_summary, result=result_stats, source="worker")
         self.activity(
@@ -517,7 +840,7 @@ class Worker:
             "complete",
             status=status,
             summary=final_summary[:300],
-            extra={"facts": len(fact_ids), "findings": len(finding_ids)},
+            extra={"facts": len(fact_ids), "findings": len(accepted), "leads": len(lead_claims)},
         )
         return {
             "intent_id": intent_id,
@@ -525,6 +848,7 @@ class Worker:
             "status": status,
             "summary": final_summary,
             "facts": fact_ids,
-            "findings": finding_ids,
+            "findings": [x for x in finding_ids if isinstance(x, dict) and x.get("finding_id")],
+            "leads": [x for x in finding_ids if isinstance(x, dict) and x.get("lead_id")],
             "assets": pre_asset_ids,
         }
