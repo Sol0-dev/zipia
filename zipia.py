@@ -9870,48 +9870,11 @@ Tips: run `zipia fuzz --help` for the short option list, `zipia doctor` to check
 and read runs/<timestamp>/report.md when done.
 """
 
-TOP_HELP = """usage: zipia <command> [options]   (or: zipia -u <url-with-FUZZ> [options])
-
-Zipia - smart fuzzing agent (ffuf + AI brain). Give it one URL with FUZZ;
-it maps, tests, verifies and writes a report automatically.
-
-Start here:
-  zipia -u 'http://target/search?q=FUZZ'
-  zipia -u 'http://target/search?q=FUZZ' --try-harder
-  zipia fuzz -u 'http://target/FUZZ' --register --authz
-  zipia task -u 'http://target/' --goal "Find and prove the vulnerability with verified evidence"
-
-Commands & examples:
-  zipia doctor                                      check installation and dependencies
-  zipia models                                      list models and free options
-  zipia -u 'http://target/search?q=FUZZ'            map, fuzz, verify and report
-  zipia auth -u http://target --user a --password p test login and registration
-  zipia task -u http://target/ --goal "Prove it"    planner + workers prove a --goal
-  zipia retest --run-dir runs/task_<ts>             re-test saved findings
-
-Good to know:
-  - One URL with FUZZ is enough; mapping, discovery and reports are automatic.
-  - Live graph auto-starts on a free localhost port (no setup): :: Graph : live at http://127.0.0.1:<port>/graph.html
-  - Reports: runs/<timestamp>/report.md · More help: zipia fuzz --help | zipia task --help | zipia doctor
-
-Options:
-  -h, --help     show this help
-  --version      show version
-"""
-
 BEGINNER_EPILOG = """Start here:
   zipia -u 'http://target/search?q=FUZZ'
   zipia -u 'http://target/search?q=FUZZ' --try-harder
   zipia fuzz -u 'http://target/FUZZ' --register --authz
   zipia task -u 'http://target/' --goal "Find and prove the vulnerability with verified evidence"
-
-Commands & examples:
-  zipia doctor                                      check installation and dependencies
-  zipia models                                      list models and free options
-  zipia -u 'http://target/search?q=FUZZ'            map, fuzz, verify and report
-  zipia auth -u http://target --user a --password p test login and registration
-  zipia task -u http://target/ --goal "Prove it"    planner + workers prove a --goal
-  zipia retest --run-dir runs/task_<ts>             re-test saved findings
 
 Good to know:
   - One URL with FUZZ is enough; mapping, discovery and reports are automatic.
@@ -10212,9 +10175,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     if raw_args and raw_args[0] in ("examples", "help-examples"):
         print(EXAMPLES_TEXT)
         return 0
-    if not raw_args or raw_args[0] in ("-h", "--help", "--h"):
-        print(TOP_HELP)
-        return 0 if raw_args else 1
     # Beginner-friendly shorthand: `zipia -u URL` or `zipia https://site/FUZZ`
     subcommands = {"fuzz", "auth", "task", "retest", "doctor", "models"}
     if (
@@ -10224,7 +10184,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ):
         # Allow global verbosity flags before the subcommand (`zipia -v auth ...`).
         raw_args = [raw_args[1], raw_args[0]] + raw_args[2:]
-    if raw_args and raw_args[0] not in subcommands and raw_args[0] not in ("-h", "--help", "--version"):
+    if raw_args and raw_args[0] not in subcommands and raw_args[0] not in ("-h", "--help", "--h", "--version"):
         if raw_args[0].startswith(("http://", "https://")) or "FUZZ" in raw_args[0]:
             raw_args = ["fuzz", "-u", raw_args[0]] + raw_args[1:]
         else:
@@ -10241,14 +10201,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--version", action="version", version=f"zipia {TOOL_VERSION}")
-    sub = ap.add_subparsers(dest="command", metavar="COMMAND")
+    sub = ap.add_subparsers(dest="command")
 
-    sub.add_parser("doctor", help=argparse.SUPPRESS)
-    sub.add_parser("models", help=argparse.SUPPRESS)
+    sub.add_parser("doctor", help="check installation and dependencies")
+    sub.add_parser("models", help="list models and free options")
 
     fuzz_p = sub.add_parser(
         "fuzz",
-        help=argparse.SUPPRESS,
+        help="map, fuzz, verify and report",
         usage="zipia fuzz -u <target-with-FUZZ> [options]",
     )
     add_scan_options(fuzz_p)
@@ -10259,7 +10219,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     auth_p = sub.add_parser(
         "auth",
-        help=argparse.SUPPRESS,
+        help="test login and registration",
         usage="zipia auth -u <url> [options]",
     )
     auth_p.add_argument("-u", "--url", required=True, help="target URL or base URL")
@@ -10291,7 +10251,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     task_p = sub.add_parser(
         "task",
-        help=argparse.SUPPRESS,
+        help="planner + workers prove a --goal",
         usage="zipia task -u <target-url> --goal '<goal>' [options]",
         description="Planner dispatches intents; workers run Zipia and write back facts, findings and graphs.",
     )
@@ -10320,7 +10280,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     retest_p = sub.add_parser(
         "retest",
-        help=argparse.SUPPRESS,
+        help="re-test saved findings",
         usage="zipia retest --run-dir <task-run-dir> [options]",
     )
     retest_p.add_argument("--run-dir", required=True, help="task run directory containing findings/findings_workflow.json")
