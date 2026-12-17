@@ -4205,16 +4205,18 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "boundary values and authz hypotheses; confirm suspected findings with independent payloads and chain follow-ups."
         )
     exclusive_prompt_extra = ((args.prompt_extra or "") + hard_rule).strip()
-    task_goal_from_ref = resolve_task_goal(getattr(args, "task", None))
-    user_prompt = str(
-        getattr(args, "goal", None) or task_goal_from_ref or getattr(args, "user_prompt", None) or ""
-    ).strip()[:1200]
+    target_hint = str(getattr(args, "url", "") or "")
+    user_prompt = resolve_goal_with_default(
+        getattr(args, "goal", None),
+        target_hint,
+        "Find and verify security vulnerabilities",
+    )
     args.user_prompt = user_prompt
-    task_link = connect_task_link(
-        getattr(args, "task", None),
+    default_task_link = connect_default_task(
+        "fuzz",
         user_prompt,
-        command="fuzz",
         run_dir=getattr(args, "output", "") or "",
+        target=target_hint,
     )
     if user_prompt:
         exclusive_prompt_extra = (
@@ -4835,7 +4837,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "model": args.model,
             "goal": user_prompt,
             "user_prompt": user_prompt,
-            "task_link": task_link,
+            "default_task": default_task_link,
             "endpoint_map": {
                 "status": endpoint_map.get("status"),
                 "summary": endpoint_map.get("summary") or {},
@@ -5699,7 +5701,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
         "method": tmpl.method,
         "goal": user_prompt,
         "user_prompt": user_prompt,
-        "task_link": task_link,
+        "default_task": default_task_link,
         "fuzz_locations": context["fuzz_locations"],
         "finished_utc": finished,
         "authorized_use_only": True,
@@ -7664,11 +7666,7 @@ def add_scan_options(ap: argparse.ArgumentParser, *, require_goal: bool = False)
     g.add_argument("--free", "--free-model", dest="free", action="store_true", help="auto-pick a free model")
     g.add_argument(
         "--goal", dest="goal", default=None, required=require_goal,
-        help="goal / AI instruction (focus or avoid; connects with task goal)",
-    )
-    g.add_argument(
-        "--task", dest="task", default=None,
-        help="task id or task run folder to connect this run with",
+        help="goal / AI instruction (focus or avoid; saved to default task)",
     )
     g.add_argument("--try-harder", "--hard", dest="try_harder", action="store_true", help="deeper run")
     g.add_argument("--dry-run", action="store_true", help="preview plan without sending requests")
@@ -9202,88 +9200,90 @@ def _company_dir_default(company: str) -> str:
     return os.path.join(os.getcwd(), "runs", "_companies", safe)
 
 
-def _task_dir_from_ref(task_ref: Any) -> str:
-    ref = str(task_ref or "").strip()
-    if not ref:
-        return ""
-    candidates: List[str] = [ref]
-    if not os.path.isabs(ref):
-        candidates.append(os.path.join(os.getcwd(), ref))
-        candidates.append(os.path.join(os.getcwd(), "runs", ref))
-    for candidate in candidates:
-        if not candidate or not os.path.isdir(candidate):
-            continue
-        candidate = os.path.abspath(candidate)
-        if any(
-            os.path.exists(os.path.join(candidate, marker))
-            for marker in ("report.json", "exploration_graph.json", "findings", "agent")
-        ):
-            return candidate
-    runs_dir = os.path.join(os.getcwd(), "runs")
-    if os.path.isdir(runs_dir):
-        for name in sorted(os.listdir(runs_dir), reverse=True):
-            if ref in name:
-                candidate = os.path.abspath(os.path.join(runs_dir, name))
-                if os.path.isdir(candidate):
-                    return candidate
-    return ""
+# Shared default task state: every command connects automatically (no --task flag).
+DEFAULT_TASK_ID = "default"
 
 
-def resolve_task_goal(task_ref: Any) -> str:
-    """Read the goal from an existing task run folder/name, if connected."""
-    task_dir = _task_dir_from_ref(task_ref)
-    if not task_dir:
-        return ""
-    report_path = os.path.join(task_dir, "report.json")
-    if os.path.exists(report_path):
-        try:
-            report = json.load(open(report_path, "r", encoding="utf-8"))
-            if isinstance(report, dict):
-                goal = str(report.get("goal") or report.get("user_prompt") or "").strip()
-                if goal:
-                    return goal
-        except Exception:
-            pass
-    graph_path = os.path.join(task_dir, "exploration_graph.json")
-    if os.path.exists(graph_path):
-        try:
-            graph = json.load(open(graph_path, "r", encoding="utf-8"))
-            nodes = graph.get("nodes") if isinstance(graph, dict) else {}
-            values = nodes.values() if isinstance(nodes, dict) else nodes if isinstance(nodes, list) else []
-            for node in values:
-                if isinstance(node, dict) and node.get("kind") == "goal" and node.get("label"):
-                    return str(node.get("label"))
-        except Exception:
-            pass
-    return ""
+def _default_task_dir() -> str:
+    return os.path.join(os.getcwd(), "runs", "default_task")
 
 
-def connect_task_link(task_ref: Any, goal: str, command: str, run_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Connect this command run with a task id/folder and record a link artifact."""
-    ref = str(task_ref or "").strip()
-    if not ref:
-        return None
+def load_default_task() -> Dict[str, Any]:
+    task_path = os.path.join(_default_task_dir(), "task.json")
+    if not os.path.exists(task_path):
+        return {"task_id": DEFAULT_TASK_ID, "goal": "", "links": []}
+    try:
+        data = json.load(open(task_path, "r", encoding="utf-8"))
+        if isinstance(data, dict):
+            data.setdefault("task_id", DEFAULT_TASK_ID)
+            data.setdefault("goal", "")
+            data.setdefault("links", [])
+            return data
+    except Exception:
+        pass
+    return {"task_id": DEFAULT_TASK_ID, "goal": "", "links": []}
+
+
+def resolve_goal_with_default(goal: Any, target: str, fallback_prefix: str) -> str:
+    """Use explicit --goal, else the default task goal, else derive a safe target goal."""
+    explicit = str(goal or "").strip()
+    default_goal = str(load_default_task().get("goal") or "").strip()
+    chosen = explicit or default_goal
+    if not chosen:
+        host = urlparse(str(target or "")).netloc or str(target or "").strip() or "target"
+        chosen = f"{fallback_prefix} on {host}"
+    return chosen[:1200]
+
+
+def connect_default_task(
+    command: str,
+    goal: str,
+    *,
+    run_dir: str = "",
+    target: str = "",
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Connect this command run to the shared default task and persist its goal/link."""
+    task_dir = _default_task_dir()
+    os.makedirs(task_dir, mode=0o700, exist_ok=True)
     now = dt.datetime.now(dt.timezone.utc).isoformat()
+    task = load_default_task()
+    goal_text = str(goal or "").strip()[:1200]
+    if goal_text:
+        task["goal"] = goal_text
     link: Dict[str, Any] = {
-        "task": ref,
+        "task_id": DEFAULT_TASK_ID,
+        "task_dir": task_dir,
         "command": command,
-        "goal": str(goal or "").strip(),
+        "goal": str(task.get("goal") or goal_text),
+        "target": str(target or ""),
         "connected_at": now,
     }
     if run_dir:
         link["run_dir"] = os.path.abspath(run_dir)
-    task_dir = _task_dir_from_ref(ref)
-    if task_dir:
-        link["task_dir"] = task_dir
-        if not link["goal"]:
-            link["goal"] = resolve_task_goal(ref)
+    if extra:
+        link.update(extra)
+    links = list(task.get("links") or [])
+    links.append(link)
+    task["links"] = links[-100:]
+    task["updated_at"] = now
+    task_path = os.path.join(task_dir, "task.json")
+    tmp = f"{task_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(task, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, task_path)
+    except OSError:
         try:
-            agent_dir = os.path.join(task_dir, "agent")
-            os.makedirs(agent_dir, mode=0o700, exist_ok=True)
-            with open(os.path.join(agent_dir, "links.jsonl"), "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(link, ensure_ascii=False) + "\n")
+            if os.path.exists(tmp):
+                os.unlink(tmp)
         except OSError:
             pass
+    try:
+        with open(os.path.join(task_dir, "links.jsonl"), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(link, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
     return link
 
 
@@ -9322,15 +9322,19 @@ def run_task_command(args: argparse.Namespace) -> int:
         return 2
     company = str(getattr(args, "company", "") or _derive_company_name(tmpl.url))
     company_dir = str(getattr(args, "company_dir", "") or _company_dir_default(company))
-    task_ref = str(getattr(args, "task", None) or "").strip()
-    if task_ref:
-        connect_task_link(task_ref, str(args.goal), command="task", run_dir=args.output)
+    task_goal = resolve_goal_with_default(args.goal, tmpl.url, "Find and prove security vulnerabilities")
+    default_task_link = connect_default_task(
+        "task",
+        task_goal,
+        run_dir=args.output,
+        target=tmpl.url,
+    )
     engine = ZipiaTaskEngine(args, tmpl, primary, secondary, base_cookie, brain, args.output)
     config = TaskConfig(
-        goal=str(args.goal),
+        goal=str(task_goal),
         target_url=tmpl.url,
         work_dir=args.output,
-        task_id=str(task_ref or getattr(args, "task_id", "") or ""),
+        task_id=str(getattr(args, "task_id", "") or ""),
         company=company,
         company_dir=company_dir,
         max_workers=max(1, int(args.workers or 1)),
@@ -9348,6 +9352,7 @@ def run_task_command(args: argparse.Namespace) -> int:
         user_instructions=str(getattr(args, "user_prompt", None) or getattr(args, "prompt_extra", None) or "")[:1200],
         task_context=str(getattr(args, "context", None) or "")[:4000],
         tool_version=TOOL_VERSION,
+        extra_report={"default_task": default_task_link},
         auth_public={
             "primary": primary.public(),
             "secondary": secondary.public() if secondary else None,
@@ -9399,13 +9404,7 @@ def run_task_command(args: argparse.Namespace) -> int:
 
 def run_retest_command(args: argparse.Namespace) -> int:
     """CLI entrypoint for `zipia retest`: re-run earlier findings later."""
-    run_ref = getattr(args, "run_dir", None) or getattr(args, "task", None)
-    if not run_ref:
-        print("[!] provide --run-dir <task-run-dir> or --task <task-id|task-run-dir>", file=sys.stderr)
-        return 2
-    task_ref = getattr(args, "task", None)
-    resolved_task_dir = _task_dir_from_ref(task_ref) if task_ref else ""
-    run_dir = os.path.abspath(resolved_task_dir or str(run_ref))
+    run_dir = os.path.abspath(args.run_dir)
     store = FindingsStore(run_dir)
     if not store.list_findings():
         print(f"[!] no findings found in {run_dir}", file=sys.stderr)
@@ -9424,29 +9423,25 @@ def run_retest_command(args: argparse.Namespace) -> int:
         delay=max(0.0, float(args.delay or 0.0)),
     )
     summary = retester.retest_all(verified_only=not bool(args.all_findings))
-    task_goal = resolve_task_goal(task_ref) if task_ref else ""
-    goal = str(
-        getattr(args, "goal", None)
-        or task_goal
-        or ((base_report or {}).get("goal") if isinstance(base_report, dict) else "")
-        or ""
-    ).strip()
-    task_link = connect_task_link(
-        task_ref,
+    report_goal = (base_report or {}).get("goal") if isinstance(base_report, dict) else ""
+    goal = str(getattr(args, "goal", None) or report_goal or load_default_task().get("goal") or "").strip()
+    if not goal:
+        goal = f"Re-test saved findings in {run_dir}"
+    goal = goal[:1200]
+    default_task_link = connect_default_task(
+        "retest",
         goal,
-        command="retest",
         run_dir=run_dir,
+        target=str((base_report or {}).get("target") or "") if isinstance(base_report, dict) else "",
     )
     if base_report is not None:
         base_report["retest"] = summary
-        if goal:
-            base_report["goal"] = goal
-        if task_link:
-            base_report["task_link"] = task_link
+        base_report["goal"] = goal
+        base_report["default_task"] = default_task_link
         store.write_exports(base_report=base_report)
     else:
         store.write_exports(
-            extra={"retest": summary, "target": "", "goal": goal, "task_link": task_link}
+            extra={"retest": summary, "target": "", "goal": goal, "default_task": default_task_link}
         )
     if not args.silent:
         print(
@@ -9997,9 +9992,9 @@ EXAMPLES_TEXT = """zipia examples - copy/paste friendly
 
 6) Planner/worker goal mode + connect commands to goal/task
   zipia task -u 'http://target/' --goal "Test /api/items URL parameter id and header X-Debug"
-  zipia fuzz -u 'http://target/search?q=FUZZ' --goal "focus on IDOR" --task runs/task_demo
-  zipia auth -u 'http://target' --user alice --password pass --goal "verify login" --task runs/task_demo
-  zipia retest --task runs/task_demo --goal "Verify findings"
+  zipia fuzz -u 'http://target/search?q=FUZZ' --goal "focus on IDOR"
+  zipia auth -u 'http://target' --user alice --password pass --goal "verify login"
+  zipia retest --run-dir runs/task_demo --goal "Verify findings"
 
 Tips: run `zipia fuzz --help` for the short option list, `zipia doctor` to check setup,
 and read runs/<timestamp>/report.md when done.
@@ -10031,8 +10026,7 @@ Key options:
   -u, --url URL          Target URL containing FUZZ
   -X, --method METHOD    HTTP method (default GET)
   -d, --data DATA / -H, --header H   Body / extra header (repeatable)
-  --goal "..."           Goal / AI instruction (focus or avoid; connects with task goal)
-  --task NAME|DIR        Connect this run to a task id or task run folder
+  --goal "..."           Goal / AI instruction (focus or avoid; saved to default task)
   --try-harder           Deeper run (more rounds/payloads)
   --dry-run              Preview plan without sending requests
   --register             Auto-create test account(s)
@@ -10044,7 +10038,7 @@ Key options:
 
 Good to know:
   - Mapping (URLs, endpoints, URL parameters, parameters, custom headers) runs first automatically.
-  - --goal is shared with `zipia task`; --task connects to a task goal/run folder.
+  - Auto-connects to the default task (runs/default_task) with its goal.
   - Live graph auto-starts on a free port (no setup): :: Graph : live at http://127.0.0.1:<port>/graph.html
   - Reports: report.md/json/html/pdf + graph.html/json
 """
@@ -10058,12 +10052,11 @@ Start here:
   zipia auth -u http://target.local --register --show-credentials
   zipia auth -u http://target.local --cookie 'session=abc'
   zipia auth -u http://target.local --bearer @token.txt
-  zipia auth -u http://target.local --goal "verify login" --task runs/task_demo
+  zipia auth -u http://target.local --goal "verify login"
 
 Key options:
   -u, --url URL          Target URL or base URL
-  --goal "..."           Goal / instruction for this auth check
-  --task NAME|DIR        Connect auth check to a task id or task run folder
+  --goal "..."           Goal / instruction for auth (saved to default task)
   --user/--password      Existing account
   --register             Auto-register an account
   --cookie/--bearer      Raw credential (@file, env:VAR, $VAR)
@@ -10075,7 +10068,7 @@ Key options:
 
 Good to know:
   - Secrets are redacted unless --show-credentials is set.
-  - --goal/--task connect auth results with the task goal and run folder.
+  - Auth auto-connects to the default task (runs/default_task) with its goal.
 """
 
 TASK_HELP = """ZIPIA TASK - planner + workers prove a goal
@@ -10095,8 +10088,7 @@ Goal examples (endpoints, parameters, headers, users):
 
 Key options:
   -u, --url URL          Target URL (with or without FUZZ)
-  --goal "..."           What to prove; may name endpoints/params/URL params/headers/users
-  --task NAME|DIR        Connect this task/link with another task run folder or id
+  --goal "..."           What to prove; may name endpoints/params/URL params/headers/users (saved to default task)
   --workers N            Concurrent workers (default 3)
   --task-timeout SEC     Wall-clock timeout (default 300)
   --no-retest            Skip retester pass
@@ -10108,33 +10100,31 @@ Key options:
 Good to know:
   - Planner wakes on graph changes; workers claim one intent each and write results back.
   - Findings bind request/response evidence and retest later; reports + graphs are saved.
-  - Fuzz/auth/retest accept --goal and --task to connect with this task goal/run.
+  - Fuzz/auth/retest auto-connect to the default task with its goal.
   - Retest later: zipia retest --run-dir <run>
 """
 
 RETEST_HELP = """ZIPIA RETEST - re-run saved findings later
 
 Usage:
-  zipia retest --run-dir <task-run-dir> [options]
-  zipia retest --task <task-id|task-run-dir> [--goal "..."] [options]
+  zipia retest --run-dir <task-run-dir> [--goal "..."] [options]
 
 Examples:
   zipia retest --run-dir runs/task_20261216_120000
-  zipia retest --task runs/task_demo --goal "Verify the SQLi finding" --json
+  zipia retest --run-dir runs/task_demo --goal "Verify the SQLi finding" --json
 
 Classifies each finding as: Still reproducible / Fixed / Cannot confirm.
 
 Options:
   --run-dir DIR          Task run folder (contains findings/findings_workflow.json)
-  --task NAME|DIR        Connect retest to a task id or task run folder
-  --goal "..."           Goal to attach/update for this retest
+  --goal "..."           Goal to attach/update for retest (saved to default task)
   --insecure             Disable TLS verification
   --json                 Print results as JSON
   -q, --silent / -v      Quiet / verbose output
 
 Good to know:
   - Updates report.json / report.md and findings history in place.
-  - --goal/--task connect retest results with the task goal and run folder.
+  - Retest auto-connects to the default task (runs/default_task) with its goal.
 """
 
 DOCTOR_HELP = """ZIPIA DOCTOR - check installation and dependencies
@@ -10376,7 +10366,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     auth_p.add_argument("--model", default=os.environ.get("ZIPIA_MODEL", DEFAULT_MODEL), help="model name or alias (free, opencode, opencode-go)")
     auth_p.add_argument("--free", "--free-model", dest="free", action="store_true", help="auto-pick a free model")
     auth_p.add_argument("--goal", default=None, help="goal / instruction for this auth check")
-    auth_p.add_argument("--task", default=None, help="task id or task run folder to connect this auth check with")
     auth_p.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
     auth_p.add_argument("-q", "--silent", action="store_true")
     auth_p.add_argument("-v", "--verbose", action="store_true")
@@ -10431,8 +10420,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="re-test saved findings",
         usage="zipia retest --run-dir <task-run-dir> [options]",
     )
-    retest_p.add_argument("--run-dir", required=False, default=None, help="task run directory containing findings/findings_workflow.json")
-    retest_p.add_argument("--task", default=None, help="task id or task run folder to connect retest with (used when --run-dir is omitted)")
+    retest_p.add_argument("--run-dir", required=True, help="task run directory containing findings/findings_workflow.json")
     retest_p.add_argument("--goal", default=None, help="goal to attach/update for this retest run")
     retest_p.add_argument("--insecure", action="store_true", help="disable TLS verification")
     retest_p.add_argument("--json", action="store_true", help="print results as JSON")
@@ -10566,16 +10554,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             sys.stderr = open(os.devnull, "w")
         try:
             tmpl, _ = build_template(args, require_keyword=False)
-            auth_goal = str(
-                getattr(args, "goal", None)
-                or resolve_task_goal(getattr(args, "task", None))
-                or ""
-            ).strip()[:1200]
-            auth_task_link = connect_task_link(
-                getattr(args, "task", None),
+            auth_goal = resolve_goal_with_default(
+                getattr(args, "goal", None),
+                getattr(args, "url", "") or "",
+                "Verify authentication and registration",
+            )
+            auth_default_task = connect_default_task(
+                "auth",
                 auth_goal,
-                command="auth",
-                run_dir=None,
+                target=str(getattr(args, "url", "") or ""),
             )
             brain = Brain(
                 model=args.model,
@@ -10605,7 +10592,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 json.dumps(
                     {
                         "goal": auth_goal,
-                        "task_link": auth_task_link,
+                        "default_task": auth_default_task,
                         "primary": primary.public(),
                         "primary_notes": primary.notes,
                         "secondary": secondary.public() if secondary else None,

@@ -96,23 +96,26 @@ To test login/registration only:
 zipia auth -u http://target.local --user alice --password pass
 zipia auth -u http://target.local --register --show-credentials
 
-# Connect auth with a task goal/folder
+# Connect auth with the shared goal
 zipia auth -u http://target.local --user alice --password pass \
-  --goal "Verify login works" --task runs/task_<timestamp>
+  --goal "Verify login works"
 ```
 
-## Goal and task connection
+## Goal & default task connection
 
-`--goal` is shared across `fuzz`, `auth`, `task`, and `retest`:
+Every command auto-connects to the shared default task (`runs/default_task`) and has a goal:
+
+- Pass `--goal "..."` explicitly, or inherit the previous default-task goal.
+- If no goal exists yet, Zipia derives a safe goal from the target.
+- `fuzz`, `auth`, `task`, and `retest` all update the default task goal/links automatically — no extra flag needed.
 
 ```bash
-# Fuzz with an AI instruction/goal and connect to an existing task run folder
+# Fuzz with an AI instruction/goal
 zipia fuzz -u 'http://target/search?q=FUZZ' \
-  --goal "focus on IDOR; avoid admin writes" \
-  --task runs/task_<timestamp>
+  --goal "focus on IDOR; avoid admin writes"
 
-# Retest findings using task folder/id and attach a goal
-zipia retest --task runs/task_<timestamp> --goal "Verify findings"
+# Retest findings and attach a goal
+zipia retest --run-dir runs/task_<timestamp> --goal "Verify findings"
 ```
 
 ## Models
@@ -148,7 +151,7 @@ zipia task -u 'http://target.local/' \
 
 ```bash
 zipia retest --run-dir runs/task_<timestamp>
-zipia retest --task runs/task_<timestamp> --goal "Verify the finding"
+zipia retest --run-dir runs/task_<timestamp> --goal "Verify the finding"
 ```
 
 ## Main options
@@ -160,8 +163,7 @@ Core options only; everything else is automatic with sensible defaults.
 -X, --method METHOD    HTTP method (default GET)
 -d, --data DATA        Request body containing FUZZ
 -H, --header HEADER    Extra request header (repeatable)
---goal "..."           Goal / AI instruction (focus or avoid; connects with task)
---task NAME|DIR        Connect run with a task id or task run folder
+--goal "..."           Goal / AI instruction (focus or avoid; auto-saved to default task)
 --try-harder           Deeper run
 --dry-run              Preview plan without sending requests
 --register             Auto-create test account(s)
