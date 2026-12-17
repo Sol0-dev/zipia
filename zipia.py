@@ -7593,42 +7593,45 @@ class _StoreAuthAlias(argparse.Action):
 
 def add_auth_options(ap: argparse.ArgumentParser) -> None:
     g = ap.add_argument_group("authentication / authorization")
-    g.add_argument("--user", "--username", "--login-user", dest="user", help="primary account username/email for auto login")
+    g.add_argument("--user", "--username", "--login-user", dest="user", help="primary account username/email")
     g.add_argument("--password", "--pass", "--login-pass", dest="password", help="primary account password")
-    g.add_argument("--login-url", help="explicit login page/API URL (auto-discovered if omitted)")
-    g.add_argument("--user2", "--second-user", dest="user2", help="secondary account username for authz differential testing")
+    g.add_argument("--user2", "--second-user", dest="user2", help="secondary account username for authz")
     g.add_argument("--password2", "--pass2", "--second-pass", dest="password2", help="secondary account password")
-    g.add_argument("--login-url2", help="secondary login URL (defaults to --login-url/auto)")
-    g.add_argument("--register", action="store_true", help="auto-register an account if no credentials/session supplied")
-    g.add_argument("--register-url", help="explicit registration URL")
+    g.add_argument("--register", action="store_true", help="auto-register an account")
     g.add_argument(
         "--cookie", "-b", "--user1-cookie", "--cookie1",
         dest="cookie", action=_StoreAuthAlias, extra_dest="user1_cookie",
-        help="raw Cookie header value for primary/user1 identity (literal, @file, env:VAR or $VAR)",
+        help="raw Cookie header value (literal, @file, env:VAR or $VAR)",
     )
     g.add_argument(
         "--bearer", "--user1-bearer", "--bearer1",
         dest="bearer", action=_StoreAuthAlias, extra_dest="user1_bearer",
-        help="Bearer token for primary/user1 identity (literal, @file, env:VAR or $VAR)",
+        help="Bearer token (literal, @file, env:VAR or $VAR)",
     )
     g.add_argument(
         "--user2-bearer", "--bearer2",
         dest="user2_bearer", action=_StoreAuthAlias, extra_dest="bearer2",
-        help="Bearer token for secondary/user2 identity (literal, @file, env:VAR or $VAR); no login needed",
+        help="secondary Bearer token (literal, @file, env:VAR or $VAR)",
     )
     g.add_argument(
         "--user2-cookie", "--cookie2",
         dest="user2_cookie", action=_StoreAuthAlias, extra_dest="cookie2",
-        help="raw Cookie header value for secondary/user2 identity (literal, @file, env:VAR or $VAR); no login needed",
+        help="secondary raw Cookie header value",
     )
-    g.add_argument("--api-key", help="API key (X-API-Key, or 'Header-Name: value')")
-    g.add_argument("--basic-auth", help="HTTP Basic auth credentials user:pass for primary identity")
-    g.add_argument("--authz", action="store_true", help="run differential authorization testing (IDOR/BOLA/BAC)")
-    g.add_argument("--authz-only", action="store_true", help="skip fuzz rounds and run only authorization differential testing (requires two distinct verified identities)")
-    g.add_argument("--authz-count", type=int, default=12, help="AI authz payloads (default: 12)")
-    g.add_argument("--authz-url", action="append", help="fixed resource URL for exact same-URL cross-identity BOLA/BAC check (repeatable)")
-    g.add_argument("--no-authz-followup", action="store_true", help="do not auto-execute authz follow-up payloads proposed by the model analysis (default: execute up to 5)")
+    g.add_argument("--authz", action="store_true", help="test IDOR/BOLA between two accounts")
+    g.add_argument("--authz-url", action="append", help="fixed resource URL for cross-user check (repeatable)")
     g.add_argument("--insecure", action="store_true", help="disable TLS verification")
+    # Advanced/tuning auth options were removed from the CLI; keep safe defaults.
+    ap.set_defaults(
+        login_url=None,
+        login_url2=None,
+        register_url=None,
+        api_key=None,
+        basic_auth=None,
+        authz_only=False,
+        authz_count=12,
+        no_authz_followup=False,
+    )
 
 
 def add_scan_options(ap: argparse.ArgumentParser) -> None:
@@ -7636,152 +7639,86 @@ def add_scan_options(ap: argparse.ArgumentParser) -> None:
     g.add_argument("-u", "--url", help="target URL containing FUZZ")
     g.add_argument("-X", "--method", help="HTTP method (default GET)")
     g.add_argument("-d", "--data", help="request body containing FUZZ")
-    g.add_argument("-H", "--header", action="append", help="request header (repeatable), value may contain FUZZ")
-    g.add_argument("--request", help="raw HTTP request file")
-    g.add_argument("--request-proto", default="https", help="scheme for --request (default https)")
+    g.add_argument("-H", "--header", action="append", help="request header (repeatable)")
 
-    g = ap.add_argument_group("endpoint & parameter mapping (runs before fuzzing, ON by default)")
-    g.add_argument(
-        "--no-map", dest="no_map", action="store_true",
-        help="skip automatic endpoint/parameter mapping and fuzz only the seed FUZZ location",
-    )
-    g.add_argument("--map-depth", type=int, default=2, help="same-origin crawl depth for endpoint mapping (default: 2)")
-    g.add_argument("--map-max-pages", type=int, default=20, help="max pages fetched while mapping (default: 20)")
-    g.add_argument("--map-max-endpoints", type=int, default=25, help="max endpoints kept in the mapped surface (default: 25)")
-    g.add_argument("--map-max-targets", type=int, default=20, help="max endpoint/parameter fuzz targets to test (default: 20)")
-    g.add_argument("--map-max-params", type=int, default=8, help="max testable parameters per mapped endpoint (default: 8)")
-    g.add_argument("--map-max-js-assets", type=int, default=8, help="max same-origin JS bundles parsed for hidden endpoints (default: 8)")
-    g.add_argument("--pairwise-max", type=int, default=6, help="bounded risk/dependency-guided pairwise parameter probes (default: 6; 0 disables)")
-    g.add_argument("--no-pairwise", action="store_true", help="disable bounded pairwise multi-parameter probing")
-
-    g = ap.add_argument_group("AI brain / ffuf")
+    g = ap.add_argument_group("AI / run")
     g.add_argument(
         "--model",
         default=os.environ.get("ZIPIA_MODEL", DEFAULT_MODEL),
-        help=f"OpenCode model provider/model#variant, or API model name. Aliases: free, opencode (OpenCode default provider), opencode-go (OpenCode Go free first). Default {DEFAULT_MODEL}; env ZIPIA_MODEL",
+        help="model name or alias (free, opencode, opencode-go)",
     )
-    g.add_argument("--free", "--free-model", dest="free", action="store_true", help="use any available free OpenCode/OpenCode Go model (auto-failover, env ZIPIA_FREE=1)")
-    g.add_argument("--api-base", help="custom OpenAI-compatible API base URL (overrides OpenCode CLI backend; env ZIPIA_API_BASE)")
-    g.add_argument("--llm-api-key", "--provider-api-key", dest="llm_api_key", help="API key for --api-base (env ZIPIA_API_KEY)")
-    g.add_argument("--api-model", help="model name for --api-base (env ZIPIA_API_MODEL)")
-    g.add_argument("--rounds", type=int, default=None, help="adaptive AI rounds (default: 2; explicit value overrides deep-mode expansion)")
-    g.add_argument("--count", type=int, default=12, help="AI payloads per round (default: 12)")
-    g.add_argument("--techniques", help="focus hint for the AI payload generator")
-    g.add_argument("--context", help="extra target context for the brain")
+    g.add_argument("--free", "--free-model", dest="free", action="store_true", help="auto-pick a free model")
     g.add_argument(
         "-prompt", "--prompt", dest="user_prompt", default=None,
-        help="custom instruction for the AI to follow or avoid, e.g. -prompt 'focus on IDOR; avoid logout/admin writes'",
+        help="custom AI instruction (e.g. focus on IDOR; avoid admin writes)",
     )
-    g.add_argument("--prompt-extra", help="extra instruction appended to payload prompts")
-    g.add_argument("--max-analyze-hits", type=int, default=12, help="max responses sent to brain per round")
-    g.add_argument("--threads", type=int, default=20, help="ffuf threads (default: 20)")
-    g.add_argument("--rate", type=int, default=0, help="ffuf rate limit requests/sec (default: 0 unlimited)")
-    g.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default: 10)")
-    g.add_argument("--brain-timeout", type=int, default=240, help="model call timeout seconds")
-    g.add_argument("--model-retries", type=int, default=3, help="retries for failed/empty/timed-out model calls (default: 3)")
-    g.add_argument("--input-provider", choices=["fast", "python"], default="fast", help="ffuf -input-cmd provider (default: fast bash builtin)")
-    g.add_argument("--output", default=None, help="output directory (default: ./runs/<timestamp>)")
-    g.add_argument(
-        "-formats", "--formats", "--report-formats", dest="report_formats", default="all",
-        help="report formats: all (default) or comma list of md,json,html,csv,txt,pdf",
-    )
-    g.add_argument("--ffuf-arg", action="append", help="extra raw ffuf argument(s), repeatable")
-    g.add_argument("--dry-run", action="store_true", help="only generate and print round-1 AI payloads")
-    g.add_argument("--try-harder", "--hard", dest="try_harder", action="store_true", help="deeper adaptive run: more rounds/payloads and harder payload chaining")
-    g.add_argument("-q", "--silent", action="store_true", help="suppress progress output (reports are still written)")
-    g.add_argument("-v", "--verbose", action="store_true")
-
-    g = ap.add_argument_group("adaptive depth & verification (automatic by default; optional tuning)")
-    g.add_argument(
-        "--reasoning-tier",
-        choices=["auto", "cheap", "deep"],
-        default="auto",
-        help="two-tier reasoning: cheap default, deep pass only on ambiguous anomalies (default: auto)",
-    )
-    g.add_argument("--escalation-model", default=None, help="optional model override for deep reasoning calls (default: same model without #low)")
-    g.add_argument("--exploration-budget", type=float, default=0.25, help="minimum share of high-novelty payloads per round (default: 0.25; 0 disables)")
-    g.add_argument("--no-novelty", action="store_true", help="disable known-corpus novelty scoring and exploration-budget swaps")
-    g.add_argument("--no-oracles", action="store_true", help="disable deterministic verification oracles (timing/DOM/second-order)")
-    g.add_argument("--race-oracle", action="store_true", help="opt-in concurrent state/race oracle on the current target request")
-    g.add_argument("--browser-oracle", action="store_true", help="opt-in headless-browser XSS confirmation (requires Playwright/Chromium)")
-    g.add_argument("--second-order-url", action="append", help="follow-up URL to re-check for stored payload markers (repeatable)")
-    g.add_argument("--second-order-marker", default="zipia-stored-canary", help="marker to look for in second-order observations")
-    g.add_argument("--second-order-delay", type=float, default=0.0, help="seconds to wait before second-order re-check (default: 0)")
-
-    g = ap.add_argument_group("wordlists (SecLists + custom)")
-    g.add_argument("-w", "--wordlist", action="append", help="custom wordlist path/glob (repeatable; FUZZ:path accepted)")
-    g.add_argument("--wordlist-limit", type=int, default=100, help="max custom wordlist entries sampled per scan (default: 100; 0=up to safety cap)")
-    g.add_argument("--seclists", action="store_true", help="use SecLists wordlists (auto-enabled when SecLists is installed)")
-    g.add_argument("--no-seclists", action="store_true", help="disable automatic SecLists wordlist sampling")
-    g.add_argument("--seclists-dir", help="path to SecLists root (auto-detected: /usr/share/seclists etc.)")
-    g.add_argument("--seclists-category", action="append", help="SecLists alias/file/dir (e.g. injection,sqli,xss,lfi,auth,api,discovery,ssrf,all)")
-    g.add_argument("--seclists-count", type=int, default=24, help="max SecLists entries sampled per scan (default: 24; 0=up to cap)")
-
-    g = ap.add_argument_group("OWASP / API Security deep scan modes")
-    g.add_argument("-owasp", "--owasp", dest="owasp_full", action="store_true", help="full OWASP Top 10 2025 deep scan (all categories)")
-    g.add_argument("-apisec", "--apisec", dest="apisec_full", action="store_true", help="full OWASP API Security Top 10 2023 deep scan (all categories)")
-    g.add_argument("-webapi", "--webapi", dest="webapi_full", action="store_true", help="both OWASP Top 10 2025 and API Security Top 10 2023")
-    g.add_argument("--owasp-cat", "--owasp-top", dest="owasp_cat", action="append", help="OWASP Top 10 2025 category/categories, e.g. A01,A05")
-    g.add_argument("--apisec-cat", "--api-top", dest="apisec_cat", action="append", help="API Security Top 10 2023 category/categories, e.g. API1,API7")
-    for _i in range(1, 11):
-        _cid = f"A{_i:02d}"
-        g.add_argument(f"-owasp-a{_i:02d}", f"--owasp-a{_i:02d}", dest="owasp_flags", action="append_const", const=_cid, help=f"OWASP Top 10 2025 {_cid} only")
-    for _i in range(1, 11):
-        _cid = f"API{_i}"
-        g.add_argument(f"-apisec-api{_i}", f"--apisec-api{_i}", dest="apisec_flags", action="append_const", const=_cid, help=f"API Security Top 10 2023 {_cid} only")
-
-    g = ap.add_argument_group("SSRF OAST testing (interactsh-client)")
-    g.add_argument(
-        "--ssrf",
-        action="store_true",
-        help="enable deterministic SSRF testing with out-of-band interactsh callbacks (also auto-enabled when API7 is selected via -apisec/-webapi/--apisec-cat API7/-apisec-api7)",
-    )
-    g.add_argument(
-        "--oast",
-        choices=["interactsh"],
-        default="interactsh",
-        help="OAST provider (default: interactsh)",
-    )
-    g.add_argument(
-        "--interactsh-client",
-        dest="interactsh_client",
-        default="interactsh-client",
-        help="interactsh-client binary path/name (default: interactsh-client)",
-    )
-    g.add_argument(
-        "--oast-server",
-        "--interactsh-server",
-        dest="oast_server",
-        default=None,
-        help="optional custom interactsh server list (passed as -s; e.g. oast.pro,oast.live)",
-    )
-    g.add_argument(
-        "--oast-token",
-        "--interactsh-token",
-        dest="oast_token",
-        default=None,
-        help="optional interactsh auth token; supports literal, @file, env:VAR or $VAR; token is redacted from logs/reports/commands",
-    )
-    g.add_argument(
-        "--oast-timeout",
-        dest="oast_timeout",
-        type=float,
-        default=12.0,
-        help="seconds to wait for OAST callbacks after probes are sent (default: 12)",
-    )
-    g.add_argument(
-        "--oast-poll-interval",
-        dest="oast_poll_interval",
-        type=int,
-        default=1,
-        help="interactsh-client poll interval in seconds passed to -pi (default: 1)",
-    )
-    g.add_argument(
-        "--oast-probes",
-        dest="oast_probes",
-        type=int,
-        default=4,
-        help="number of unique OAST callback probes to send through ffuf (default: 4)",
+    g.add_argument("--try-harder", "--hard", dest="try_harder", action="store_true", help="deeper run")
+    g.add_argument("--dry-run", action="store_true", help="preview plan without sending requests")
+    g.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
+    g.add_argument("--output", default=None, help="output folder (default ./runs/<timestamp>)")
+    g.add_argument("-q", "--silent", action="store_true", help="quiet progress")
+    g.add_argument("-v", "--verbose", action="store_true", help="detailed colorful output")
+    # Advanced tuning options were removed from the CLI; keep internal defaults.
+    ap.set_defaults(
+        request=None,
+        request_proto="https",
+        no_map=False,
+        map_depth=2,
+        map_max_pages=20,
+        map_max_endpoints=25,
+        map_max_targets=20,
+        map_max_params=8,
+        map_max_js_assets=8,
+        pairwise_max=6,
+        no_pairwise=False,
+        api_base=None,
+        llm_api_key=None,
+        api_model=None,
+        rounds=None,
+        count=12,
+        techniques=None,
+        context=None,
+        prompt_extra=None,
+        max_analyze_hits=12,
+        threads=20,
+        rate=0,
+        brain_timeout=240,
+        model_retries=3,
+        input_provider="fast",
+        report_formats="all",
+        ffuf_arg=None,
+        reasoning_tier="auto",
+        escalation_model=None,
+        exploration_budget=0.25,
+        no_novelty=False,
+        no_oracles=False,
+        race_oracle=False,
+        browser_oracle=False,
+        second_order_url=None,
+        second_order_marker="zipia-stored-canary",
+        second_order_delay=0.0,
+        wordlist=None,
+        wordlist_limit=100,
+        seclists=False,
+        no_seclists=False,
+        seclists_dir=None,
+        seclists_category=None,
+        seclists_count=24,
+        owasp_full=False,
+        apisec_full=False,
+        webapi_full=False,
+        owasp_cat=None,
+        apisec_cat=None,
+        owasp_flags=None,
+        apisec_flags=None,
+        ssrf=False,
+        oast="interactsh",
+        interactsh_client="interactsh-client",
+        oast_server=None,
+        oast_token=None,
+        oast_timeout=12.0,
+        oast_poll_interval=1,
+        oast_probes=4,
     )
 
 
@@ -9899,58 +9836,38 @@ def run_self_tests() -> None:
     assert so_no["confirmed"] is False, so_no
 
 
-EXAMPLES_TEXT = """zipia examples - copy/paste friendly 
+EXAMPLES_TEXT = """zipia examples - copy/paste friendly
 
-1) Start here (no extra flags needed; deep discovery is ON by default)
+1) Start here
   zipia -u 'http://target/search?q=FUZZ'
   zipia -u 'http://target/search?q=FUZZ' --try-harder
-  zipia fuzz -u 'http://target/search?q=FUZZ' --rounds 2 --count 8 --silent
+  zipia -u 'http://target/search?q=FUZZ' --dry-run
 
-2) Tell the AI what to do or avoid (custom instruction)
-  zipia -u 'http://target/FUZZ' -prompt "focus on IDOR and business logic; avoid logout and admin writes"
-  zipia -u 'http://target/api?url=FUZZ' -prompt "only test SSRF and redirects; do not send destructive requests"
+2) Tell the AI what to do or avoid
+  zipia -u 'http://target/FUZZ' -prompt "focus on IDOR; avoid logout and admin writes"
 
-3) Login / accounts
+3) Login / accounts / IDOR check
   zipia fuzz -u 'http://target/profile?x=FUZZ' --register --authz
-  zipia fuzz -u 'http://target/api/notes/FUZZ' --user alice --password pass --authz
+  zipia fuzz -u 'http://target/api/notes/FUZZ' --user alice --password pass \\
+      --user2 bob --password2 bobpass --authz
   zipia auth -u 'http://target' --user alice --password pass
 
-4) Access-control / IDOR check
-  zipia fuzz -u 'http://target/api/notes/FUZZ' --user alice --password pass \\
-      --user2 bob --password2 bobpass --authz --authz-url 'http://target/api/notes/1'
-
-5) Mapping is automatic first in every normal run (for recon and coverage)
-  zipia -u 'http://target/search?q=FUZZ'                  # map first, then fuzz
-  zipia -u 'http://target/search?q=FUZZ' --no-map         # focused seed-only run
-
-6) Advanced: token / cookie sessions
+4) Tokens / cookies with two users
   zipia fuzz -u 'http://target/api/items/FUZZ' \\
-      --user1-bearer @token1.txt --user2-bearer @token2.txt --authz --authz-only
+      --bearer @token1.txt --user2-bearer @token2.txt --authz
   zipia fuzz -u 'http://target/api/items/FUZZ' \\
-      --user1-cookie @cookie1.txt --user2-cookie @cookie2.txt --authz --authz-only
+      --cookie @cookie1.txt --user2-cookie @cookie2.txt --authz
 
-7) Advanced: more coverage / models / custom endpoint
-  zipia -u 'http://target/FUZZ' -owasp
-  zipia -u 'http://target/FUZZ' -apisec
-  zipia -u 'http://target/FUZZ' -webapi
-  zipia -u 'http://target/search?q=FUZZ' -w /path/to/wordlist.txt
-  zipia -u 'http://target/FUZZ' --model opencode-go/deepseek-v4.1-flash#low
-  zipia -u 'http://target/FUZZ' --model opencode/deepseek-v4.1-flash-free   # free model when available
-  zipia -u 'http://target/FUZZ' --api-base https://api.example.com/v1 --llm-api-key KEY --api-model my-model
+5) Models / output
+  zipia -u 'http://target/FUZZ' --free
+  zipia -u 'http://target/FUZZ' --model opencode-go
+  zipia -u 'http://target/FUZZ' --output runs/demo -v
 
-8) Free models / OpenCode default (no paid model needed)
-  zipia models                                                     # list available models + free options
-  zipia -u 'http://target/FUZZ' --free                             # auto-pick free model with failover
-  zipia -u 'http://target/FUZZ' --model opencode                   # OpenCode default provider (free)
-  zipia -u 'http://target/FUZZ' --model opencode-go                # OpenCode Go free models first
+6) Planner/worker goal mode
+  zipia task -u 'http://target/' --goal "Test /api/items URL parameter id and header X-Debug"
 
-9) Advanced: optional verification extras / preview
-  zipia fuzz -u 'http://target/fetch?url=FUZZ' --ssrf --oast interactsh
-  zipia -u 'http://target/FUZZ' --race-oracle --browser-oracle
-  zipia -u 'http://target/FUZZ' --second-order-url 'http://target/profile' --second-order-delay 2
-  zipia -u 'http://target/search?q=FUZZ' --dry-run          # preview payloads without sending
-
-Tips: add -v for detail, --silent for clean automation, run `zipia doctor` to check your setup, and read runs/<timestamp>/report.md when done.
+Tips: run `zipia fuzz --help` for the short option list, `zipia doctor` to check setup,
+and read runs/<timestamp>/report.md when done.
 """
 
 BEGINNER_EPILOG = """Start here:
@@ -9962,7 +9879,6 @@ Good to know:
   - One URL with FUZZ is enough; mapping, discovery and reports are automatic.
   - Live graph auto-starts on a free localhost port (no setup): :: Graph : live at http://127.0.0.1:<port>/graph.html
   - Reports: runs/<timestamp>/report.md · More help: zipia fuzz --help | zipia task --help | zipia doctor
-  - Every flag: zipia fuzz --help-all
 """
 
 FUZZ_HELP = """ZIPIA FUZZ - map, fuzz, verify and report
@@ -9992,7 +9908,7 @@ Key options:
 Good to know:
   - Mapping (URLs, endpoints, URL parameters, parameters, custom headers) runs first automatically.
   - Live graph auto-starts on a free port (no setup): :: Graph : live at http://127.0.0.1:<port>/graph.html
-  - Reports: report.md/json/html/pdf + graph.html/json   |   All flags: zipia fuzz --help-all
+  - Reports: report.md/json/html/pdf + graph.html/json
 """
 
 AUTH_HELP = """ZIPIA AUTH - test automatic login and registration
@@ -10018,7 +9934,6 @@ Key options:
 
 Good to know:
   - Secrets are redacted unless --show-credentials is set.
-  - All flags: zipia auth --help-all
 """
 
 TASK_HELP = """ZIPIA TASK - planner + workers prove a goal
@@ -10040,7 +9955,6 @@ Key options:
   -u, --url URL          Target URL (with or without FUZZ)
   --goal "..."           What to prove; may name endpoints/params/URL params/headers/users
   --workers N            Concurrent workers (default 3)
-  --max-planner-rounds N Planner wake-up budget (default 8)
   --task-timeout SEC     Wall-clock timeout (default 300)
   --no-retest            Skip retester pass
   --user/--user2, --cookie/--user2-cookie, --bearer/--user2-bearer   Identities
@@ -10051,7 +9965,7 @@ Key options:
 Good to know:
   - Planner wakes on graph changes; workers claim one intent each and write results back.
   - Findings bind request/response evidence and retest later; reports + graphs are saved.
-  - Retest later: zipia retest --run-dir <run>   |   All flags: zipia task --help-all
+  - Retest later: zipia retest --run-dir <run>
 """
 
 RETEST_HELP = """ZIPIA RETEST - re-run saved findings later
@@ -10063,9 +9977,6 @@ Classifies each finding as: Still reproducible / Fixed / Cannot confirm.
 
 Options:
   --run-dir DIR          Task run folder (contains findings/findings_workflow.json)
-  --timeout SEC          HTTP timeout seconds (default 10)
-  --delay SEC            Delay before each replay (default 0)
-  --all-findings         Retest all findings, not only verified ones
   --insecure             Disable TLS verification
   --json                 Print results as JSON
   -q, --silent / -v      Quiet / verbose output
@@ -10272,22 +10183,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="test login and registration",
         usage="zipia auth -u <url> [options]",
     )
-    auth_p.add_argument("-u", "--url", required=True, help="target URL containing FUZZ or base URL")
+    auth_p.add_argument("-u", "--url", required=True, help="target URL or base URL")
     auth_p.add_argument("-X", "--method", help="HTTP method (default GET)")
     auth_p.add_argument("-d", "--data", help="request body")
     auth_p.add_argument("-H", "--header", action="append", help="request header (repeatable)")
-    auth_p.add_argument("--request", help="raw HTTP request file")
-    auth_p.add_argument("--request-proto", default="https")
-    auth_p.add_argument("--model", default=os.environ.get("ZIPIA_MODEL", DEFAULT_MODEL), help="OpenCode model/provider#variant or alias: free, opencode, opencode-go")
-    auth_p.add_argument("--free", "--free-model", dest="free", action="store_true", help="use any available free OpenCode/OpenCode Go model")
-    auth_p.add_argument("--api-base", help="custom OpenAI-compatible API base URL")
-    auth_p.add_argument("--llm-api-key", "--provider-api-key", dest="llm_api_key", help="API key for --api-base")
-    auth_p.add_argument("--api-model", help="model name for --api-base")
-    auth_p.add_argument("--timeout", type=int, default=10)
-    auth_p.add_argument("--model-retries", type=int, default=3, help="retries for failed/empty/timed-out model calls (default: 3)")
+    auth_p.add_argument("--model", default=os.environ.get("ZIPIA_MODEL", DEFAULT_MODEL), help="model name or alias (free, opencode, opencode-go)")
+    auth_p.add_argument("--free", "--free-model", dest="free", action="store_true", help="auto-pick a free model")
+    auth_p.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
     auth_p.add_argument("-q", "--silent", action="store_true")
     auth_p.add_argument("-v", "--verbose", action="store_true")
     auth_p.add_argument("--show-credentials", action="store_true", help="show generated account passwords in output (default: redacted)")
+    auth_p.set_defaults(
+        request=None,
+        request_proto="https",
+        api_base=None,
+        llm_api_key=None,
+        api_model=None,
+        model_retries=3,
+    )
     add_auth_options(auth_p)
     auth_p.epilog = """Examples:
   zipia auth -u 'http://target' --user alice --password pass
@@ -10307,21 +10220,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     add_auth_options(task_p)
     task_p.add_argument("--goal", required=True, help="task goal the planner must prove with verified evidence")
     task_p.add_argument("--workers", type=int, default=3, help="max concurrent single-intent workers (default: 3)")
-    task_p.add_argument("--max-planner-rounds", type=int, default=8, help="planner wake-up/round budget (default: 8)")
-    task_p.add_argument("--max-intents", type=int, default=4, help="max intents emitted per planner wake-up (default: 4)")
-    task_p.add_argument("--max-idle-wakes", type=int, default=2, help="max idle planner retries before blocking (default: 2)")
     task_p.add_argument("--task-timeout", type=float, default=300.0, help="wall-clock task timeout seconds (default: 300)")
-    task_p.add_argument("--planner-debounce", type=float, default=0.25, help="debounce seconds before planner wakes on graph changes (default: 0.25)")
-    task_p.add_argument("--worker-grace", type=float, default=5.0, help="grace seconds to let active workers finish after closure (default: 5)")
     task_p.add_argument("--no-retest", action="store_true", help="skip retester agent pass on verified findings")
-    task_p.add_argument("--retest-delay", type=float, default=0.0, help="delay seconds before retesting each finding (default: 0)")
-    task_p.add_argument("--company", default="", help="shared company asset graph name (default: derived from target host)")
-    task_p.add_argument("--company-dir", default="", help="directory storing the shared company asset graph (default: runs/_companies/<company>)")
-    task_p.add_argument("--task-id", default="", help="optional explicit task id")
+    task_p.set_defaults(
+        max_planner_rounds=8,
+        max_intents=4,
+        max_idle_wakes=2,
+        planner_debounce=0.25,
+        worker_grace=5.0,
+        retest_delay=0.0,
+        company="",
+        company_dir="",
+        task_id="",
+    )
     task_p.epilog = """Examples:
   zipia task -u 'http://target/' --goal 'Find and prove the vulnerability with verified evidence'
   zipia task -u 'http://target/search?q=FUZZ' --goal 'Identify and verify the vulnerability' --workers 3
-  zipia task -u 'http://target/' --goal 'Find the flag and prove it with bound evidence' --max-planner-rounds 6
 """
     task_p.formatter_class = argparse.RawDescriptionHelpFormatter
 
@@ -10331,31 +10245,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         usage="zipia retest --run-dir <task-run-dir> [options]",
     )
     retest_p.add_argument("--run-dir", required=True, help="task run directory containing findings/findings_workflow.json")
-    retest_p.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout seconds for replay (default: 10)")
-    retest_p.add_argument("--delay", type=float, default=0.0, help="delay seconds before each replay (default: 0)")
     retest_p.add_argument("--insecure", action="store_true", help="disable TLS verification")
-    retest_p.add_argument("--all-findings", action="store_true", help="retest every finding, not only verified ones")
-    retest_p.add_argument("--json", action="store_true", help="print retest results JSON to stdout")
+    retest_p.add_argument("--json", action="store_true", help="print results as JSON")
     retest_p.add_argument("-q", "--silent", action="store_true")
     retest_p.add_argument("-v", "--verbose", action="store_true")
+    retest_p.set_defaults(timeout=10.0, delay=0.0, all_findings=False)
 
     # Beginner-friendly help: short curated text by default, complete argparse
     # reference only when explicitly requested with --help-all.
     if raw_args and raw_args[0] in ("fuzz", "auth", "task", "retest") and any(
-        flag in raw_args for flag in ("-h", "--help", "--help-all")
+        flag in raw_args for flag in ("-h", "--help")
     ):
         cmd = raw_args[0]
-        if "--help-all" in raw_args and cmd in ("fuzz", "auth", "task"):
-            {"fuzz": fuzz_p, "auth": auth_p, "task": task_p}[cmd].print_help()
-        else:
-            print(
-                {
-                    "fuzz": FUZZ_HELP,
-                    "auth": AUTH_HELP,
-                    "task": TASK_HELP,
-                    "retest": RETEST_HELP,
-                }[cmd]
-            )
+        print(
+            {
+                "fuzz": FUZZ_HELP,
+                "auth": AUTH_HELP,
+                "task": TASK_HELP,
+                "retest": RETEST_HELP,
+            }[cmd]
+        )
         return 0
 
     args = ap.parse_args(raw_args)
