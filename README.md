@@ -49,13 +49,13 @@ Short help is available with `zipia --help`, `zipia fuzz --help`, `zipia auth --
 
 ## Live exploration graph
 
-A live graph server starts automatically at run start on a free localhost port — no setup needed. Zipia prints:
+A full-stack live graph web app starts automatically at run start on a free localhost port — no setup needed. Zipia prints:
 
 ```text
 :: Graph : live at http://127.0.0.1:<port>/graph.html
 ```
 
-Open that URL in a browser to watch the exploration graph update in real time. A final snapshot is always saved as `graph.html` and `graph.json` in the run folder.
+Open that URL in a browser to watch real-time updates. The page is backed by live API endpoints and a Server-Sent Events stream (graph, findings, coverage, activity, node details) with tabs for **Graph**, **Findings**, **Coverage**, and **Activity**. No JSON file polling is needed while the server runs. A final snapshot is saved as `graph.html` and `graph.json` in the run folder for offline use.
 
 ## Endpoint and parameter mapping
 
@@ -175,8 +175,7 @@ Core options only; everything else is automatic with sensible defaults.
 --model NAME           Choose a model
 --insecure             Disable TLS verification
 --output DIR           Output folder (default runs/<timestamp>)
--q, --silent           Quiet progress
--v, --verbose          Verbose colorful progress (on by default)
+-q, --silent           Quiet progress (verbose colorful output is default)
 ```
 
 Task mode adds `--goal`, `--workers`, `--task-timeout`, and `--no-retest`.

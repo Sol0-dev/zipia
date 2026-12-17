@@ -519,6 +519,10 @@ class _ColorizingStream:
             self._buf = parts.pop()
             for part in parts:
                 self._stream.write(_colorize_line(part) + "\n")
+            try:
+                self._stream.flush()
+            except Exception:
+                pass
         return len(text)
 
     def flush(self) -> None:
@@ -4251,6 +4255,13 @@ def run_fuzz(args: argparse.Namespace) -> int:
     graph_json_path = os.path.join(args.output, "graph.json")
     graph_server: Optional[Dict[str, Any]] = None
 
+    def _atomic_write_text(path: str, content: str) -> None:
+        tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+        os.replace(tmp, path)
+
     def write_graph_files(graph: Dict[str, Any], generated_at: Optional[str] = None) -> None:
         now = generated_at or dt.datetime.now(dt.timezone.utc).isoformat()
         payload = {
@@ -4263,8 +4274,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "generated_at": now,
             "live": True,
         }
-        with open(graph_json_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        _atomic_write_text(graph_json_path, json.dumps(payload, ensure_ascii=False, indent=2))
         html_text = build_graph_html(
             graph,
             target_url=tmpl.url,
@@ -4272,8 +4282,19 @@ def run_fuzz(args: argparse.Namespace) -> int:
             generated_at=now,
             live=True,
         )
-        with open(graph_html_path, "w", encoding="utf-8") as fh:
-            fh.write(html_text)
+        _atomic_write_text(graph_html_path, html_text)
+        if graph_server is not None:
+            try:
+                graph_server["publish"](graph)
+            except Exception:
+                pass
+
+    def live_activity(message: str, kind: str = "info") -> None:
+        if graph_server is not None:
+            try:
+                graph_server["activity"](message, kind)
+            except Exception:
+                pass
 
     def update_live_graph(
         *,
@@ -4301,10 +4322,16 @@ def run_fuzz(args: argparse.Namespace) -> int:
         write_graph_files(graph)
         return graph
 
-    # Start the live graph immediately at run start (before any other stage).
+    # Start the full-stack live graph server immediately at run start (before any other stage).
+    initial_graph: Dict[str, Any] = {}
     try:
-        update_live_graph()
-        graph_server = start_graph_server(args.output)
+        initial_graph = update_live_graph()
+        graph_server = start_graph_server(
+            args.output,
+            target_url=tmpl.url,
+            version=f"v{TOOL_VERSION}",
+            graph=initial_graph,
+        )
     except Exception as exc:
         warnings.append(f"live graph server unavailable: {sanitize_error_message(exc)}")
     brain = Brain(
@@ -4527,6 +4554,11 @@ def run_fuzz(args: argparse.Namespace) -> int:
         identities=identities_public(primary, secondary),
         surface_map=endpoint_map,
     )
+    live_activity(
+        f"Mapping {endpoint_map.get('status')}: {map_summary.get('endpoints', 0)} endpoint(s), "
+        f"{map_summary.get('parameters', 0)} parameter(s), {len(targets)} target(s)",
+        "map",
+    )
 
     print(":: Stage  : 3/7 baseline characterisation", file=sys.stderr)
     baseline = probe_baseline(tmpl, primary, base_cookie, args.timeout, verify_tls)
@@ -4540,6 +4572,12 @@ def run_fuzz(args: argparse.Namespace) -> int:
             f"           norm_hash={baseline.get('norm_hash', '')} snippet={baseline.get('snippet', '')[:160]!r}",
             file=sys.stderr,
         )
+    update_live_graph(
+        identities=identities_public(primary, secondary),
+        baseline_d=baseline,
+        surface_map=endpoint_map,
+    )
+    live_activity(f"Baseline: HTTP {baseline.get('status')} ({baseline.get('length')}B)", "baseline")
     baseline_failed = bool(baseline.get("error")) or not baseline.get("status")
     if baseline_failed:
         reason = baseline.get("error") or f"HTTP status {baseline.get('status')}"
@@ -4928,6 +4966,10 @@ def run_fuzz(args: argparse.Namespace) -> int:
             f"x {len(targets)} mapped target(s) ({len(round_payloads)} payloads/target) -> ffuf (-input-cmd {getattr(args, 'input_provider', 'fast')})",
             file=sys.stderr,
         )
+        live_activity(
+            f"Round {round_num}/{args.rounds} started: {len(round_payloads)} payload(s) x {len(targets)} target(s)",
+            "round",
+        )
         baseline = probe_baseline(tmpl, primary, base_cookie, args.timeout, verify_tls)
         label = f"round{round_num}"
         enriched: List[Dict[str, Any]] = []
@@ -4978,6 +5020,23 @@ def run_fuzz(args: argparse.Namespace) -> int:
                     f"raw={len(raw_t)} enriched={len(enriched_t)} time={secs_t:.2f}s",
                     file=sys.stderr,
                 )
+            # Live graph + activity update after each mapped target finishes.
+            try:
+                update_live_graph(
+                    identities=pub_ids,
+                    baseline_d=baseline,
+                    enriched=list(all_enriched) + list(enriched),
+                    findings_d=findings,
+                    feedback=all_feedback,
+                    rounds=round_reports,
+                    surface_map=endpoint_map,
+                )
+                live_activity(
+                    f"Round {round_num} target {ti}/{len(targets)} {target.label}: raw={len(raw_t)} enriched={len(enriched_t)}",
+                    "ffuf",
+                )
+            except Exception:
+                pass
         if round_num == 1 and pairwise_hits:
             enriched.extend(pairwise_hits)
             print(
@@ -5114,6 +5173,19 @@ def run_fuzz(args: argparse.Namespace) -> int:
         leads[:] = merge_findings(leads, new_leads)
         round_findings_added = len(findings) - findings_before
         round_leads_added = len(leads) - leads_before
+        # Push newly confirmed findings to the live graph immediately.
+        try:
+            update_live_graph(
+                identities=pub_ids,
+                baseline_d=baseline,
+                enriched=all_enriched,
+                findings_d=findings,
+                feedback=all_feedback,
+                rounds=round_reports,
+                surface_map=endpoint_map,
+            )
+        except Exception:
+            pass
 
         # Two-tier reasoning policy: cheap pass above; deep verification only
         # when an ambiguous/unexplained anomaly produced no confirmation yet.
@@ -5187,6 +5259,10 @@ def run_fuzz(args: argparse.Namespace) -> int:
             f"[findings] round {round_num}: confirmed={len(findings)} (+{round_findings_added}) "
             f"leads={len(leads)} (+{round_leads_added}) deterministic_promotions={deterministic_added}",
             file=sys.stderr,
+        )
+        live_activity(
+            f"Round {round_num}: {len(findings)} finding(s), {len(leads)} lead(s)",
+            "findings",
         )
         update_live_graph(
             identities=pub_ids,
@@ -7659,7 +7735,6 @@ def add_scan_options(ap: argparse.ArgumentParser, *, require_goal: bool = False)
     g.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
     g.add_argument("--output", default=None, help="output folder (default ./runs/<timestamp>)")
     g.add_argument("-q", "--silent", action="store_true", help="quiet progress")
-    g.add_argument("-v", "--verbose", action="store_true", default=True, help="verbose colorful output (default: on)")
     # Advanced tuning options were removed from the CLI; keep internal defaults.
     ap.set_defaults(
         request=None,
@@ -7682,6 +7757,7 @@ def add_scan_options(ap: argparse.ArgumentParser, *, require_goal: bool = False)
         context=None,
         prompt_extra=None,
         user_prompt=None,
+        verbose=True,
         max_analyze_hits=12,
         threads=20,
         rate=0,
@@ -9974,7 +10050,7 @@ EXAMPLES_TEXT = """zipia examples - copy/paste friendly
 5) Models / output
   zipia -u 'http://target/FUZZ' --free
   zipia -u 'http://target/FUZZ' --model opencode-go
-  zipia -u 'http://target/FUZZ' --output runs/demo -v
+  zipia -u 'http://target/FUZZ' --output runs/demo
 
 6) Planner/worker goal mode + connect commands to goal/task
   zipia task -u 'http://target/' --goal "Test /api/items URL parameter id and header X-Debug"
@@ -10020,7 +10096,7 @@ Key options:
   --authz                Test IDOR/BOLA between two accounts
   --free / --model NAME  Use a free model or pick one
   --output DIR           Output folder (default runs/<timestamp>)
-  -q, --silent / -v      Quiet / verbose colorful output (default: on)
+  -q, --silent           Quiet output (verbose color is default)
 
 Good to know:
   - Mapping (URLs, endpoints, URL parameters, parameters, custom headers) runs first automatically.
@@ -10050,7 +10126,7 @@ Key options:
   --authz                Verify two-account authorization
   --show-credentials     Show generated passwords
   --timeout N / --insecure   Timeout / skip TLS verification
-  -q, --silent / -v      Quiet / verbose colorful output (default: on)
+  -q, --silent           Quiet output (verbose color is default)
 
 Good to know:
   - Secrets are redacted unless --show-credentials is set.
@@ -10081,7 +10157,7 @@ Key options:
   --user/--user2, --cookie/--user2-cookie, --bearer/--user2-bearer   Identities
   --free / --model NAME  Use a free model or pick one
   --output DIR           Output folder (default runs/task_<timestamp>)
-  -q, --silent / -v      Quiet / verbose colorful view (default: on)
+  -q, --silent           Quiet output (verbose color is default)
 
 Good to know:
   - Planner wakes on graph changes; workers claim one intent each and write results back.
@@ -10106,7 +10182,7 @@ Options:
   --goal "..."           Goal to attach/update for retest (saved to default task)
   --insecure             Disable TLS verification
   --json                 Print results as JSON
-  -q, --silent / -v      Quiet / verbose colorful output (default: on)
+  -q, --silent           Quiet output (verbose color is default)
 
 Good to know:
   - Updates report.json / report.md and findings history in place.
@@ -10302,10 +10378,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     subcommands = {"fuzz", "auth", "task", "retest", "doctor", "models"}
     if (
         len(raw_args) > 1
-        and raw_args[0] in ("-v", "--verbose", "-q", "--silent")
+        and raw_args[0] in ("-q", "--silent")
         and raw_args[1] in subcommands
     ):
-        # Allow global verbosity flags before the subcommand (`zipia -v auth ...`).
+        # Allow global quiet flag before the subcommand (`zipia -q auth ...`).
         raw_args = [raw_args[1], raw_args[0]] + raw_args[2:]
     if raw_args and raw_args[0] not in subcommands and raw_args[0] not in ("-h", "--help", "--h", "--version"):
         if raw_args[0].startswith(("http://", "https://")) or "FUZZ" in raw_args[0]:
@@ -10354,9 +10430,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     auth_p.add_argument("--goal", default=None, help="goal / instruction for this auth check")
     auth_p.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
     auth_p.add_argument("-q", "--silent", action="store_true")
-    auth_p.add_argument("-v", "--verbose", action="store_true", default=True)
     auth_p.add_argument("--show-credentials", action="store_true", help="show generated account passwords in output (default: redacted)")
     auth_p.set_defaults(
+        verbose=True,
         request=None,
         request_proto="https",
         api_base=None,
@@ -10411,8 +10487,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     retest_p.add_argument("--insecure", action="store_true", help="disable TLS verification")
     retest_p.add_argument("--json", action="store_true", help="print results as JSON")
     retest_p.add_argument("-q", "--silent", action="store_true")
-    retest_p.add_argument("-v", "--verbose", action="store_true", default=True)
-    retest_p.set_defaults(timeout=10.0, delay=0.0, all_findings=False)
+    retest_p.set_defaults(timeout=10.0, delay=0.0, all_findings=False, verbose=True)
 
     # Beginner-friendly help: every command owns a short help + examples.
     # Accept -h, --help and --h for commands that also have --header/--hard.

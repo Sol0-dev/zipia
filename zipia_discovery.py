@@ -1478,20 +1478,16 @@ def second_order_oracle(
 # ---------------------------------------------------------------------------
 # Live exploration graph visualization
 # ---------------------------------------------------------------------------
-def build_graph_html(
+def graph_ui_payload(
     graph: Dict[str, Any],
     *,
     target_url: str = "",
     version: str = "",
     generated_at: str = "",
     live: bool = True,
-) -> str:
-    """Render a polished, self-contained interactive HTML graph for Zipia.
-
-    When served by Zipia's live graph server, the page polls graph.json every
-    second and updates in real time. The latest snapshot is also embedded so the
-    file remains viewable after the run finishes or when opened directly.
-    """
+    revision: int = 0,
+) -> Dict[str, Any]:
+    """Build the UI/API payload for a state graph."""
     nodes = []
     for raw in (graph or {}).get("nodes") or []:
         if not isinstance(raw, dict):
@@ -1531,7 +1527,7 @@ def build_graph_html(
                 "label": str(raw.get("label") or raw.get("type") or "")[:160],
             }
         )
-    payload = {
+    return {
         "nodes": nodes,
         "edges": edges,
         "summary": (graph or {}).get("summary") or {},
@@ -1540,7 +1536,28 @@ def build_graph_html(
         "version": version,
         "generated_at": generated_at,
         "live": bool(live),
+        "revision": int(revision or 0),
     }
+
+
+def build_graph_html(
+    graph: Dict[str, Any],
+    *,
+    target_url: str = "",
+    version: str = "",
+    generated_at: str = "",
+    live: bool = True,
+    revision: int = 0,
+) -> str:
+    """Render the full-stack interactive graph app (API + SSE driven when live)."""
+    payload = graph_ui_payload(
+        graph,
+        target_url=target_url,
+        version=version,
+        generated_at=generated_at,
+        live=live,
+        revision=revision,
+    )
     data_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     safe_target = html.escape(target_url or "target")
     safe_version = html.escape(version or "")
@@ -1649,6 +1666,28 @@ def build_graph_html(
   .dimmed { opacity: .1 !important; pointer-events: none; }
   .hidden { display: none !important; }
   .scrim { display: none; }
+  .top-tabs { display: flex; gap: 4px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 999px; padding: 4px; }
+  .top-tabs button { border: 0; background: transparent; color: var(--muted); padding: 7px 12px; border-radius: 999px; font-size: 12px; font-weight: 650; cursor: pointer; }
+  .top-tabs button.active { background: var(--panel); color: var(--ink); box-shadow: var(--shadow-soft); }
+  .view-panel { position: absolute; inset: 0; background: var(--bg); z-index: 5; padding: 22px; overflow: auto; display: none; }
+  .view-panel.active { display: block; }
+  .view-panel h2 { margin: 0 0 14px; font-size: 18px; }
+  .view-panel .sub { color: var(--muted); font-size: 12px; margin: -8px 0 16px; }
+  .cards-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .metric-card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 14px; }
+  .metric-card .k { font-size: 10px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); font-weight: 700; }
+  .metric-card .v { font-size: 24px; font-weight: 750; margin-top: 4px; }
+  .data-table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; font-size: 12px; }
+  .data-table th, .data-table td { text-align: left; padding: 9px 11px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .data-table th { background: var(--panel-2); color: var(--muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; }
+  .sev { font-weight: 750; font-size: 10px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line); }
+  .sev.critical, .sev.high { color: #b91c1c; background: #fee2e2; border-color: #fecaca; }
+  .sev.medium { color: #b45309; background: #fef3c7; border-color: #fde68a; }
+  .sev.low, .sev.info { color: #0369a1; background: #e0f2fe; border-color: #bae6fd; }
+  .activity-item { display: flex; gap: 10px; padding: 9px 12px; border-bottom: 1px solid var(--line); font-size: 12px; background: var(--panel); }
+  .activity-item .when { color: var(--muted); min-width: 76px; font-variant-numeric: tabular-nums; }
+  .activity-item .kind { font-size: 10px; text-transform: uppercase; color: var(--accent); min-width: 70px; font-weight: 700; }
+  .show-panel #canvas, .show-panel .toolbar, .show-panel .hud-hint, .show-panel .minimap, .show-panel .empty-state, .show-panel .inspector { display: none !important; }
   @media (max-width: 900px) {
     .shell { grid-template-columns: minmax(0, 1fr); }
     aside { position: absolute; left: 0; top: 64px; bottom: 0; width: min(300px, 86vw); transform: translateX(-105%); transition: transform .2s ease; box-shadow: var(--shadow); }
@@ -1670,6 +1709,12 @@ def build_graph_html(
   <div class="brand-mark">Z</div>
   <div class="brand-text"><strong>Zipia Graph</strong><span>Live recon, coverage and findings map</span></div>
   <div class="target-chip" title="__TARGET__">__TARGET__</div>
+  <nav class="top-tabs" id="top-tabs" aria-label="Views">
+    <button data-view="graph" class="active">Graph</button>
+    <button data-view="findings">Findings</button>
+    <button data-view="coverage">Coverage</button>
+    <button data-view="activity">Activity</button>
+  </nav>
   <div class="header-spacer"></div>
   <span class="stat-chip" id="stats-pill">0 nodes</span>
   <span class="live-chip"><span class="live-dot"></span><span id="live-label">LIVE</span></span>
@@ -1724,6 +1769,22 @@ def build_graph_html(
       <div class="inspector-tags" id="ins-tags"></div>
       <dl class="kv-grid" id="ins-kv"></dl>
       <pre class="json-box" id="ins-json"></pre>
+    </section>
+    <section class="view-panel" id="view-findings">
+      <h2>Findings</h2>
+      <p class="sub" id="findings-sub">Live findings streamed from Zipia's backend API.</p>
+      <div id="findings-list"></div>
+    </section>
+    <section class="view-panel" id="view-coverage">
+      <h2>Coverage</h2>
+      <p class="sub">Recon surface, tested coverage and graph composition.</p>
+      <div class="cards-grid" id="coverage-cards"></div>
+      <div id="coverage-summary"></div>
+    </section>
+    <section class="view-panel" id="view-activity">
+      <h2>Activity</h2>
+      <p class="sub">Server events from the live backend, newest first.</p>
+      <div id="activity-list"></div>
     </section>
   </main>
 </div>
@@ -2021,23 +2082,100 @@ def build_graph_html(
     if (!state.fitted) fit();
     applyTransform();
   });
-  async function refresh(){
-    if (!state.data.live) return;
-    try {
-      const r = await fetch('graph.json?ts=' + Date.now(), {cache:'no-store'});
-      if (!r.ok) return;
-      const next = await r.json();
-      if (next && next.generated_at !== state.data.generated_at) {
-        state.data = next;
-        renderGraph();
-        if (!state.fitted) fit();
-        if (state.selected && nodeById.has(state.selected)) selectNode(state.selected);
-      }
-    } catch (e) { /* file:// fallback keeps the embedded snapshot */ }
+  const APP = { activeView: 'graph', findings: [], coverage: null, activity: [] };
+  async function apiJson(path){
+    const r = await fetch(path, {cache:'no-store'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  }
+  function setView(view){
+    APP.activeView = view;
+    document.querySelectorAll('#top-tabs button').forEach(b => b.classList.toggle('active', b.getAttribute('data-view') === view));
+    stage.classList.toggle('show-panel', view !== 'graph');
+    ['findings','coverage','activity'].forEach(v => {
+      const p = $('view-' + v);
+      if (p) p.classList.toggle('active', v === view);
+    });
+    if (view === 'findings') loadFindings();
+    if (view === 'coverage') loadCoverage();
+    if (view === 'activity') loadActivity();
+    if (view === 'graph') renderGraph();
+  }
+  function applyGraph(next){
+    if (!next || !Array.isArray(next.nodes)) return false;
+    const changed = next.revision !== state.data.revision || next.generated_at !== state.data.generated_at || JSON.stringify(next.summary || {}) !== JSON.stringify(state.data.summary || {});
+    if (!changed) return false;
+    state.data = next;
+    renderGraph();
+    if (state.selected && nodeById.has(state.selected)) {
+      const n = nodeById.get(state.selected);
+      const kv = { id: n.id, type: n.type, ...(n.extra || {}) };
+      $('ins-kv').innerHTML = Object.keys(kv).slice(0, 10).map(k => `<dt>${esc(k)}</dt><dd>${esc(short(kv[k], 180))}</dd>`).join('');
+      $('ins-json').textContent = JSON.stringify({ id: n.id, type: n.type, label: n.label, risk_tags: n.risk_tags || [], ...(n.extra || {}) }, null, 2);
+    }
+    return true;
+  }
+  async function loadGraph(){
+    try { const next = await apiJson('/api/graph'); if (applyGraph(next) && APP.activeView === 'coverage') loadCoverage(); } catch (e) {}
+  }
+  function renderFindings(){
+    const items = APP.findings || [];
+    const sub = $('findings-sub');
+    if (sub) sub.textContent = `${items.length} finding(s) from the live backend API`;
+    if (!items.length) { $('findings-list').innerHTML = '<div class="side-card">No findings yet.</div>'; return; }
+    const rows = items.map(f => {
+      const sev = String(f.severity || 'info').toLowerCase();
+      const payload = f.payload ? ' · ' + short(f.payload, 80) : '';
+      return `<tr><td><span class="sev ${esc(sev)}">${esc(sev.toUpperCase())}</span></td><td><strong>${esc(f.title || f.label || f.id)}</strong><div class="sub" style="margin:3px 0 0">${esc(f.category || '')}${esc(payload)}</div></td><td>${esc(f.confidence != null ? f.confidence : '')}</td><td>${esc(f.evidence || f.summary || '')}</td></tr>`;
+    }).join('');
+    $('findings-list').innerHTML = `<table class="data-table"><thead><tr><th>Severity</th><th>Finding</th><th>Confidence</th><th>Evidence</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+  async function loadFindings(){ try { const data = await apiJson('/api/findings'); APP.findings = (data && data.findings) || []; renderFindings(); } catch (e) {} }
+  function renderCoverage(){
+    const c = APP.coverage || {};
+    const counts = c.counts || {};
+    const summary = c.summary || {};
+    const cards = [
+      ['Nodes', counts.nodes != null ? counts.nodes : (state.data.nodes || []).length],
+      ['Edges', counts.edges != null ? counts.edges : (state.data.edges || []).length],
+      ['Findings', counts.findings != null ? counts.findings : summary.findings],
+      ['Endpoints', counts.endpoints != null ? counts.endpoints : summary.endpoints],
+      ['URL parameters', counts.parameters != null ? counts.parameters : summary.mapped_parameters],
+      ['Identities', counts.identities != null ? counts.identities : summary.identities]
+    ];
+    $('coverage-cards').innerHTML = cards.map(([k, v]) => `<div class="metric-card"><div class="k">${esc(k)}</div><div class="v">${esc(v != null ? v : '-')}</div></div>`).join('');
+    const rows = Object.keys(summary).filter(k => typeof summary[k] !== 'object').map(k => `<tr><th style="width:220px">${esc(k)}</th><td>${esc(summary[k])}</td></tr>`).join('');
+    $('coverage-summary').innerHTML = `<table class="data-table"><thead><tr><th>Summary field</th><th>Value</th></tr></thead><tbody>${rows || '<tr><td colspan="2">No coverage data yet.</td></tr>'}</tbody></table>`;
+  }
+  async function loadCoverage(){ try { APP.coverage = await apiJson('/api/coverage'); renderCoverage(); } catch (e) {} }
+  function renderActivity(){
+    const items = APP.activity || [];
+    if (!items.length) { $('activity-list').innerHTML = '<div class="side-card">No activity yet.</div>'; return; }
+    $('activity-list').innerHTML = items.map(it => `<div class="activity-item"><span class="when">${esc(it.time || '')}</span><span class="kind">${esc(it.kind || 'info')}</span><span>${esc(it.message || '')}</span></div>`).join('');
+  }
+  async function loadActivity(){ try { const data = await apiJson('/api/activity'); APP.activity = (data && data.activity) || []; renderActivity(); } catch (e) {} }
+  document.querySelectorAll('#top-tabs button').forEach(b => b.addEventListener('click', () => setView(b.getAttribute('data-view'))));
+  async function initBackend(){
+    if (!location.protocol.startsWith('http')) return;
+    await loadGraph();
+    await loadFindings();
+    await loadActivity();
+    if (typeof EventSource !== 'undefined') {
+      try {
+        const es = new EventSource('/api/events');
+        es.onopen = () => { const l = $('live-label'); if (l) l.textContent = 'LIVE'; };
+        es.onerror = () => { const l = $('live-label'); if (l) l.textContent = 'RECONNECT'; };
+        es.onmessage = ev => {
+          let msg = {}; try { msg = JSON.parse(ev.data || '{}'); } catch (e) {}
+          if (msg.kind === 'activity') { loadActivity(); }
+          else { loadGraph(); loadActivity(); if (APP.activeView === 'findings') loadFindings(); if (APP.activeView === 'coverage') loadCoverage(); }
+        };
+      } catch (e) {}
+    }
   }
   renderGraph();
   fit();
-  setInterval(refresh, 1000);
+  initBackend();
 })();
 </script>
 </body>
@@ -2052,56 +2190,286 @@ def build_graph_html(
 
 
 
-def start_graph_server(output_dir: str, host: str = "127.0.0.1", port: int = 0) -> Dict[str, Any]:
-    """Serve graph.html and graph.json on localhost for live browser updates.
+def start_graph_server(
+    output_dir: str,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    *,
+    target_url: str = "",
+    version: str = "",
+    graph: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Run a full-stack live graph server on localhost.
 
-    Only these two files are exposed (no directory listing or run secrets).
-    The server runs in a daemon thread and stops automatically when Zipia exits.
+    Backend API:
+      GET /graph.html          full-stack interactive app
+      GET /api/graph           current graph state (used by the app via SSE)
+      GET /api/findings        current findings list
+      GET /api/coverage        coverage + graph composition
+      GET /api/activity        server-side event timeline
+      GET /api/node/<id>       node details + connected edges
+      GET /api/events          Server-Sent Events stream (real-time push)
+      GET /api/health          health + revision
     """
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import unquote as _unquote
+    import time as _time
 
     root = os.path.abspath(output_dir)
+    lock = threading.RLock()
+    cond = threading.Condition(lock)
+    started_at = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime())
+    state: Dict[str, Any] = {
+        "graph": graph or {},
+        "revision": 0,
+        "seq": 0,
+        "last_kind": "graph",
+        "generated_at": started_at,
+        "target": target_url,
+        "version": version,
+        "events": [],
+        "event_counter": 0,
+    }
+
+    def _event_locked(message: str, kind: str = "info") -> Dict[str, Any]:
+        state["event_counter"] += 1
+        event = {
+            "id": state["event_counter"],
+            "time": _time.strftime("%H:%M:%S", _time.gmtime()),
+            "kind": kind,
+            "message": str(message)[:400],
+            "revision": state["revision"],
+        }
+        state["events"].append(event)
+        if len(state["events"]) > 250:
+            state["events"] = state["events"][-250:]
+        return event
+
+    def _ui_locked() -> Dict[str, Any]:
+        return graph_ui_payload(
+            state["graph"],
+            target_url=state["target"],
+            version=state["version"],
+            generated_at=state["generated_at"],
+            live=True,
+            revision=state["revision"],
+        )
+
+    def _raw_nodes_locked() -> List[Dict[str, Any]]:
+        nodes = state["graph"].get("nodes") if isinstance(state["graph"], dict) else []
+        if isinstance(nodes, dict):
+            return [n for n in nodes.values() if isinstance(n, dict)]
+        return [n for n in nodes or [] if isinstance(n, dict)]
+
+    def _raw_edges_locked() -> List[Dict[str, Any]]:
+        edges = state["graph"].get("edges") if isinstance(state["graph"], dict) else []
+        return [e for e in edges or [] if isinstance(e, dict)]
+
+    def publish(new_graph: Optional[Dict[str, Any]] = None, message: str = "") -> Dict[str, Any]:
+        with cond:
+            if isinstance(new_graph, dict):
+                state["graph"] = new_graph
+            state["revision"] += 1
+            state["seq"] += 1
+            state["last_kind"] = "graph"
+            state["generated_at"] = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime())
+            ui = _ui_locked()
+            nodes = ui.get("nodes") or []
+            edges = ui.get("edges") or []
+            findings = sum(1 for n in nodes if n.get("type") == "finding")
+            text = message or f"Graph updated: {len(nodes)} nodes, {len(edges)} edges, {findings} findings"
+            _event_locked(text, "graph")
+            cond.notify_all()
+            return ui
+
+    def activity(message: str, kind: str = "info") -> Dict[str, Any]:
+        with cond:
+            event = _event_locked(message, kind)
+            state["seq"] += 1
+            state["last_kind"] = "activity"
+            cond.notify_all()
+            return dict(event)
+
+    _event_locked(
+        f"Graph server started for {target_url or 'target'} ({version or 'zipia'})",
+        "server",
+    )
 
     class _GraphHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
-        def do_GET(self) -> None:
-            path = self.path.split("?", 1)[0]
-            files = {
-                "/": ("graph.html", "text/html; charset=utf-8"),
-                "/graph.html": ("graph.html", "text/html; charset=utf-8"),
-                "/graph.json": ("graph.json", "application/json; charset=utf-8"),
-            }
-            if path not in files:
-                self.send_response(404)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(b"not found")
-                return
-            filename, content_type = files[path]
-            target = os.path.abspath(os.path.join(root, filename))
-            if not target.startswith(root + os.sep) or not os.path.isfile(target):
-                self.send_response(404)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(b"not found")
-                return
-            try:
-                with open(target, "rb") as fh:
-                    body = fh.read()
-            except OSError:
-                self.send_response(404)
-                self.end_headers()
-                return
-            self.send_response(200)
+        def _send_bytes(self, status: int, content_type: str, body: bytes, extra_headers: Optional[Dict[str, str]] = None) -> None:
+            self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store, max-age=0")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_json(self, obj: Any, status: int = 200) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(status, "application/json; charset=utf-8", body)
+
+        def _serve_events(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            try:
+                self.wfile.write(b"retry: 1000\n\n")
+                self.wfile.flush()
+                last_seq = -1
+                while True:
+                    with cond:
+                        if state["seq"] == last_seq:
+                            cond.wait(timeout=15.0)
+                        seq = state["seq"]
+                        rev = state["revision"]
+                        kind = state["last_kind"]
+                        changed = seq != last_seq
+                    if changed:
+                        last_seq = seq
+                        payload = json.dumps({"seq": seq, "revision": rev, "kind": kind})
+                        self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                    else:
+                        self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                return
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path in ("/", "/graph.html"):
+                with cond:
+                    graph_snapshot = state["graph"]
+                    generated_at = state["generated_at"]
+                    revision = state["revision"]
+                html_text = build_graph_html(
+                    graph_snapshot,
+                    target_url=target_url,
+                    version=version,
+                    generated_at=generated_at,
+                    live=True,
+                    revision=revision,
+                )
+                try:
+                    self._send_bytes(200, "text/html; charset=utf-8", html_text.encode("utf-8"))
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
+            if path == "/api/graph":
+                with cond:
+                    data = _ui_locked()
+                self._send_json(data)
+                return
+            if path == "/api/findings":
+                with cond:
+                    nodes = _raw_nodes_locked()
+                severity_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+                findings = []
+                for n in nodes:
+                    if str(n.get("type") or "") != "finding":
+                        continue
+                    sev = str(n.get("severity") or "info").lower()
+                    findings.append(
+                        {
+                            "id": str(n.get("id") or ""),
+                            "title": str(n.get("label") or n.get("title") or ""),
+                            "severity": sev,
+                            "category": str(n.get("category") or ""),
+                            "payload": str(n.get("payload") or ""),
+                            "evidence": str(n.get("evidence") or n.get("summary") or ""),
+                            "confidence": n.get("confidence"),
+                            "payload_short": str(n.get("payload") or "")[:120],
+                        }
+                    )
+                findings.sort(key=lambda f: (severity_order.get(f["severity"], 9), f["title"]))
+                self._send_json({"findings": findings, "count": len(findings)})
+                return
+            if path == "/api/coverage":
+                with cond:
+                    nodes = _raw_nodes_locked()
+                    edges = _raw_edges_locked()
+                    summary = dict((state["graph"].get("summary") or {}) if isinstance(state["graph"], dict) else {})
+                    revision = state["revision"]
+                    generated_at = state["generated_at"]
+                node_types: Dict[str, int] = {}
+                for n in nodes:
+                    t = str(n.get("type") or "node")
+                    node_types[t] = node_types.get(t, 0) + 1
+                edge_types: Dict[str, int] = {}
+                for e in edges:
+                    t = str(e.get("type") or "edge")
+                    edge_types[t] = edge_types.get(t, 0) + 1
+                counts = {
+                    "nodes": len(nodes),
+                    "edges": len(edges),
+                    "findings": node_types.get("finding", 0),
+                    "endpoints": node_types.get("endpoint", 0),
+                    "parameters": node_types.get("parameter", 0),
+                    "identities": node_types.get("identity", 0),
+                    "resources": node_types.get("resource", 0),
+                    "responses": node_types.get("response", 0),
+                }
+                self._send_json(
+                    {
+                        "counts": counts,
+                        "node_types": node_types,
+                        "edge_types": edge_types,
+                        "summary": summary,
+                        "target": target_url,
+                        "version": version,
+                        "generated_at": generated_at,
+                        "revision": revision,
+                    }
+                )
+                return
+            if path == "/api/activity":
+                with cond:
+                    events = list(state["events"])
+                events.reverse()
+                self._send_json({"activity": events, "revision": state["revision"]})
+                return
+            if path.startswith("/api/node/"):
+                node_id = _unquote(path[len("/api/node/") :])
+                with cond:
+                    nodes = _raw_nodes_locked()
+                    edges = _raw_edges_locked()
+                    node = next((n for n in nodes if str(n.get("id") or "") == node_id), None)
+                    related = [e for e in edges if str(e.get("from")) == node_id or str(e.get("to")) == node_id]
+                if node is None:
+                    self._send_json({"error": "node not found"}, status=404)
+                    return
+                self._send_json({"node": node, "edges": related})
+                return
+            if path == "/api/events":
+                self._serve_events()
+                return
+            if path == "/api/health":
+                with cond:
+                    data = {
+                        "status": "ok",
+                        "revision": state["revision"],
+                        "seq": state["seq"],
+                        "target": target_url,
+                        "version": version,
+                        "started_at": started_at,
+                    }
+                self._send_json(data)
+                return
+            # Only the graph app and its API are exposed (no file/directory listing).
+            self._send_bytes(404, "text/plain; charset=utf-8", b"not found")
+
     server = ThreadingHTTPServer((host, int(port)), _GraphHandler)
+    server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     actual_port = int(server.server_address[1])
@@ -2111,4 +2479,7 @@ def start_graph_server(output_dir: str, host: str = "127.0.0.1", port: int = 0) 
         "host": host,
         "port": actual_port,
         "url": f"http://{host}:{actual_port}/graph.html",
+        "publish": publish,
+        "activity": activity,
+        "state": state,
     }
