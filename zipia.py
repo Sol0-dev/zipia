@@ -9872,8 +9872,9 @@ and read runs/<timestamp>/report.md when done.
 
 BEGINNER_EPILOG = """Start here:
   zipia -u 'http://target/search?q=FUZZ'
-  zipia fuzz -u 'http://target/search?q=FUZZ' --try-harder
+  zipia -u 'http://target/search?q=FUZZ' --try-harder
   zipia fuzz -u 'http://target/FUZZ' --register --authz
+  zipia task -u 'http://target/' --goal "Find and prove the vulnerability with verified evidence"
 
 Good to know:
   - One URL with FUZZ is enough; mapping, discovery and reports are automatic.
