@@ -9870,48 +9870,11 @@ Tips: run `zipia fuzz --help` for the short option list, `zipia doctor` to check
 and read runs/<timestamp>/report.md when done.
 """
 
-TOP_HELP = """usage: zipia <command> [options]   (or: zipia -u <url-with-FUZZ> [options])
-
-Zipia - smart fuzzing agent (ffuf + AI brain). Give it one URL with FUZZ;
-it maps, tests, verifies and writes a report automatically.
-
-Start here:
-  zipia -u 'http://target/search?q=FUZZ'
-  zipia -u 'http://target/search?q=FUZZ' --try-harder
-  zipia fuzz -u 'http://target/FUZZ' --register --authz
-  zipia task -u 'http://target/' --goal "Find and prove the vulnerability with verified evidence"
-
-Commands & examples:
-  zipia doctor                                      check installation and dependencies
-  zipia models                                      list models and free options
-  zipia -u 'http://target/search?q=FUZZ'            map, fuzz, verify and report
-  zipia auth -u http://target --user a --password p test login and registration
-  zipia task -u http://target/ --goal "Prove it"    planner + workers prove a --goal
-  zipia retest --run-dir runs/task_<ts>             re-test saved findings
-
-Good to know:
-  - One URL with FUZZ is enough; mapping, discovery and reports are automatic.
-  - Live graph auto-starts on a free localhost port (no setup): :: Graph : live at http://127.0.0.1:<port>/graph.html
-  - Reports: runs/<timestamp>/report.md · More help: zipia fuzz --help | zipia task --help | zipia doctor
-
-Options:
-  -h, --help     show this help
-  --version      show version
-"""
-
 BEGINNER_EPILOG = """Start here:
   zipia -u 'http://target/search?q=FUZZ'
   zipia -u 'http://target/search?q=FUZZ' --try-harder
   zipia fuzz -u 'http://target/FUZZ' --register --authz
   zipia task -u 'http://target/' --goal "Find and prove the vulnerability with verified evidence"
-
-Commands & examples:
-  zipia doctor                                      check installation and dependencies
-  zipia models                                      list models and free options
-  zipia -u 'http://target/search?q=FUZZ'            map, fuzz, verify and report
-  zipia auth -u http://target --user a --password p test login and registration
-  zipia task -u http://target/ --goal "Prove it"    planner + workers prove a --goal
-  zipia retest --run-dir runs/task_<ts>             re-test saved findings
 
 Good to know:
   - One URL with FUZZ is enough; mapping, discovery and reports are automatic.
@@ -10011,10 +9974,6 @@ RETEST_HELP = """ZIPIA RETEST - re-run saved findings later
 Usage:
   zipia retest --run-dir <task-run-dir> [options]
 
-Examples:
-  zipia retest --run-dir runs/task_20261216_120000
-  zipia retest --run-dir runs/task_demo --json
-
 Classifies each finding as: Still reproducible / Fixed / Cannot confirm.
 
 Options:
@@ -10025,40 +9984,6 @@ Options:
 
 Good to know:
   - Updates report.json / report.md and findings history in place.
-"""
-
-DOCTOR_HELP = """ZIPIA DOCTOR - check installation and dependencies
-
-Usage:
-  zipia doctor
-
-Examples:
-  zipia doctor          # check Python, ffuf, opencode, wordlists, tools and output folder
-
-Checks:
-  - Python version and required Python packages
-  - ffuf and opencode availability
-  - Optional tools: interactsh-client, SecLists, headless browser
-  - Current folder writability
-
-Good to know:
-  - Fix any FAIL lines, then run your scan.
-  - Start a scan with: zipia -u 'http://target/search?q=FUZZ'
-"""
-
-MODELS_HELP = """ZIPIA MODELS - list models and free options
-
-Usage:
-  zipia models
-
-Examples:
-  zipia models                          # show available OpenCode models and free shortcuts
-  zipia -u 'http://target/FUZZ' --free  # auto-pick a free model with failover
-  zipia -u 'http://target/FUZZ' --model opencode-go
-
-Good to know:
-  - Default brain: DeepSeek V4.1 Flash 1214.
-  - Free aliases use official OpenCode / OpenCode Go providers.
 """
 
 
@@ -10212,9 +10137,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     if raw_args and raw_args[0] in ("examples", "help-examples"):
         print(EXAMPLES_TEXT)
         return 0
-    if not raw_args or raw_args[0] in ("-h", "--help", "--h"):
-        print(TOP_HELP)
-        return 0 if raw_args else 1
     # Beginner-friendly shorthand: `zipia -u URL` or `zipia https://site/FUZZ`
     subcommands = {"fuzz", "auth", "task", "retest", "doctor", "models"}
     if (
@@ -10241,14 +10163,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--version", action="version", version=f"zipia {TOOL_VERSION}")
-    sub = ap.add_subparsers(dest="command", metavar="COMMAND")
+    sub = ap.add_subparsers(dest="command")
 
-    sub.add_parser("doctor", help=argparse.SUPPRESS)
-    sub.add_parser("models", help=argparse.SUPPRESS)
+    sub.add_parser("doctor", help="check installation and dependencies")
+    sub.add_parser("models", help="list models and free options")
 
     fuzz_p = sub.add_parser(
         "fuzz",
-        help=argparse.SUPPRESS,
+        help="map, fuzz, verify and report",
         usage="zipia fuzz -u <target-with-FUZZ> [options]",
     )
     add_scan_options(fuzz_p)
@@ -10259,7 +10181,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     auth_p = sub.add_parser(
         "auth",
-        help=argparse.SUPPRESS,
+        help="test login and registration",
         usage="zipia auth -u <url> [options]",
     )
     auth_p.add_argument("-u", "--url", required=True, help="target URL or base URL")
@@ -10291,7 +10213,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     task_p = sub.add_parser(
         "task",
-        help=argparse.SUPPRESS,
+        help="planner + workers prove a --goal",
         usage="zipia task -u <target-url> --goal '<goal>' [options]",
         description="Planner dispatches intents; workers run Zipia and write back facts, findings and graphs.",
     )
@@ -10320,7 +10242,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     retest_p = sub.add_parser(
         "retest",
-        help=argparse.SUPPRESS,
+        help="re-test saved findings",
         usage="zipia retest --run-dir <task-run-dir> [options]",
     )
     retest_p.add_argument("--run-dir", required=True, help="task run directory containing findings/findings_workflow.json")
@@ -10330,10 +10252,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     retest_p.add_argument("-v", "--verbose", action="store_true")
     retest_p.set_defaults(timeout=10.0, delay=0.0, all_findings=False)
 
-    # Beginner-friendly help: every command owns a short help + examples.
-    # Accept -h, --help and --h for commands that also have --header/--hard.
-    if raw_args and raw_args[0] in ("fuzz", "auth", "task", "retest", "doctor", "models") and any(
-        flag in raw_args[1:] for flag in ("-h", "--help", "--h")
+    # Beginner-friendly help: short curated text by default, complete argparse
+    # reference only when explicitly requested with --help-all.
+    if raw_args and raw_args[0] in ("fuzz", "auth", "task", "retest") and any(
+        flag in raw_args for flag in ("-h", "--help")
     ):
         cmd = raw_args[0]
         print(
@@ -10342,8 +10264,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "auth": AUTH_HELP,
                 "task": TASK_HELP,
                 "retest": RETEST_HELP,
-                "doctor": DOCTOR_HELP,
-                "models": MODELS_HELP,
             }[cmd]
         )
         return 0
