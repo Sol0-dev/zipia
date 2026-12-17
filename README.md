@@ -83,6 +83,8 @@ zipia -u 'http://target.local/search?q=FUZZ' --silent --rounds 2 --count 8
 
 Reports are written to `runs/<timestamp>/report.md` and `report.json`.
 
+Beginner help stays short: `zipia --help`, `zipia fuzz --help`, `zipia map --help`, and `zipia auth --help`. Use `zipia fuzz --help-all` (or `map --help-all` / `auth --help-all`) when you need the complete flag reference.
+
 ## Endpoint and parameter mapping
 
 Zipia maps the authorized attack surface before fuzzing (on by default). Discovery checks OpenAPI/Swagger documents first, then same-origin links/forms, JavaScript bundles, robots/sitemap and bounded GET confirmation. The map risk-tags parameters (BOLA/object-id, SSRF, LFI, injection/SQLi/XSS, state-changing, admin/auth) before spending fuzzing or LLM budget.

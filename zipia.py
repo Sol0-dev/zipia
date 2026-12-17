@@ -8137,13 +8137,18 @@ EXAMPLES_TEXT = """zipia examples - copy/paste friendly
   zipia fuzz -u 'http://target/api/notes/FUZZ' --user alice --password pass \\
       --user2 bob --password2 bobpass --authz --authz-url 'http://target/api/notes/1'
 
-5) Advanced: token / cookie sessions
+5) Map only or reuse a saved map
+  zipia map http://target --output surface_map.json
+  zipia map http://target --user alice --password pass --output surface_map.json
+  zipia fuzz --map surface_map.json
+
+6) Advanced: token / cookie sessions
   zipia fuzz -u 'http://target/api/items/FUZZ' \\
       --user1-bearer @token1.txt --user2-bearer @token2.txt --authz --authz-only
   zipia fuzz -u 'http://target/api/items/FUZZ' \\
       --user1-cookie @cookie1.txt --user2-cookie @cookie2.txt --authz --authz-only
 
-6) Advanced: more coverage / models / custom endpoint
+7) Advanced: more coverage / models / custom endpoint
   zipia -u 'http://target/FUZZ' -owasp
   zipia -u 'http://target/FUZZ' -apisec
   zipia -u 'http://target/FUZZ' -webapi
@@ -8152,13 +8157,13 @@ EXAMPLES_TEXT = """zipia examples - copy/paste friendly
   zipia -u 'http://target/FUZZ' --model opencode/deepseek-v4.1-flash-free   # free model when available
   zipia -u 'http://target/FUZZ' --api-base https://api.example.com/v1 --llm-api-key KEY --api-model my-model
 
-7) Free models / OpenCode default (no paid model needed)
+8) Free models / OpenCode default (no paid model needed)
   zipia models                                                     # list available models + free options
   zipia -u 'http://target/FUZZ' --free                             # auto-pick free model with failover
   zipia -u 'http://target/FUZZ' --model opencode                   # OpenCode default provider (free)
   zipia -u 'http://target/FUZZ' --model opencode-go                # OpenCode Go free models first
 
-8) Advanced: optional verification extras / preview
+9) Advanced: optional verification extras / preview
   zipia fuzz -u 'http://target/fetch?url=FUZZ' --ssrf --oast interactsh
   zipia -u 'http://target/FUZZ' --race-oracle --browser-oracle
   zipia -u 'http://target/FUZZ' --second-order-url 'http://target/profile' --second-order-delay 2
@@ -8175,13 +8180,128 @@ BEGINNER_EPILOG = """Examples (start here):
   zipia fuzz -u 'http://target/search?q=FUZZ' --try-harder
 
 Good to know:
-  - Deep discovery (novelty exploration, feedback-guided mutation, timing/DOM oracles, state graph) is ON by default.
+  - Mapping, deep discovery, feedback mutation, oracles and the state graph are ON by default.
   - --register creates test accounts; --user/--password uses an existing account.
-  - --try-harder = one-flag deeper run; -prompt "..." = custom AI instruction (follow or avoid).
+  - --try-harder = deeper run; -prompt "..." = custom AI instruction (follow or avoid).
   - Reports are saved in runs/<timestamp>/report.md; add --silent for automation.
+  - Full option list: zipia fuzz --help-all
   - Check your setup anytime: zipia doctor
   - Free models: --free / --model opencode / --model opencode-go; list all with: zipia models
-  More examples: zipia examples  
+  - More examples: zipia examples
+"""
+
+FUZZ_HELP = """ZIPIA FUZZ - map the target, test it with an AI brain, verify and report
+
+Usage:
+  zipia <target-with-FUZZ> [options]
+  zipia fuzz -u <target-with-FUZZ> [options]
+  zipia fuzz --map surface_map.json [options]
+
+Start here:
+  zipia -u 'http://target.local/search?q=FUZZ'
+  zipia -u 'http://target.local/search?q=FUZZ' --try-harder
+  zipia -u 'http://target.local/FUZZ' -prompt "focus on IDOR; avoid admin writes"
+  zipia fuzz -u 'http://target.local/FUZZ' --register --authz
+  zipia fuzz -u 'http://target.local/search?q=FUZZ' --dry-run
+
+Common options:
+  -u, --url URL          Target URL containing FUZZ
+  -X, --method METHOD    HTTP method (default GET)
+  -d, --data DATA        Request body containing FUZZ
+  -H, --header HEADER    Extra request header, repeatable
+  -prompt "..."          Custom AI instruction (focus or avoid)
+  --try-harder           Deeper run with more rounds and payloads
+  --dry-run              Preview the payload plan without sending requests
+  --rounds N             Number of AI rounds (default 2)
+  --count N              AI payloads per round (default 12)
+  --map [FILE]           Map first (ON); pass surface_map.json to reuse a map
+  --no-map               Skip mapping and fuzz only the seed FUZZ point
+  --register             Auto-create test account(s)
+  --user/--password      Log in with an existing account
+  --authz                Test IDOR/BOLA between two accounts
+  --free                 Auto-pick a free model
+  --model NAME           Choose a specific model
+  --output DIR           Output folder (default runs/<timestamp>)
+  -q, --silent           Quiet progress; reports are still written
+  -v, --verbose          Show detailed progress
+
+Good to know:
+  - Mapping, novelty, feedback mutation, oracles and the state graph are ON by default.
+  - Reports: report.md, report.json, report.html and report.pdf in the output folder.
+  - The surface map is saved to hits/surface_map.json.
+  - Need wordlists, OWASP modes, SSRF, cookies or tuning flags? See all flags:
+      zipia fuzz --help-all
+  - More copy/paste examples: zipia examples
+  - Check setup: zipia doctor
+"""
+
+MAP_HELP = """ZIPIA MAP - discover endpoints and parameters, save a reusable surface map
+
+Usage:
+  zipia map <target> [options]
+  zipia map -u <target> --output surface_map.json
+
+Start here:
+  zipia map http://target.local --output surface_map.json
+  zipia map http://target.local --user alice --password pass --output surface_map.json
+  zipia fuzz --map surface_map.json
+
+Common options:
+  -u, --url URL          Target URL (FUZZ is not required)
+  -X, --method METHOD    HTTP method (default GET)
+  -d, --data DATA        Request body
+  -H, --header HEADER    Extra request header, repeatable
+  --request FILE         Raw HTTP request file
+  --user/--password      Authenticate while mapping
+  --register             Auto-create an account while mapping
+  --output PATH          Folder or .json file (default runs/map_<time>/surface_map.json)
+  --map-depth N          Crawl depth (default 2)
+  --map-max-endpoints N  Max endpoints kept (default 25)
+  --pairwise-max N       Bounded pairwise probes to plan (default 6)
+  --no-pairwise          Disable pairwise probing
+  --timeout N            HTTP timeout seconds (default 10)
+  --insecure             Disable TLS verification
+  -q, --silent           Quiet output
+  -v, --verbose          Show discovered endpoints and risk tags
+
+Good to know:
+  - Mapping is GET-only and stays on the same origin.
+  - Every endpoint and parameter gets risk tags before any fuzzing.
+  - Save the map, then reuse it with: zipia fuzz --map surface_map.json
+  - Need all flags? zipia map --help-all
+"""
+
+AUTH_HELP = """ZIPIA AUTH - test automatic login and registration
+
+Usage:
+  zipia auth -u <url> [options]
+
+Start here:
+  zipia auth -u http://target.local --user alice --password pass
+  zipia auth -u http://target.local --register --show-credentials
+  zipia auth -u http://target.local --cookie 'session=abc'
+  zipia auth -u http://target.local --bearer @token.txt
+
+Common options:
+  -u, --url URL          Target URL or base URL
+  -X, --method METHOD    HTTP method (default GET)
+  -d, --data DATA        Request body
+  -H, --header HEADER    Extra request header, repeatable
+  --user/--password      Existing account
+  --register             Auto-register an account
+  --cookie/--bearer      Raw session credential (@file, env:VAR, $VAR)
+  --user2/--password2    Second account for authz checks
+  --authz                Verify the two-account authorization flow
+  --show-credentials     Show generated passwords
+  --timeout N            HTTP timeout seconds (default 10)
+  --insecure             Disable TLS verification
+  -q, --silent           Quiet output
+  -v, --verbose          Show detailed auth steps
+
+Good to know:
+  - Secrets are redacted unless --show-credentials is set.
+  - The output JSON is safe to copy into your own tests.
+  - Need all flags? zipia auth --help-all
 """
 
 
@@ -8428,26 +8548,54 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("doctor", help="check installation & dependencies (Python, ffuf, opencode, SecLists, interactsh, browser)")
     sub.add_parser("models", help="list configured OpenCode models and free-model shortcuts")
 
-    fuzz_p = sub.add_parser("fuzz", help="run smart adaptive fuzzing with authentication/authorization")
+    fuzz_p = sub.add_parser(
+        "fuzz",
+        help="run map-first fuzzing with authentication and authorization testing",
+        usage="zipia fuzz -u <target-with-FUZZ> [options]",
+    )
     add_scan_options(fuzz_p)
     add_auth_options(fuzz_p)
 
     fuzz_p.epilog = epilog
     fuzz_p.formatter_class = argparse.RawDescriptionHelpFormatter
 
-    map_p = sub.add_parser("map", help="map endpoints/parameters only and save a reusable surface_map.json")
+    map_p = sub.add_parser(
+        "map",
+        help="map endpoints and parameters only, then save a reusable surface_map.json",
+        usage="zipia map <target> [options]",
+    )
     map_p.add_argument("target", nargs="?", help="target URL (alias for -u/--url; FUZZ is not required)")
-    add_scan_options(map_p)
+    map_p.add_argument("-u", "--url", help="target URL")
+    map_p.add_argument("-X", "--method", help="HTTP method (default GET)")
+    map_p.add_argument("-d", "--data", help="request body")
+    map_p.add_argument("-H", "--header", action="append", help="extra request header, repeatable")
+    map_p.add_argument("--request", help="raw HTTP request file")
+    map_p.add_argument("--request-proto", default="https", help="scheme for --request (default https)")
+    map_p.add_argument("--map-depth", type=int, default=2, help="same-origin crawl depth (default 2)")
+    map_p.add_argument("--map-max-pages", type=int, default=20, help="max pages fetched (default 20)")
+    map_p.add_argument("--map-max-endpoints", type=int, default=25, help="max endpoints kept (default 25)")
+    map_p.add_argument("--map-max-targets", type=int, default=20, help="max test targets (default 20)")
+    map_p.add_argument("--map-max-params", type=int, default=8, help="max parameters per endpoint (default 8)")
+    map_p.add_argument("--map-max-js-assets", type=int, default=8, help="max JS bundles parsed (default 8)")
+    map_p.add_argument("--pairwise-max", type=int, default=6, help="bounded pairwise probes to plan (default 6)")
+    map_p.add_argument("--no-pairwise", action="store_true", help="disable pairwise probe planning")
+    map_p.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
+    map_p.add_argument("--output", default=None, help="output folder or .json file")
+    map_p.add_argument("-q", "--silent", action="store_true", help="quiet output")
+    map_p.add_argument("-v", "--verbose", action="store_true", help="show discovered endpoints and risk tags")
     add_auth_options(map_p)
     map_p.epilog = """Examples:
-  zipia map http://target.local
-  zipia map -u 'http://target.local/search?q=test' --user alice --password pass --output surface_map.json
-  zipia fuzz -u 'http://target.local' --map surface_map.json
-  zipia fuzz --map surface_map.json   # uses seed_url saved in the map
+  zipia map http://target.local --output surface_map.json
+  zipia map -u 'http://target.local/search?q=test' --user alice --password pass
+  zipia fuzz --map surface_map.json
 """
     map_p.formatter_class = argparse.RawDescriptionHelpFormatter
 
-    auth_p = sub.add_parser("auth", help="test automatic authentication/registration only")
+    auth_p = sub.add_parser(
+        "auth",
+        help="test automatic authentication and registration only",
+        usage="zipia auth -u <url> [options]",
+    )
     auth_p.add_argument("-u", "--url", required=True, help="target URL containing FUZZ or base URL")
     auth_p.add_argument("-X", "--method", help="HTTP method (default GET)")
     auth_p.add_argument("-d", "--data", help="request body")
@@ -8469,9 +8617,21 @@ def main(argv: Optional[List[str]] = None) -> int:
   zipia auth -u 'http://target' --user alice --password pass
   zipia auth -u 'http://target' --register --show-credentials
   zipia auth -u 'http://target' --user1-bearer @token1.txt --user2-bearer @token2.txt
-  More examples: zipia examples  
+  More examples: zipia examples
 """
     auth_p.formatter_class = argparse.RawDescriptionHelpFormatter
+
+    # Beginner-friendly help: short curated text by default, complete argparse
+    # reference only when explicitly requested with --help-all.
+    if raw_args and raw_args[0] in ("fuzz", "map", "auth") and any(
+        flag in raw_args for flag in ("-h", "--help", "--help-all")
+    ):
+        cmd = raw_args[0]
+        if "--help-all" in raw_args:
+            {"fuzz": fuzz_p, "map": map_p, "auth": auth_p}[cmd].print_help()
+        else:
+            print({"fuzz": FUZZ_HELP, "map": MAP_HELP, "auth": AUTH_HELP}[cmd])
+        return 0
 
     args = ap.parse_args(raw_args)
     if not args.command:
