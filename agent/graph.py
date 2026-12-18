@@ -157,6 +157,34 @@ def atomic_write_json(path: str, data: Any, mode: Optional[int] = None) -> None:
                 pass
 
 
+def cleanup_stale_temp_files(directory: str, *, max_age_seconds: float = 300.0) -> int:
+    """Remove stale ``*.tmp.*`` atomic-write leftovers from a run/company dir."""
+    removed = 0
+    try:
+        if not directory or not os.path.isdir(directory):
+            return 0
+        now = time.time()
+        for name in os.listdir(directory):
+            if ".tmp." not in name and not name.startswith("."):
+                continue
+            if name.startswith(".") and ".tmp" not in name:
+                continue
+            path = os.path.join(directory, name)
+            try:
+                if not os.path.isfile(path):
+                    continue
+                age = now - os.path.getmtime(path)
+                if max_age_seconds is not None and age < float(max_age_seconds):
+                    continue
+                os.unlink(path)
+                removed += 1
+            except OSError:
+                continue
+    except Exception:
+        return removed
+    return removed
+
+
 def normalize_endpoint_template(raw: str) -> Tuple[str, str]:
     """Return ``(host[:port], path_template)`` using Zipia's intent normalization.
 
@@ -1395,7 +1423,9 @@ class ExplorationGraph:
         if not param and query_names:
             param = "+".join(query_names)
             location = location or "query"
-        return f"{direction}|{method}|{host}{path}|{location}:{param}".lower()
+        category = str(d.get("category") or spec.get("category") or "").strip().lower()
+        cat_suffix = f"|cat:{category}" if category and category not in ("generic",) else ""
+        return f"{direction}|{method}|{host}{path}|{location}:{param}{cat_suffix}".lower()
 
     def check_duplicate_intent(self, summary: str, data: Optional[Dict[str, Any]]) -> Optional[Dict[str, str]]:
         """Return {'id', 'reason'} when an intent would duplicate prior work."""

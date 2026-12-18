@@ -34,11 +34,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import quote, unquote, unquote_plus, urljoin, urlparse
+from urllib.parse import quote, unquote, unquote_plus, urljoin, urlparse, urlunparse
 
 import requests
 
 import zipia_egress
+import zipia_state
 import zipia_v7
 from zipia_auth import (
     Identity,
@@ -151,7 +152,7 @@ from agent.encoding import (
     generate_encoding_variants,
     summarize_encoding_library,
 )
-from agent.findings import FLAG_RE, promote_anomaly_finding
+from agent.findings import FLAG_RE, analyze_json_sensitive_exposure, promote_anomaly_finding, render_report_html
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROVIDER_PATH = os.path.join(SCRIPT_DIR, "zipia_input.py")
@@ -234,12 +235,12 @@ _CRED_KEY_PATTERN = (
     r"|[A-Z][A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY))"
 )
 CREDENTIAL_JSON_RE = re.compile(
-    r'"(?P<key>(?:[A-Za-z0-9_-]*)(?:password|passwd|secret|token|api[_-]?key|apikey|credential|private_key|encryption_key))"'
+    r'"(?P<key>(?:[A-Za-z0-9_-]*)(?:passwords?|passwd|secrets?|tokens?|credentials?|api[_-]?key|apikey|private_key|encryption_key))"'
     r'\s*:\s*"(?P<val>[^"\r\n]{6,})"',
     re.I,
 )
 CREDENTIAL_JSON_REDACT_RE = re.compile(
-    r'("(?P<key>(?:[A-Za-z0-9_-]*)(?:password|passwd|secret|token|api[_-]?key|apikey|credential|private_key|encryption_key))"'
+    r'("(?P<key>(?:[A-Za-z0-9_-]*)(?:passwords?|passwd|secrets?|tokens?|credentials?|api[_-]?key|apikey|private_key|encryption_key))"'
     r'\s*:\s*")[^"\r\n]*(")',
     re.I,
 )
@@ -252,7 +253,7 @@ CREDENTIAL_ENV_REDACT_RE = re.compile(
     r"(?P<quote>['\"]?)(?P<val>[^\s'\"<>&,;]+)(?P=quote)"
 )
 CREDENTIAL_PLACEHOLDER_RE = re.compile(
-    r"^(?:\*+|x{3,}|<[^>]*>|\$\{[^}]*\}|%?\(?[^)]*\)?s|null|none|true|false|undefined|"
+    r"^(?:\*+|x{3,}|<[^>]*>|\$\{[^}]*\}|%s|%\([^)]*\)s|null|none|true|false|undefined|"
     r"redacted|todo|changeme|change_me|change-me|example|placeholder|your[_-]?[a-z0-9_-]*|"
     r"abc123|123456|password|passwd|secret|token|dummy|sample|testing?)$",
     re.I,
@@ -267,6 +268,7 @@ DETERMINISTIC_CONTENT_SIGNALS = {
     "possible_unescaped_xss_reflection",
     "verbose_error_disclosure",
     "possible_auth_bypass",
+    "flag_exposure",
 }
 BODY_CANARY_SIGNAL_PREFIXES = (
     "sql_error_signature:",
@@ -359,6 +361,39 @@ def target_from_spec(spec: Dict[str, Any], fallback_headers: Optional[Iterable[T
         risk_tags=[str(t) for t in (spec.get("tags") or spec.get("risk_tags") or [])],
         risk_score=int(spec.get("risk_score") or 0) if str(spec.get("risk_score") or "0").isdigit() else 0,
     )
+
+
+def _dedupe_fuzz_targets(targets: List["FuzzTarget"], seed_url: str = "") -> List["FuzzTarget"]:
+    """Dedupe fuzz targets by canonical template and drop seed-placeholder artifacts."""
+    out: List[FuzzTarget] = []
+    seen: set = set()
+    seed_path_kw = False
+    seed_test_prefix = ""
+    try:
+        sp = urlparse(str(seed_url or ""))
+        if "FUZZ" in (sp.path or ""):
+            seed_path_kw = True
+            seed_test_prefix = urlunparse((sp.scheme, sp.netloc, (sp.path or "").replace("FUZZ", "test"), "", "", "")).rstrip("/")
+    except Exception:
+        seed_path_kw = False
+    for t in targets or []:
+        try:
+            u = str(t.template.url or "")
+            if seed_path_kw and seed_test_prefix and u != seed_url:
+                if u == seed_test_prefix or u.startswith(seed_test_prefix + "/") or u.startswith(seed_test_prefix + "?"):
+                    continue
+            kw = str(t.template.keyword or "FUZZ")
+            norm_url = u.replace(kw, "__ZIPIA_FUZZ__")
+            norm_data = str(t.template.data).replace(kw, "__ZIPIA_FUZZ__") if t.template.data is not None else ""
+            norm_headers = tuple(sorted((str(k).lower(), str(v).replace(kw, "__ZIPIA_FUZZ__")) for k, v in t.template.headers))
+            key = (str(t.template.method or "GET").upper(), norm_url, norm_data, norm_headers)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(t)
+        except Exception:
+            out.append(t)
+    return out
 
 
 def seed_fuzz_target(tmpl: RequestTemplate) -> FuzzTarget:
@@ -999,6 +1034,9 @@ def extract_signal_markers(body: str) -> Dict[str, str]:
     dir_marker = detect_directory_listing_marker(body)
     if dir_marker:
         markers["directory_listing_detected"] = dir_marker
+    flag_m = FLAG_RE.search(body)
+    if flag_m:
+        markers["flag_exposure"] = flag_m.group(0)[:200]
     key_m = PRIVATE_KEY_MARKER_RE.search(body)
     if key_m:
         markers["private_key_material"] = key_m.group(0)[:120]
@@ -1291,6 +1329,8 @@ def canary_signals(
     # High-precision deterministic content signals.
     if detect_directory_listing_marker(body):
         signals.append("directory_listing_detected")
+    if body and FLAG_RE.search(body):
+        signals.append("flag_exposure")
     if body and PRIVATE_KEY_MARKER_RE.search(body):
         signals.append("private_key_material")
     if body:
@@ -1489,6 +1529,41 @@ def _ensure_subdir(out_dir: str, name: str) -> str:
     path = os.path.join(out_dir, name)
     os.makedirs(path, mode=0o700, exist_ok=True)
     return path
+
+
+def _v7_init_state_store(output_dir: str, *, legacy_root: Optional[str] = None) -> tuple:
+    """Create the shared ZIPIA v7 persistent state store and backfill legacy files."""
+    state_dir = os.environ.get("ZIPIA_V7_STATE_DIR") or os.path.join(output_dir, "state")
+    store = zipia_state.StateStore(state_dir)
+    migration: Dict[str, Any] = {}
+    try:
+        store.ensure_dir()
+        migration = store.migrate(legacy_root=legacy_root or output_dir)
+    except Exception:
+        migration = {}
+    return store, migration
+
+
+def _v7_state_snapshot(store: Any, **extra: Any) -> Dict[str, Any]:
+    """Small serializable summary of the shared state layer for reports."""
+    out: Dict[str, Any] = {"state_dir": getattr(store, "state_dir", ""), **extra}
+    try:
+        out["artifacts"] = {
+            name: {
+                "path": store.artifact_path(name),
+                "exists": bool(store.exists(name)),
+            }
+            for name in zipia_state.ARTIFACTS
+        }
+        tasks = store.task_state() if store.exists("task_state") else {}
+        out["tasks"] = {
+            "total": len(tasks.get("tasks") or {}),
+            "interrupted": len(tasks.get("interrupted") or []),
+            "recovered": len(tasks.get("recovered") or []),
+        }
+    except Exception:
+        pass
+    return out
 
 
 def run_ffuf_once(
@@ -2306,6 +2381,32 @@ def enrich_ffuf_results(
             "duration_ms": fetch_ms,
             "body_snippet": clean_body_snippet(body, 320),
             "fetch_error": fetched.get("error", ""),
+            "_request": {
+                "method": tmpl.method,
+                "url": r.get("url")
+                or (
+                    tmpl.url.replace(tmpl.keyword, payload)
+                    if tmpl.keyword in tmpl.url
+                    else tmpl.url
+                ),
+                "headers": {
+                    k: (v.replace(tmpl.keyword, payload) if tmpl.keyword in v else v)
+                    for k, v in effective_headers(tmpl, identity, base_cookie)
+                },
+                "body": (
+                    tmpl.data.replace(tmpl.keyword, payload)
+                    if tmpl.data is not None and tmpl.keyword in str(tmpl.data)
+                    else tmpl.data
+                ),
+            },
+            "_response": {
+                "status": status,
+                "headers": headers,
+                "body": body,
+                "length": fetched.get("length"),
+                "content_type": content_type or "",
+                "error": fetched.get("error", ""),
+            },
         }
         if target_meta:
             for key in (
@@ -2317,6 +2418,7 @@ def enrich_ffuf_results(
                 "location",
                 "target_source",
                 "target_method",
+                "url_template",
                 "risk_tags",
                 "risk_score",
             ):
@@ -2536,6 +2638,20 @@ def derive_owasp_refs(category: str, title: str) -> List[str]:
             "CWE-538",
             "CWE-200",
         ]
+    if any(k in text for k in ("password hash", "deluxe token", "deluxetoken", "admin role", "embedded user", "embedded object")) and any(
+        k in text for k in ("password", "credential", "token", "exposure", "embedded")
+    ):
+        return [
+            "API3:2023",
+            "OWASP-Top10-2025-A01",
+            "OWASP-Top10-2025-A04",
+            "WSTG-v42-ATHZ-02",
+            "WSTG-APIT-03",
+            "CWE-200",
+            "CWE-522",
+            "CWE-916",
+            "CWE-359",
+        ]
     if any(
         k in text
         for k in (
@@ -2549,12 +2665,15 @@ def derive_owasp_refs(category: str, title: str) -> List[str]:
         )
     ):
         return [
-            "WSTG-v42-CONF-07",
-            "API8:2023",
-            "OWASP-Top10-2025-A02",
-            "OWASP-Top10-2025-A05",
-            "CWE-538",
+            "API3:2023",
+            "OWASP-Top10-2025-A01",
+            "OWASP-Top10-2025-A04",
+            "WSTG-v42-ATHZ-02",
+            "WSTG-APIT-03",
             "CWE-200",
+            "CWE-522",
+            "CWE-916",
+            "CWE-359",
         ]
     if any(k in text for k in ("nosql", "no-sql", "mongo")):
         return ["WSTG-v42-INPV-05", "OWASP-Top10-2025-A05", "CWE-943"]
@@ -2790,7 +2909,29 @@ def normalize_finding(raw: Any) -> Optional[Dict[str, Any]]:
             "cors": "Validate Origin against an exact allowlist; never combine reflected origins with credentials.",
             "info": "Return generic error responses and avoid exposing stack traces or query details.",
         }
-        recommendation = defaults.get(fam, "Validate input server-side, apply least privilege, and add regression tests for this case.")
+        ttl_low = f"{category} {title}".lower()
+        if any(
+            k in ttl_low
+            for k in (
+                "password hash",
+                "deluxe token",
+                "deluxetoken",
+                "sensitive credential",
+                "credential material",
+                "sensitive data exposure",
+                "excessive data",
+            )
+        ):
+            recommendation = (
+                "Enforce authentication and object-level authorization on the endpoint; replace raw model "
+                "serialization with explicit response DTOs/field allowlists; migrate password storage to salted "
+                "adaptive hashing (Argon2id/bcrypt/scrypt) instead of unsalted MD5; rotate exposed credentials/tokens; "
+                "tighten CORS to explicit trusted origins; add regression tests for the exposure."
+            )
+        else:
+            recommendation = defaults.get(
+                fam, "Validate input server-side, apply least privilege, and add regression tests for this case."
+            )
     out = {
         "title": str(redact_sensitive_text(title))[:200],
         "severity": sev,
@@ -3776,6 +3917,91 @@ def merge_findings(existing: List[Dict[str, Any]], new_raw: Iterable[Any]) -> Li
     return existing
 
 
+# v7 canonical evidence intelligence (new zipia_evidence.py is the source of
+# truth for evidence binding, confidence levels, precision tracking and
+# retest feedback; rebind the legacy in-file definitions so all runtime code
+# and public exports use the canonical implementation when ZIPIA_V7 is on).
+_legacy_finding_bound_evidence = finding_bound_evidence
+_legacy_independent_corroboration = independent_corroboration
+_legacy_evaluate_evidence = evaluate_evidence
+_legacy_assign_promotion_tier = assign_promotion_tier
+_legacy_baseline_drift_check = baseline_drift_check
+_legacy_enforce_baseline_drift_protection = enforce_baseline_drift_protection
+_legacy_reproduction_history = reproduction_history
+_legacy_record_reproduction = record_reproduction
+_legacy_root_cause_key = root_cause_key
+_legacy_apply_evidence_intelligence = apply_evidence_intelligence
+_legacy_merge_findings = merge_findings
+_legacy_same_root_cause = _same_root_cause
+_legacy_normalize_finding = normalize_finding
+_legacy_outcome_feedback_store = OutcomeFeedbackStore
+_legacy_baseline_tracker = BaselineTracker
+
+from zipia_evidence import (  # noqa: E402
+    BaselineTracker as _CanonicalBaselineTracker,
+    CONFIRMED_OUTCOMES as _CANONICAL_CONFIRMED_OUTCOMES,
+    CONFIRMED_PROMOTION_TIERS as _CANONICAL_CONFIRMED_TIERS,
+    CONFIDENCE_LEVEL_RANK,
+    CONFIDENCE_LEVELS,
+    FALSE_POSITIVE_OUTCOMES as _CANONICAL_FALSE_POSITIVE_OUTCOMES,
+    MAX_RETEST_ATTEMPTS,
+    OutcomeFeedbackStore as _CanonicalOutcomeFeedbackStore,
+    PROMOTION_TIERS as _CANONICAL_PROMOTION_TIERS,
+    apply_evidence_intelligence as _canonical_apply_evidence_intelligence,
+    assign_promotion_tier as _canonical_assign_promotion_tier,
+    baseline_drift_check as _canonical_baseline_drift_check,
+    cheap_anomaly_retest,
+    classify_confidence_level,
+    compute_precision,
+    confidence_level,
+    enforce_baseline_drift_protection as _canonical_enforce_baseline_drift_protection,
+    evaluate_evidence as _canonical_evaluate_evidence,
+    finding_bound_evidence as _canonical_finding_bound_evidence,
+    independent_corroboration as _canonical_independent_corroboration,
+    merge_findings as _canonical_merge_findings,
+    normalize_finding as _canonical_normalize_finding,
+    _same_root_cause as _canonical_same_root_cause,
+    oracle_corroboration,
+    precision_summary,
+    record_reproduction as _canonical_record_reproduction,
+    record_retest_feedback,
+    reproduction_history as _canonical_reproduction_history,
+    retest_anomaly,
+    root_cause_key as _canonical_root_cause_key,
+)
+
+PROMOTION_TIERS = _CANONICAL_PROMOTION_TIERS
+CONFIRMED_PROMOTION_TIERS = _CANONICAL_CONFIRMED_TIERS
+BaselineTracker = _CanonicalBaselineTracker
+OutcomeFeedbackStore = _CanonicalOutcomeFeedbackStore
+
+
+def _v7_evidence_dispatch(canonical: Any, legacy: Any, name: str) -> Any:
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        return canonical(*args, **kwargs) if _evidence_v7_on() else legacy(*args, **kwargs)
+
+    _wrapped.__name__ = name
+    _wrapped.__doc__ = getattr(canonical, "__doc__", "")
+    _wrapped._canonical = canonical  # type: ignore[attr-defined]
+    _wrapped._legacy = legacy  # type: ignore[attr-defined]
+    return _wrapped
+
+
+normalize_finding = _v7_evidence_dispatch(_canonical_normalize_finding, _legacy_normalize_finding, "normalize_finding")
+finding_bound_evidence = _v7_evidence_dispatch(_canonical_finding_bound_evidence, _legacy_finding_bound_evidence, "finding_bound_evidence")
+independent_corroboration = _v7_evidence_dispatch(_canonical_independent_corroboration, _legacy_independent_corroboration, "independent_corroboration")
+evaluate_evidence = _v7_evidence_dispatch(_canonical_evaluate_evidence, _legacy_evaluate_evidence, "evaluate_evidence")
+assign_promotion_tier = _v7_evidence_dispatch(_canonical_assign_promotion_tier, _legacy_assign_promotion_tier, "assign_promotion_tier")
+baseline_drift_check = _v7_evidence_dispatch(_canonical_baseline_drift_check, _legacy_baseline_drift_check, "baseline_drift_check")
+enforce_baseline_drift_protection = _v7_evidence_dispatch(_canonical_enforce_baseline_drift_protection, _legacy_enforce_baseline_drift_protection, "enforce_baseline_drift_protection")
+reproduction_history = _v7_evidence_dispatch(_canonical_reproduction_history, _legacy_reproduction_history, "reproduction_history")
+record_reproduction = _v7_evidence_dispatch(_canonical_record_reproduction, _legacy_record_reproduction, "record_reproduction")
+root_cause_key = _v7_evidence_dispatch(_canonical_root_cause_key, _legacy_root_cause_key, "root_cause_key")
+apply_evidence_intelligence = _v7_evidence_dispatch(_canonical_apply_evidence_intelligence, _legacy_apply_evidence_intelligence, "apply_evidence_intelligence")
+merge_findings = _v7_evidence_dispatch(_canonical_merge_findings, _legacy_merge_findings, "merge_findings")
+_same_root_cause = _v7_evidence_dispatch(_canonical_same_root_cause, _legacy_same_root_cause, "_same_root_cause")
+
+
 def dedupe_observed_hits(items: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Canonical dedupe for the observed-hits ledger/counts."""
     seen: set = set()
@@ -3804,6 +4030,9 @@ def _deterministic_marker(hit: Dict[str, Any], signal: str, snippet: str) -> str
         return str(redact_sensitive_text(str(markers.get(signal))))[:120]
     if signal == "directory_listing_detected":
         return detect_directory_listing_marker(snippet) or "Index of /"
+    if signal == "flag_exposure":
+        m = FLAG_RE.search(snippet)
+        return m.group(0)[:120] if m else "flag-shaped token"
     if signal == "private_key_material":
         m = PRIVATE_KEY_MARKER_RE.search(snippet)
         return m.group(0)[:120] if m else "PRIVATE KEY"
@@ -3915,6 +4144,7 @@ def promote_deterministic_findings(
             marker: str,
             snippet: str,
             candidate_payload: str = "",
+            evidence_override: str = "",
         ) -> None:
             use_payload = candidate_payload or payload
             cand_key = (family, use_payload.strip())
@@ -3930,7 +4160,7 @@ def promote_deterministic_findings(
                 if _deterministic_covered(f, family, use_payload, target_label):
                     return
             seen_candidates.add(cand_key)
-            evidence = (
+            evidence = evidence_override or (
                 f"HTTP {status}, {length}B; signal={signal}; marker={marker}; "
                 f"snippet={snippet!r}"
             )
@@ -3991,22 +4221,95 @@ def promote_deterministic_findings(
                     marker,
                     snippet,
                 )
-            elif signal == "sensitive_credential_material":
+            elif signal == "flag_exposure":
                 marker = _deterministic_marker(hit, signal, raw_snippet)
                 snippet = str(redact_sensitive_text(redacted_snippet_around(raw_snippet, marker, limit=220)))
+                shown = target_path[:120] if target_path and target_path != "(unknown)" else (target_label or "endpoint")
                 add_candidate(
                     "sensitive-data",
                     "sensitive_data_exposure",
-                    "Sensitive credential material exposed in HTTP response at "
-                    f"{target_path[:120]}"
-                    + (f" (payload {payload[:100]})" if payload and payload != "__zipia_baseline__" else ""),
+                    f"Flag-shaped sensitive token exposed in HTTP response at {shown}",
                     "high",
-                    0.93,
-                    "Rotate the exposed credentials immediately, remove secrets from responses "
-                    "and source, and load them from a secrets manager.",
+                    0.94,
+                    "Remove flag-shaped secrets/tokens from public responses, rotate exposed values, "
+                    "and enforce access control on the data source.",
                     signal,
                     marker,
                     snippet,
+                    evidence_override=f"HTTP {status}, {length}B; signal={signal}; observed_flag={marker}; snippet={snippet!r}",
+                )
+            elif signal == "sensitive_credential_material":
+                marker = _deterministic_marker(hit, signal, raw_snippet)
+                snippet = str(redact_sensitive_text(redacted_snippet_around(raw_snippet, marker, limit=220)))
+                exposure = None
+                try:
+                    resp_obj = hit.get("_response") if isinstance(hit.get("_response"), dict) else {}
+                    raw_full = str(resp_obj.get("body") or hit.get("body") or raw_snippet)
+                    exp_headers = resp_obj.get("headers") if isinstance(resp_obj.get("headers"), dict) else {}
+                    if raw_full.strip().startswith(("{", "[")):
+                        exposure = analyze_json_sensitive_exposure(raw_full, exp_headers)
+                except Exception:
+                    exposure = None
+                title = (
+                    "Sensitive credential material exposed in HTTP response at "
+                    f"{target_path[:120]}"
+                    + (f" (payload {payload[:100]})" if payload and payload != "__zipia_baseline__" else "")
+                )
+                recommendation = (
+                    "Rotate the exposed credentials immediately, remove secrets from responses "
+                    "and source, and load them from a secrets manager."
+                )
+                evidence_override = ""
+                if exposure and (
+                    exposure.get("weak_md5_password_count")
+                    or exposure.get("admin_account_count")
+                    or exposure.get("deluxe_token_value_count")
+                ):
+                    parts = []
+                    if exposure.get("weak_md5_password_count"):
+                        parts.append("password hashes")
+                    if exposure.get("admin_account_count"):
+                        parts.append("admin role")
+                    if exposure.get("deluxe_token_value_count"):
+                        parts.append("deluxe tokens")
+                    subject = " and ".join(parts[:-1]) + (", and " + parts[-1] if len(parts) > 1 else (parts[0] if parts else "sensitive credential material"))
+                    req_obj = hit.get("_request") if isinstance(hit.get("_request"), dict) else {}
+                    req_headers = req_obj.get("headers") if isinstance(req_obj.get("headers"), dict) else {}
+                    authed = any(str(k).lower() in ("authorization", "cookie", "x-api-key") for k in req_headers)
+                    title = f"{'' if authed else 'Unauthenticated '}exposure of {subject} at {target_path[:120]}"
+                    recommendation = (
+                        "Enforce authentication and object-level authorization on the endpoint; replace raw model "
+                        "serialization with explicit response DTOs/field allowlists; migrate password storage to salted "
+                        "adaptive hashing (Argon2id/bcrypt/scrypt) instead of unsalted MD5; rotate/invalidate exposed "
+                        "credentials and deluxeToken values; tighten CORS to explicit trusted origins; add regression tests."
+                    )
+                    admin = exposure.get("representative_admin") or {}
+                    ev_lines = [
+                        f"HTTP {status}, {length}B; {exposure.get('record_count')} records in "
+                        f"`{exposure.get('record_container')}` with {exposure.get('embedded_object_count')} embedded "
+                        f"`{exposure.get('embedded_object_key')}` objects for {exposure.get('unique_account_count')} accounts.",
+                        f"Embedded fields: {', '.join(exposure.get('embedded_field_names') or [])}.",
+                        f"Admin account: id={admin.get('id', '')}, username={admin.get('username', '')}, role=admin; "
+                        f"masked password hash={exposure.get('admin_masked_password', '')}.",
+                        f"Deluxe tokens: {exposure.get('deluxe_token_value_count')} non-empty values "
+                        f"({exposure.get('unique_deluxe_token_count')} unique); representative masked value="
+                        f"{exposure.get('representative_masked_deluxe_token', '')}; representative masked password="
+                        f"{exposure.get('deluxe_masked_password', '')}.",
+                    ]
+                    if exposure.get("cors_allow_origin"):
+                        ev_lines.append(f"CORS: Access-Control-Allow-Origin: {exposure.get('cors_allow_origin')}.")
+                    evidence_override = " ".join(ev_lines)
+                add_candidate(
+                    "sensitive-data",
+                    "sensitive_data_exposure",
+                    title,
+                    "high",
+                    0.93,
+                    recommendation,
+                    signal,
+                    marker,
+                    snippet,
+                    evidence_override=evidence_override,
                 )
             elif signal == "verbose_error_disclosure":
                 marker = _deterministic_marker(hit, signal, raw_snippet)
@@ -4193,6 +4496,67 @@ def promote_deterministic_findings(
     if not new_candidates:
         return findings
     return merge_findings(findings, new_candidates)
+
+
+def passive_blindspot_review(
+    target_url: str,
+    template: Optional[RequestTemplate] = None,
+    baseline: Optional[Dict[str, Any]] = None,
+    *,
+    mapped: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Pre-fuzz observation/blindspot review of baseline and mapped surface."""
+    base = baseline if isinstance(baseline, dict) else {}
+    body = str(base.get("_raw_body") or base.get("body") or "")
+    headers = base.get("_raw_headers") if isinstance(base.get("_raw_headers"), dict) else {}
+    signals = [
+        s
+        for s in canary_signals("", body, headers=headers, target_url=target_url)
+        if s in ("flag_exposure", "sensitive_credential_material", "private_key_material", "verbose_error_disclosure")
+    ]
+    mapped = mapped if isinstance(mapped, dict) else {}
+    endpoints = mapped.get("endpoints") or []
+    forms = [
+        ep for ep in endpoints
+        if isinstance(ep, dict) and (ep.get("has_body") or any(
+            isinstance(p, dict) and p.get("location") in ("form", "json") for p in (ep.get("params") or [])
+        ))
+    ]
+    apis = [
+        ep for ep in endpoints
+        if isinstance(ep, dict) and re.search(r"/(?:api|rest|graphql|v\d+)(?:/|$)", str(ep.get("path") or ""), re.I)
+    ]
+    custom_headers = list(mapped.get("custom_headers") or [])
+    checks = {
+        "baseline_content_review": bool(body),
+        "baseline_flag_exposure": "flag_exposure" in signals,
+        "baseline_credential_exposure": "sensitive_credential_material" in signals,
+        "baseline_private_key_exposure": "private_key_material" in signals,
+        "baseline_verbose_error": "verbose_error_disclosure" in signals,
+        "forms_surface": bool(forms) or bool(template and str(getattr(template, "method", "")).upper() in ("POST", "PUT", "PATCH")),
+        "api_surface": bool(apis),
+        "custom_headers": bool(custom_headers),
+    }
+    blindspots = []
+    if base and not body:
+        blindspots.append("empty_baseline_body")
+    if signals:
+        blindspots.append("baseline_exposure_check_required")
+    if base and base.get("status") in (401, 403):
+        blindspots.append("auth_or_access_control_response")
+    if not base.get("status"):
+        blindspots.append("baseline_unreachable")
+    return {
+        "checks": checks,
+        "baseline_signals": signals,
+        "blindspots": blindspots,
+        "surfaces": {
+            "endpoints": len(endpoints),
+            "forms": len(forms),
+            "apis": len(apis),
+            "custom_headers": len(custom_headers),
+        },
+    }
 
 
 def baseline_public(baseline: Dict[str, Any]) -> Dict[str, Any]:
@@ -5203,10 +5567,16 @@ def run_fuzz(args: argparse.Namespace) -> int:
         )
     exclusive_prompt_extra = ((args.prompt_extra or "") + hard_rule).strip()
     target_hint = str(getattr(args, "url", "") or "")
+    isolated_fuzz = bool(
+        getattr(args, "fresh", False)
+        or os.environ.get("ZIPIA_ISOLATED", "").lower() in ("1", "true", "yes")
+        or os.environ.get("ZIPIA_FRESH", "").lower() in ("1", "true", "yes")
+    )
     user_prompt = resolve_goal_with_default(
         getattr(args, "goal", None),
         target_hint,
         "Find and verify security vulnerabilities",
+        allow_default=not isolated_fuzz,
     )
     args.user_prompt = user_prompt
     default_task_link = connect_default_task(
@@ -5244,6 +5614,11 @@ def run_fuzz(args: argparse.Namespace) -> int:
         print(f"[!] {preflight_error}", file=sys.stderr)
         return 2
     os.makedirs(args.output, mode=0o700, exist_ok=True)
+    try:
+        from agent.graph import cleanup_stale_temp_files as _cleanup_tmp
+        _cleanup_tmp(args.output)
+    except Exception:
+        pass
     dirs = {
         "root": args.output,
         "auth": _ensure_subdir(args.output, "auth"),
@@ -5258,11 +5633,34 @@ def run_fuzz(args: argparse.Namespace) -> int:
     if ssrf_enabled:
         dirs["oast"] = _ensure_subdir(args.output, "oast")
 
+    # v7 shared persistent state layer (testability, coverage, outcomes,
+    # novelty/decision cache, task checkpoints) with legacy backfill.
+    v7_state_store, v7_state_migration = _v7_init_state_store(args.output, legacy_root=args.output)
+    v7_recovered_tasks: List[Dict[str, Any]] = []
+    try:
+        v7_recovered_tasks = v7_state_store.resume_stale_tasks(max_age_seconds=0)
+    except Exception:
+        v7_recovered_tasks = []
+    v7_run_task_id = f"fuzz:{os.path.basename(os.path.abspath(args.output))}"
+    try:
+        v7_state_store.checkpoint_task(
+            v7_run_task_id,
+            status="in_progress",
+            phase="start",
+            metadata={"target": tmpl.url, "command": "fuzz"},
+        )
+    except Exception:
+        pass
+
     # v7 #3/#5/#6: persistent coverage ledger, phase scheduler, outcome feedback.
     coverage_ledger: Optional[CoverageLedger] = None
     coverage_ledger_path = os.path.join(args.output, "coverage_ledger.json")
     if zipia_v7.v7_enabled("coverage") or zipia_v7.v7_enabled("scheduler"):
         coverage_ledger = CoverageLedger(coverage_ledger_path, target=tmpl.url)
+        try:
+            coverage_ledger.recover_interrupted_tasks()
+        except Exception:
+            pass
     exploration_scheduler: Optional[AdaptiveExplorationScheduler] = None
     if zipia_v7.v7_enabled("scheduler"):
         exploration_scheduler = AdaptiveExplorationScheduler(
@@ -5480,8 +5878,15 @@ def run_fuzz(args: argparse.Namespace) -> int:
     endpoint_map: Dict[str, Any]
     targets: List[FuzzTarget] = []
     if map_enabled and not getattr(args, "authz_only", False):
+        exposure_session = None
         try:
             map_request_headers = dict(effective_headers(tmpl, primary, base_cookie))
+            try:
+                exposure_session = requests.Session()
+                zipia_egress.govern_session(exposure_session, namespace="exposure")
+            except Exception:
+                exposure_session = None
+            max_exposure_probes = int(os.environ.get("ZIPIA_V7_EXPOSURE_PROBES", "12") or 0)
             endpoint_map = map_target_surface(
                 {
                     "url": tmpl.url,
@@ -5500,8 +5905,14 @@ def run_fuzz(args: argparse.Namespace) -> int:
                 max_params_per_endpoint=max(1, int(getattr(args, "map_max_params", 8) or 8)),
                 max_js_assets=max(0, int(getattr(args, "map_max_js_assets", 8) or 0)),
                 pairwise_max=max(0, int(getattr(args, "pairwise_max", 6) or 0)),
+                root_domain=os.environ.get("ZIPIA_V7_ROOT_DOMAIN") or None,
+                historical_urls=os.environ.get("ZIPIA_V7_HISTORICAL_URLS_FILE") or None,
+                outcome_feedback=outcome_store,
+                exposure_session=exposure_session,
+                max_exposure_probes=max_exposure_probes,
             )
             targets = [target_from_spec(s, fallback_headers=tmpl.headers) for s in endpoint_map.get("targets") or []]
+            targets = _dedupe_fuzz_targets(targets, tmpl.url)
         except Exception as exc:
             endpoint_map = {
                 "schema_version": 1,
@@ -5518,6 +5929,12 @@ def run_fuzz(args: argparse.Namespace) -> int:
                 "elapsed_seconds": round(time.monotonic() - map_started, 3),
             }
             warnings.append(f"endpoint mapping failed, falling back to seed target: {exc}")
+        finally:
+            if exposure_session is not None:
+                try:
+                    exposure_session.close()
+                except Exception:
+                    pass
         if not targets and (
             tmpl.keyword in tmpl.url
             or tmpl.data is not None and tmpl.keyword in str(tmpl.data)
@@ -5558,6 +5975,18 @@ def run_fuzz(args: argparse.Namespace) -> int:
             coverage_ledger.record_mapping(
                 endpoint_map,
                 auth_contexts=identities_public(primary, secondary),
+            )
+        except Exception:
+            pass
+    if isinstance(endpoint_map.get("testability"), dict):
+        try:
+            v7_state_store.save_testability(
+                {
+                    "schema_version": 1,
+                    "kind": "zipia_testability_ledger",
+                    "decisions": list((endpoint_map.get("testability") or {}).get("decisions") or []),
+                    "deferred": list((endpoint_map.get("testability") or {}).get("deferred_targets") or []),
+                }
             )
         except Exception:
             pass
@@ -5632,6 +6061,81 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "--user/--password, --register (auto-create account), --cookie, or --bearer.",
             file=sys.stderr,
         )
+
+    # Baseline response exposure review (flags/credentials/private keys) must
+    # produce evidence-bound findings regardless of payload delta/stop_no_signal.
+    baseline_exposure_hits: List[Dict[str, Any]] = []
+    try:
+        _base_payload = str(baseline.get("_baseline_payload") or "__zipia_baseline__")
+        _base_raw_body = str(baseline.get("_raw_body") or "")
+        _base_raw_headers = baseline.get("_raw_headers") if isinstance(baseline.get("_raw_headers"), dict) else {}
+        _base_signals = [
+            s
+            for s in canary_signals(
+                "",
+                _base_raw_body,
+                headers=_base_raw_headers,
+                target_url=tmpl.url,
+            )
+            if s in DETERMINISTIC_CONTENT_SIGNALS
+        ]
+        if _base_signals:
+            _base_url = tmpl.url.replace(tmpl.keyword, _base_payload) if tmpl.keyword in tmpl.url else tmpl.url
+            _base_headers = {
+                k: (v.replace(tmpl.keyword, _base_payload) if tmpl.keyword in v else v)
+                for k, v in effective_headers(tmpl, primary, base_cookie)
+            }
+            _base_body = (
+                tmpl.data.replace(tmpl.keyword, _base_payload)
+                if tmpl.data is not None and tmpl.keyword in str(tmpl.data)
+                else tmpl.data
+            )
+            _base_request = {"method": tmpl.method, "url": _base_url, "headers": _base_headers, "body": _base_body}
+            _base_response = {
+                "status": baseline.get("status"),
+                "headers": _base_raw_headers,
+                "body": _base_raw_body,
+                "length": baseline.get("length"),
+                "content_type": baseline.get("content_type") or "",
+                "error": baseline.get("error") or "",
+            }
+            baseline_exposure_hits.append(
+                {
+                    "payload": "",
+                    "category": "baseline-content",
+                    "technique": "observed in benign baseline response",
+                    "rationale": "content exposure present without attacker input",
+                    "status": baseline.get("status"),
+                    "length": baseline.get("length"),
+                    "words": baseline.get("words", 0),
+                    "lines": baseline.get("lines", 0),
+                    "content_type": baseline.get("content_type") or "",
+                    "location": baseline.get("location") or "",
+                    "url": _base_url,
+                    "baseline_status": baseline.get("status"),
+                    "baseline_length": baseline.get("length"),
+                    "delta_length": 0,
+                    "signals": sorted(set(_base_signals)),
+                    "signal_markers": extract_signal_markers(_base_raw_body),
+                    "baseline_like": False,
+                    "reflected": False,
+                    "norm_hash": body_hash(str(baseline.get("norm_body") or "")),
+                    "shape_signature": baseline.get("shape_signature") or "",
+                    "body_snippet": clean_body_snippet(_base_raw_body, 320),
+                    "fetch_error": baseline.get("error") or "",
+                    "target_label": tmpl.url,
+                    "endpoint": urlparse(tmpl.url).path or "/",
+                    "target_method": tmpl.method,
+                    "url_template": tmpl.url,
+                    "_request": _base_request,
+                    "_response": _base_response,
+                    "_baseline_request": _base_request,
+                    "_baseline_response": _base_response,
+                    "score": 80.0 * len(_base_signals) + 10.0,
+                }
+            )
+    except Exception:
+        baseline_exposure_hits = []
 
     # Bounded risk/dependency-guided pairwise probes from the surface map.
     pairwise_started = time.monotonic()
@@ -5978,6 +6482,32 @@ def run_fuzz(args: argparse.Namespace) -> int:
                 os.chmod(path, 0o600)
             except OSError:
                 pass
+        try:
+            if coverage_ledger is not None:
+                coverage_ledger.save()
+                v7_state_store.save_coverage_ledger(coverage_ledger.to_dict())
+            if not v7_state_store.exists("testability"):
+                v7_state_store.save_testability(
+                    {"schema_version": 1, "kind": "zipia_testability_ledger", "decisions": [], "deferred": []}
+                )
+            if outcome_store is not None:
+                v7_state_store.save_outcome_ledger(outcome_store.to_dict())
+            if zipia_v7.v7_enabled("brain") and isinstance(getattr(brain, "v7_cache", None), dict):
+                v7_state_store.save_novelty_cache(
+                    {
+                        "schema_version": 1,
+                        "kind": "zipia_novelty_cache",
+                        "entries": dict(brain.v7_cache),
+                        "pre_triage": dict(getattr(brain, "v7_pre_triage_stats", {}) or {}),
+                    }
+                )
+            v7_state_store.complete_task(
+                v7_run_task_id,
+                status="dry_run",
+                result={"findings": 0, "leads": 0, "baseline_failed": bool(baseline_failed)},
+            )
+        except Exception:
+            pass
         print(json.dumps(preview, ensure_ascii=False, indent=2))
         print(f"[*] Dry run saved to {plan_path}", file=sys.stderr)
         print(f":: Tokens   : {_token_summary_line(usage)}", file=sys.stderr)
@@ -6164,6 +6694,50 @@ def run_fuzz(args: argparse.Namespace) -> int:
         round_feedback = extract_feedback(selected, baseline, limit=8)
         feedbacks_by_round[round_num] = round_feedback
         all_feedback.extend(round_feedback)
+        if (
+            zipia_v7.v7_enabled("scheduler")
+            and exploration_scheduler is not None
+            and round_feedback
+        ):
+            try:
+                filter_fb = next(
+                    (
+                        fb for fb in round_feedback
+                        if isinstance(fb, dict)
+                        and (
+                            str(fb.get("filter_behavior") or "").lower() in ("rejected", "blocked")
+                            or any(tok in str(fb.get("signals") or "").lower() for tok in ("waf", "filter", "blocked"))
+                        )
+                    ),
+                    None,
+                )
+                if filter_fb is not None:
+                    hit_match = next(
+                        (h for h in enriched if h.get("payload") == filter_fb.get("payload")),
+                        {},
+                    )
+                    inv_resp = {
+                        "status": filter_fb.get("status") or hit_match.get("status"),
+                        "body": filter_fb.get("body_snippet") or hit_match.get("body_snippet") or "",
+                        "signals": filter_fb.get("signals") or hit_match.get("signals") or [],
+                        "url": filter_fb.get("url") or hit_match.get("url") or tmpl.url,
+                    }
+                    inv = exploration_scheduler.plan_filter_investigation(
+                        inv_resp,
+                        target_url=tmpl.url,
+                        authorized=True,
+                        limit=2,
+                    )
+                    exploration_summaries.append(
+                        {
+                            "phase": f"round{round_num}_filter_behavior",
+                            "allowed": bool(inv.get("allowed")),
+                            "reason": inv.get("reason"),
+                            "tasks": len(inv.get("tasks") or []),
+                        }
+                    )
+            except Exception:
+                pass
         with open(os.path.join(dirs["hits"], f"feedback_{label}.json"), "w", encoding="utf-8") as fh:
             json.dump(round_feedback, fh, ensure_ascii=False, indent=2)
         assessment = assess_anomalies(
@@ -6458,10 +7032,15 @@ def run_fuzz(args: argparse.Namespace) -> int:
             elif len(next_payloads) < args.count:
                 next_payloads = next_payloads + fb_mutations[: max(0, args.count - len(next_payloads))]
             if novelty_scorer is not None and next_payloads:
+                phase_novelty_budget = float(
+                    ((v7_phase_state or {}).get("allocations") or {}).get("novelty")
+                    if v7_phase_state
+                    else getattr(args, "exploration_budget", 0.25)
+                )
                 next_payloads, expl = ensure_exploration_budget(
                     next_payloads,
                     novelty_scorer,
-                    budget=float(getattr(args, "exploration_budget", 0.25) or 0.0),
+                    budget=phase_novelty_budget if phase_novelty_budget > 0 else float(getattr(args, "exploration_budget", 0.25) or 0.0),
                     url_position=tmpl.fuzz_in_url(),
                 )
                 exploration_summaries.append({"phase": f"round{round_num}_mutation", **expl})
@@ -6596,12 +7175,72 @@ def run_fuzz(args: argparse.Namespace) -> int:
     print(":: Stage  : 6/6 canonicalizing evidence and writing report/artifacts", file=sys.stderr)
     observed_hits[:] = dedupe_observed_hits(observed_hits)
     before_final_promotion = len(findings)
-    findings[:] = promote_deterministic_findings(observed_hits, findings, tmpl.url)
+    findings[:] = promote_deterministic_findings(observed_hits + baseline_exposure_hits, findings, tmpl.url)
+    # Bind exact baseline request/response evidence to baseline-derived findings.
+    for _f in findings:
+        if not isinstance(_f, dict) or _f.get("evidence_refs"):
+            continue
+        if str(_f.get("payload") or "") != "":
+            continue
+        for _bh in baseline_exposure_hits:
+            try:
+                _fpath = finding_path_key(
+                    [{"request": _bh["_request"], "response": _bh["_response"]}],
+                    {"url": _bh.get("url")},
+                )
+                _f["evidence_refs"] = [
+                    {
+                        "purpose": "proof",
+                        "verified": True,
+                        "request": copy.deepcopy(_bh["_request"]),
+                        "response": copy.deepcopy(_bh["_response"]),
+                    }
+                ]
+                _f.setdefault("data", {})
+                if isinstance(_f["data"], dict):
+                    _f["data"].setdefault("signals", list(_bh.get("signals") or []))
+                    _f["data"].setdefault("source", "baseline_exposure")
+                    _f["data"]["url"] = _bh.get("url")
+                break
+            except Exception:
+                continue
     if len(findings) != before_final_promotion:
         print(
             f"[findings] final deterministic promotion added {len(findings) - before_final_promotion} finding(s)",
             file=sys.stderr,
         )
+    # Preserve exact bound request/response evidence on promoted findings/leads.
+    _evidence_pool = list(all_enriched) + list(baseline_exposure_hits)
+    for _collection in (findings, leads):
+        for _f in _collection:
+            if not isinstance(_f, dict) or _f.get("evidence_refs"):
+                continue
+            _fp = str(_f.get("payload") or "")
+            _hit = None
+            for _h in _evidence_pool:
+                if not isinstance(_h, dict):
+                    continue
+                if _fp and str(_h.get("payload") or "") != _fp:
+                    continue
+                if not _fp and str(_h.get("payload") or "") != "":
+                    continue
+                if _h.get("status") in (None, 0, 404, 410):
+                    continue
+                if isinstance(_h.get("_request"), dict) and isinstance(_h.get("_response"), dict):
+                    _hit = _h
+                    break
+            if _hit is not None:
+                _f["evidence_refs"] = [
+                    {
+                        "purpose": "proof",
+                        "verified": True,
+                        "request": copy.deepcopy(_hit["_request"]),
+                        "response": copy.deepcopy(_hit["_response"]),
+                    }
+                ]
+                _f.setdefault("data", {})
+                if isinstance(_f["data"], dict):
+                    _f["data"].setdefault("signals", list(_hit.get("signals") or []))
     # Build the stateful session graph from endpoints, identities, resources,
     # feedback observations and authz/fixed-URL probe sequences.
     state_graph = build_state_graph(
@@ -6774,6 +7413,27 @@ def run_fuzz(args: argparse.Namespace) -> int:
                 for lead_item in leads:
                     if lead_item.get("lead_reason"):
                         outcome_store.record_finding(lead_item, outcome="no_signal", weight=0.5)
+                # Cheap bounded anomaly retesting (default on for confirmed
+                # findings with bound evidence; opt-out ZIPIA_V7_CHEAP_RETEST=0).
+                if os.environ.get("ZIPIA_V7_CHEAP_RETEST", "1") not in ("0", "false", "no", ""):
+                    for f in findings[:3]:
+                        if not finding_bound_evidence(f):
+                            continue
+                        try:
+                            rt = retest_anomaly(
+                                f,
+                                attempts=1,
+                                timeout=min(5, int(getattr(args, "timeout", 5) or 5)),
+                            )
+                            if rt.get("attempted"):
+                                record_retest_feedback(
+                                    outcome_store,
+                                    f,
+                                    rt,
+                                    note="fuzz cheap anomaly retest",
+                                )
+                        except Exception:
+                            pass
                 outcome_store.save()
         except Exception as exc:
             warnings.append(f"v7 evidence intelligence failed: {sanitize_error_message(exc)}")
@@ -6831,24 +7491,26 @@ def run_fuzz(args: argparse.Namespace) -> int:
     tested_ep_ids = {
         str(h.get("endpoint_id"))
         for h in all_enriched
-        if isinstance(h, dict) and h.get("endpoint_id")
+        if isinstance(h, dict)
+        and h.get("endpoint_id")
+        and h.get("status") not in (None, 0, 404, 410)
     }
-    # Mapping GETs double as a baseline sweep across discovered endpoints.
-    tested_ep_ids.update(
-        str(ep.get("id"))
-        for ep in mapped_endpoints
-        if ep.get("id") and ep.get("status") is not None
-    )
     tested_param_keys = {
         (str(h.get("endpoint_id")), str(h.get("param")), str(h.get("target_location") or ""))
         for h in all_enriched
         if isinstance(h, dict) and h.get("endpoint_id") and h.get("param") and h.get("target_source") != "pairwise"
     }
-    testable_ep_ids = {str(ep.get("id")) for ep in mapped_endpoints if ep.get("params")}
+    reachable_mapped_ids = {
+        str(ep.get("id"))
+        for ep in mapped_endpoints
+        if ep.get("id") and ep.get("status") not in (None, 0, 404, 410)
+    }
+    testable_ep_ids = {str(ep.get("id")) for ep in mapped_endpoints if ep.get("params") and str(ep.get("id")) in reachable_mapped_ids}
     endpoints_tested_n = len(mapped_ep_ids & tested_ep_ids) if mapped_ep_ids else len(tested_ep_ids)
     testable_tested_n = len(testable_ep_ids & tested_ep_ids)
     params_tested_n = len(mapped_param_keys & tested_param_keys) if mapped_param_keys else len(tested_param_keys)
     endpoints_mapped_n = len(mapped_endpoints)
+    endpoints_reachable_n = len(reachable_mapped_ids)
     params_mapped_n = len(mapped_param_keys)
     map_complete_eps = sum(1 for ep in mapped_endpoints if ep.get("status") is not None or ep.get("params"))
     pairwise_planned = ((endpoint_map.get("test_plan") or {}).get("pairwise") or [])
@@ -6860,13 +7522,15 @@ def run_fuzz(args: argparse.Namespace) -> int:
     mapping_metrics = {
         "urls_mapped": len(endpoint_map.get("urls") or []),
         "endpoints_mapped": endpoints_mapped_n,
+        "endpoints_testable": endpoints_reachable_n,
+        "endpoints_excluded_unreachable": max(0, endpoints_mapped_n - endpoints_reachable_n),
         "url_parameters_mapped": len(endpoint_map.get("url_parameters") or []),
         "custom_headers_mapped": len(endpoint_map.get("custom_headers") or []),
         "parameters_mapped": params_mapped_n,
         "targets_planned": len(targets),
         "endpoints_tested": endpoints_tested_n,
         "parameters_tested": params_tested_n,
-        "endpoint_coverage": round(endpoints_tested_n / endpoints_mapped_n, 3) if endpoints_mapped_n else 0.0,
+        "endpoint_coverage": round(endpoints_tested_n / endpoints_reachable_n, 3) if endpoints_reachable_n else 0.0,
         "testable_endpoint_coverage": round(testable_tested_n / len(testable_ep_ids), 3) if testable_ep_ids else 0.0,
         "parameter_coverage": round(params_tested_n / params_mapped_n, 3) if params_mapped_n else 0.0,
         "map_completeness": round(map_complete_eps / endpoints_mapped_n, 3) if endpoints_mapped_n else 0.0,
@@ -6892,20 +7556,96 @@ def run_fuzz(args: argparse.Namespace) -> int:
     if coverage_ledger is not None:
         try:
             coverage_ledger.save()
-            gap_tasks = coverage_ledger.generate_gap_tasks(limit=12, phase="late")
+            # Fuzz mode has no planner/worker loop: never mark gap tasks issued
+            # that cannot execute. Report unresolved gaps honestly instead.
+            unresolved_gaps = coverage_ledger.gaps()
+            try:
+                open_tasks = coverage_ledger.open_gap_tasks(limit=50)
+            except Exception:
+                open_tasks = []
+            _gap_types: Dict[str, int] = {}
+            for _gap in unresolved_gaps:
+                _gtype = str(_gap.get("type") or "unknown")
+                _gap_types[_gtype] = _gap_types.get(_gtype, 0) + 1
             coverage_ledger_report = {
                 "artifact": coverage_ledger_path,
                 "summary": coverage_ledger.summary(),
-                "gap_tasks": gap_tasks,
-                "gaps": coverage_ledger.gaps()[:50],
+                "gap_tasks": open_tasks,
+                "gaps": unresolved_gaps[:50],
+                "unresolved_gap_count": len(unresolved_gaps),
+                "unresolved_gap_types": _gap_types,
+                "note": (
+                    "fuzz mode does not execute scheduler gap tasks; unresolved gaps are reported for task mode"
+                    if unresolved_gaps
+                    else "no unresolved coverage gaps"
+                ),
             }
+            if unresolved_gaps:
+                warnings.append(
+                    f"coverage ledger has {len(unresolved_gaps)} unresolved gap(s) not executed in fuzz mode; "
+                    "run `zipia task` for planner/worker gap execution"
+                )
         except Exception:
             coverage_ledger_report = None
+    # Mirror all persisted v7 artifacts into the shared state layer.
+    v7_state_report: Dict[str, Any] = {}
+    try:
+        if coverage_ledger is not None:
+            v7_state_store.save_coverage_ledger(coverage_ledger.to_dict())
+        if not v7_state_store.exists("testability"):
+            v7_state_store.save_testability(
+                {"schema_version": 1, "kind": "zipia_testability_ledger", "decisions": [], "deferred": []}
+            )
+        if outcome_store is not None:
+            v7_state_store.save_outcome_ledger(outcome_store.to_dict())
+        if zipia_v7.v7_enabled("brain") and isinstance(getattr(brain, "v7_cache", None), dict):
+            v7_state_store.save_novelty_cache(
+                {
+                    "schema_version": 1,
+                    "kind": "zipia_novelty_cache",
+                    "entries": dict(brain.v7_cache),
+                    "pre_triage": dict(getattr(brain, "v7_pre_triage_stats", {}) or {}),
+                }
+            )
+        v7_state_store.complete_task(
+            v7_run_task_id,
+            status="completed" if not errors else "completed_with_errors",
+            result={
+                "findings": len(findings),
+                "leads": len(leads),
+                "coverage_complete": bool(
+                    ((coverage_ledger.summary() if coverage_ledger is not None else {}) or {}).get("complete")
+                ),
+            },
+        )
+        v7_state_report = _v7_state_snapshot(
+            v7_state_store,
+            migration=v7_state_migration,
+            recovered_tasks=len(v7_recovered_tasks),
+        )
+    except Exception as exc:
+        warnings.append(f"v7 state snapshot failed: {sanitize_error_message(exc)}")
+    v7_precision = None
+    if outcome_store is not None:
+        try:
+            v7_precision = outcome_store.precision_summary()
+        except Exception:
+            v7_precision = None
+    v7_confidence_counts: Dict[str, int] = {"confirmed": 0, "likely": 0, "lead": 0}
+    for item in list(findings) + list(leads):
+        if isinstance(item, dict):
+            lvl = str(item.get("confidence_level") or confidence_level(item) or "lead").lower()
+            if lvl not in v7_confidence_counts:
+                lvl = "lead"
+            v7_confidence_counts[lvl] += 1
     v7_report = {
         "flags": zipia_v7.v7_flags(),
         "phases": v7_phases,
         "coverage_ledger": coverage_ledger_report,
         "evidence_intelligence": v7_evidence_report,
+        "confidence_levels": v7_confidence_counts,
+        "precision": v7_precision,
+        "state_layer": v7_state_report,
         "outcome_feedback": outcome_store.summary(limit=10) if outcome_store is not None else None,
         "decision_cache": {
             "path": getattr(brain, "v7_cache_path", None),
@@ -6973,6 +7713,7 @@ def run_fuzz(args: argparse.Namespace) -> int:
         "mapping": mapping_metrics,
         "findings": findings,
         "leads": leads,
+        "leads_count": len(leads),
         "observed_hits": observed_hits_report,
         "counts": {
             "observed": len(observed_hits),
@@ -7114,6 +7855,12 @@ def run_fuzz(args: argparse.Namespace) -> int:
             "coverage_ledger": coverage_ledger_path if coverage_ledger is not None else None,
             "outcome_feedback": outcome_feedback_path if outcome_store is not None else None,
             "brain_decision_cache": getattr(brain, "v7_cache_path", None),
+            "state_dir": getattr(v7_state_store, "state_dir", None),
+            "state_testability": getattr(v7_state_store, "testability_path", None),
+            "state_coverage_ledger": getattr(v7_state_store, "coverage_ledger_path", None),
+            "state_outcome_ledger": getattr(v7_state_store, "outcome_ledger_path", None),
+            "state_novelty_cache": getattr(v7_state_store, "novelty_cache_path", None),
+            "state_task_state": getattr(v7_state_store, "task_state_path", None),
             "oast_dir": (oast_preview or {}).get("artifacts", {}).get("dir") if oast_preview else None,
             "oast_results": (oast_preview or {}).get("artifacts", {}).get("results") if oast_preview else None,
             "oast_interactions": (oast_preview or {}).get("artifacts", {}).get("interactions_raw") if oast_preview else None,
@@ -8140,6 +8887,24 @@ def write_markdown_report(path: str, report: Dict[str, Any]) -> None:
     if (v7.get("flags") or {}).get("master") or any(((v7.get("flags") or {}).get("features") or {}).values()):
         feats = [k for k, v in ((v7.get("flags") or {}).get("features") or {}).items() if v]
         lines.append(f"- **v7 upgrades enabled**: {', '.join(feats) or 'none'}")
+    if v7.get("confidence_levels"):
+        clv = v7.get("confidence_levels") or {}
+        lines.append(
+            f"- **Confidence levels**: confirmed={clv.get('confirmed', 0)}, "
+            f"likely={clv.get('likely', 0)}, lead={clv.get('lead', 0)}"
+        )
+    if v7.get("precision"):
+        prec = v7.get("precision") or {}
+        lines.append(
+            f"- **Historical precision**: {prec.get('precision', 0.0)} "
+            f"(confirmed={prec.get('confirmed', 0)}, false_positive={prec.get('false_positive', 0)})"
+        )
+    if (v7.get("state_layer") or {}).get("state_dir"):
+        sl = v7.get("state_layer") or {}
+        lines.append(
+            f"- **Persistent state**: `{sl.get('state_dir')}` "
+            f"(recovered_tasks={sl.get('recovered_tasks', 0)})"
+        )
     lines.append("")
 
     nov = report.get("novelty") or {}
@@ -8335,10 +9100,18 @@ def write_markdown_report(path: str, report: Dict[str, Any]) -> None:
         lines.append("")
         lines.append(f"- **Category**: {f['category']}{det}")
         lines.append(f"- **Confidence**: {f['confidence']:.2f}")
+        if f.get("confidence_level"):
+            lines.append(f"- **Confidence level**: {f.get('confidence_level')}")
         if f.get("promotion_tier"):
             lines.append(f"- **Promotion tier**: {f.get('promotion_tier')}")
         if f.get("root_cause_key"):
             lines.append(f"- **Root cause key**: `{f.get('root_cause_key')}`")
+        affected = f.get("affected_endpoints") or []
+        if affected:
+            lines.append(
+                f"- **Affected endpoints ({len(affected)})**: "
+                + ", ".join(f"`{str(ep)[:160]}`" for ep in affected[:10])
+            )
         if f.get("reproduction_count"):
             lines.append(f"- **Reproduction history**: {f.get('reproduction_count')} record(s)")
         if f.get("identity"):
@@ -8434,6 +9207,13 @@ def write_markdown_report(path: str, report: Dict[str, Any]) -> None:
     lines.append("- `findings/` - confirmed `findings.json` and unconfirmed `leads.json`")
     if (report.get("artifacts") or {}).get("coverage_ledger"):
         lines.append("- `coverage_ledger.json` - persistent v7 coverage ledger and coverage-gap intents")
+    state_dir = (report.get("artifacts") or {}).get("state_dir")
+    if state_dir:
+        lines.append(
+            f"- `{os.path.relpath(state_dir, report.get('artifacts', {}).get('run_dir') or state_dir)}/` - "
+            "persistent v7 state (`testability.json`, `coverage_ledger.json`, `outcome_ledger.json`, "
+            "`novelty_cache.json`, `task_state.json`)"
+        )
     lines.append("")
     refs = report.get("references") or []
     if refs:
@@ -8551,7 +9331,8 @@ def build_txt_report(report: Dict[str, Any]) -> str:
         lines.append(f"AI goal     : {str(report.get('goal') or report.get('user_prompt'))[:500]}")
     lines.append(
         f"Summary     : {len(rows)} confirmed finding(s), {len(report.get('leads') or [])} lead(s), "
-        f"{len(report.get('observed_hits') or [])} observation(s)"
+        f"{len(report.get('observed_hits') or [])} observed response(s), "
+        f"{len(report.get('observations') or [])} passive observation(s)"
     )
     if tel:
         lines.append(
@@ -8593,6 +9374,13 @@ def build_txt_report(report: Dict[str, Any]) -> str:
                 f"{i}. [{str(lead.get('severity', 'info')).upper()}] {lead.get('title', '')} "
                 f"- {lead.get('lead_reason', '')}"
             )
+    passive_obs = report.get("observations") or []
+    if passive_obs:
+        lines.append("")
+        lines.append("PASSIVE OBSERVATIONS")
+        lines.append("-" * 72)
+        for obs in passive_obs:
+            lines.append(f"- {obs}")
     lines.append("")
     lines.append("Report formats: md, json, html, csv, txt, pdf (selected via --formats).")
     lines.append("Use only against systems you are authorized to test.")
@@ -8662,7 +9450,8 @@ a{{color:var(--accent)}}ul{{padding-left:20px}}footer{{margin-top:36px;color:var
 {prompt_line}
 <h2>Summary</h2>
 <table><tr><th>Confirmed findings (per vulnerability)</th><td>{len(rows)}</td><th>Unconfirmed leads</th><td>{len(report.get('leads') or [])}</td></tr>
-<tr><th>Observed responses</th><td>{len(report.get('observed_hits') or [])}</td><th>Payloads tested</th><td>{e(str(tel.get('total_payloads_tested', '-')))}</td></tr>
+<tr><th>Observed responses</th><td>{len(report.get('observed_hits') or [])}</td><th>Passive observations</th><td>{len(report.get('observations') or [])}</td></tr>
+<tr><th>Payloads tested</th><td>{e(str(tel.get('total_payloads_tested', '-')))}</td><th>Leads</th><td>{len(report.get('leads') or [])}</td></tr>
 <tr><th>Total tokens</th><td>{e(str(tel.get('total_tokens', '-')))}</td><th>Brain calls</th><td>{e(str(tel.get('brain_calls', '-')))}</td></tr>
 <tr><th>Elapsed seconds</th><td>{e(str(tel.get('elapsed_seconds', '-')))}</td><th>Tokens / finding</th><td>{e(str(tel.get('tokens_per_finding', '-')))}</td></tr></table>
 <h2>Confirmed Findings (one card per vulnerability)</h2>
@@ -8938,6 +9727,7 @@ def add_scan_options(ap: argparse.ArgumentParser, *, require_goal: bool = False)
     g.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds (default 10)")
     g.add_argument("--output", default=None, help="output folder (default ./runs/<timestamp>)")
     g.add_argument("-q", "--quiet", "--silent", dest="silent", action="store_true", help="suppress all output (equivalent to -q/--quiet/--silent)")
+    g.add_argument("--fresh", "--isolated", dest="fresh", action="store_true", help="run with isolated per-run scope/company state (ignore shared history/default goal)")
     # Advanced tuning options were removed from the CLI; keep internal defaults.
     ap.set_defaults(
         request=None,
@@ -9146,6 +9936,11 @@ class ZipiaTaskEngine:
         self.coverage_ledger: Optional[CoverageLedger] = None
         self.testability_ledger: Optional[TestabilityLedger] = None
         self.exploration_scheduler: Optional[AdaptiveExplorationScheduler] = None
+        self.state_store: Optional[Any] = None
+        self.outcome_store: Optional[Any] = None
+        self._finalized_finding_ids: set = set()
+        self._finalized_lead_ids: set = set()
+        self._finalized_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # helpers
@@ -9203,7 +9998,16 @@ class ZipiaTaskEngine:
         body = data.get("data") if data.get("data") is not None else None
         url = target
         param = str(data.get("param") or "")
-        location = str(data.get("location") or "")
+        location = str(data.get("location") or "").lower()
+        if location == "body":
+            ctype0 = ""
+            for hk, hv in headers:
+                if str(hk).lower() == "content-type":
+                    ctype0 = str(hv).lower()
+            if "json" in ctype0:
+                location = "json"
+            elif "x-www-form-urlencoded" in ctype0 or (body is not None and "=" in str(body) and not str(body).lstrip().startswith(("{", "["))):
+                location = "form"
         fuzz_present = (
             keyword in url
             or (body is not None and keyword in str(body))
@@ -9261,6 +10065,8 @@ class ZipiaTaskEngine:
                     pairs = [x for x in pairs if unquote_plus(x.split("=", 1)[0]) != param]
                     pairs.append(f"{param}={keyword}")
                     body = "&".join(pairs)
+                    if not any(hk.lower() == "content-type" for hk, _ in headers):
+                        headers.append(("Content-Type", "application/x-www-form-urlencoded"))
             elif qparams:
                 chosen = param if param in qparams else qparams[0]
                 url = _replace_query_param(url, chosen, keyword)
@@ -9311,6 +10117,12 @@ class ZipiaTaskEngine:
                 headers.append(("X-Zipia-Probe", keyword))
                 param = "X-Zipia-Probe"
                 location = "header"
+        if location == "form" and body is not None:
+            if not any(hk.lower() == "content-type" for hk, _ in headers):
+                headers.append(("Content-Type", "application/x-www-form-urlencoded"))
+        elif location == "json" and body is not None:
+            if not any(hk.lower() == "content-type" for hk, _ in headers):
+                headers.append(("Content-Type", "application/json"))
         label = str(data.get("label") or f"{method} {urlparse(url).path or '/'}")
         return FuzzTarget(
             id=str(data.get("id") or data.get("target_id") or "intent"),
@@ -10183,6 +10995,7 @@ class ZipiaTaskEngine:
             "location",
             "target_source",
             "target_method",
+            "url_template",
             "risk_tags",
             "risk_score",
         ):
@@ -10332,7 +11145,13 @@ class ZipiaTaskEngine:
         request_headers = dict(effective_headers(self.tmpl, self.primary, self.base_cookie))
         worker.activity(intent_id, "map_start", target=self.tmpl.url, summary="mapping target surface (OpenAPI, links/forms, JS, robots/sitemap)")
         t0 = time.monotonic()
+        exposure_session = None
         try:
+            try:
+                exposure_session = requests.Session()
+                zipia_egress.govern_session(exposure_session, namespace="exposure")
+            except Exception:
+                exposure_session = None
             em = map_target_surface(
                 seed,
                 request_headers,
@@ -10345,6 +11164,11 @@ class ZipiaTaskEngine:
                 max_params_per_endpoint=max(1, int(getattr(self.args, "map_max_params", 8) or 8)),
                 max_js_assets=max(0, int(getattr(self.args, "map_max_js_assets", 8) or 0)),
                 pairwise_max=max(0, int(getattr(self.args, "pairwise_max", 6) or 0)),
+                root_domain=os.environ.get("ZIPIA_V7_ROOT_DOMAIN") or None,
+                historical_urls=os.environ.get("ZIPIA_V7_HISTORICAL_URLS_FILE") or None,
+                outcome_feedback=getattr(self, "outcome_store", None),
+                exposure_session=exposure_session,
+                max_exposure_probes=int(os.environ.get("ZIPIA_V7_EXPOSURE_PROBES", "12") or 0),
             )
         except Exception as exc:
             msg = sanitize_error_message(exc)
@@ -10363,12 +11187,35 @@ class ZipiaTaskEngine:
                 "assets": [],
                 "duration_seconds": round(time.monotonic() - started, 3),
             }
+        finally:
+            if exposure_session is not None:
+                try:
+                    exposure_session.close()
+                except Exception:
+                    pass
         self._surface_cache = em
         if self.coverage_ledger is not None:
             try:
                 self.coverage_ledger.record_mapping(em, auth_contexts=self._identities_public())
             except Exception:
                 pass
+        if str(em.get("status") or "").lower() == "failed" and not (em.get("targets") or em.get("endpoints")):
+            err = str(em.get("error") or (em.get("errors") or ["mapping failed"])[0])
+            worker.activity(intent_id, "map_unreachable", target=self.tmpl.url, status="error", summary=err)
+            return {
+                "status": "failed",
+                "summary": f"mapping failed fast: {err}",
+                "facts": [
+                    {
+                        "summary": f"Mapping failed fast (unreachable): {err}",
+                        "source": "observed",
+                        "verified": True,
+                        "data": {"surface_map": True, "error": err, "targets": [], "unreachable": True},
+                    }
+                ],
+                "assets": [],
+                "duration_seconds": round(time.monotonic() - started, 3),
+            }
         specs = list(em.get("targets") or [])
         if not specs and (
             self.tmpl.keyword in self.tmpl.url
@@ -10501,6 +11348,224 @@ class ZipiaTaskEngine:
             "duration_seconds": elapsed,
         }
 
+    def _response_exposure_finding(
+        self,
+        request: Dict[str, Any],
+        response: Dict[str, Any],
+        target_url: str = "",
+        payload: str = "",
+        extra_data: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Evidence-bound finding for flag/credential exposure in any response."""
+        if not isinstance(response, dict) or not response.get("status"):
+            return None
+        body = str(response.get("body") or "")
+        if not body:
+            return None
+        headers = response.get("headers") if isinstance(response.get("headers"), dict) else {}
+        location = str(response.get("location") or headers.get("location") or "")
+        all_signals = canary_signals(
+            payload or "",
+            body,
+            headers=headers,
+            location=location,
+            target_url=target_url,
+        )
+        sensitive = [
+            sig
+            for sig in all_signals
+            if sig in ("flag_exposure", "sensitive_credential_material", "private_key_material")
+        ]
+        if not sensitive:
+            return None
+        flag = (FLAG_RE.findall(body) or [""])[0]
+        markers: List[str] = []
+        if flag:
+            markers.append(flag)
+        if "sensitive_credential_material" in sensitive:
+            extracted = extract_signal_markers(body)
+            if extracted.get("sensitive_credential_material"):
+                markers.append(str(extracted["sensitive_credential_material"]))
+        if "private_key_material" in sensitive:
+            extracted = extract_signal_markers(body)
+            if extracted.get("private_key_material"):
+                markers.append(str(extracted["private_key_material"]))
+        req_url = str((request or {}).get("url") or target_url or "")
+        path = urlparse(req_url).path or "/"
+        if "flag_exposure" in sensitive:
+            title = f"Flag-shaped sensitive token exposed in HTTP response at {path}"
+        elif "sensitive_credential_material" in sensitive:
+            title = f"Sensitive credential material exposed in HTTP response at {path}"
+        else:
+            title = f"Private key material exposed in HTTP response at {path}"
+        snippet = clean_body_snippet(body, 240)
+        evidence_text = f"HTTP {response.get('status')} {response.get('length')}B; signals={', '.join(sensitive)}; snippet={snippet!r}"
+        reproduce: Dict[str, Any] = {"status": response.get("status"), "length": response.get("length")}
+        if markers:
+            reproduce["contains"] = markers[:8]
+        data: Dict[str, Any] = {"signals": list(sensitive), "deterministic": True}
+        if isinstance(extra_data, dict):
+            data.update(copy.deepcopy(extra_data))
+        if flag:
+            data["flag"] = flag
+        return {
+            "title": title,
+            "severity": "high",
+            "category": "sensitive_data_exposure",
+            "summary": evidence_text[:600],
+            "payload": str(payload or ""),
+            "evidence_text": redact_sensitive_text(evidence_text)[:1800],
+            "recommendation": (
+                "Remove sensitive tokens/credentials from public responses, rotate exposed values, "
+                "and enforce access control on the data source."
+            ),
+            "confidence": 0.93,
+            "owasp_refs": derive_owasp_refs("sensitive_data_exposure", title),
+            "verified": True,
+            "poe": True,
+            "deterministic": True,
+            "traffic": [
+                {
+                    "request": copy.deepcopy(request or {}),
+                    "response": copy.deepcopy(response or {}),
+                    "purpose": "proof",
+                    "verified": True,
+                    "reproduce": reproduce,
+                }
+            ],
+            "reproduce": reproduce,
+            "reproduce_markers": markers[:8],
+            "data": data,
+            "flag": flag,
+        }
+
+    def _run_endpoint_probe(self, intent: Dict[str, Any], worker: Any) -> Dict[str, Any]:
+        """Directly probe one mapped endpoint (coverage endpoint_unexecuted gap).
+
+        Never remaps the surface; records exact execution/status/reachability.
+        """
+        intent_id = intent["id"]
+        data = intent.get("data") or {}
+        spec = data.get("target_spec") if isinstance(data.get("target_spec"), dict) else {}
+        started = time.monotonic()
+        target = self._make_template(intent)
+        template = target.template
+        url = str(spec.get("url") or data.get("url") or data.get("target") or template.url or "")
+        url = url.replace(template.keyword, "test") if template.keyword in url else url
+        method = str(spec.get("method") or data.get("method") or template.method or "GET").upper()
+        headers = dict(effective_headers(template, self.primary, self.base_cookie))
+        body = template.data
+        timeout = getattr(self.args, "timeout", 10)
+        req = {"method": method, "url": url, "headers": headers, "body": body}
+        try:
+            r = zipia_egress.request(
+                method,
+                url,
+                headers=headers,
+                data=body,
+                timeout=timeout,
+                allow_redirects=False,
+                verify=self.verify_tls,
+            )
+            content = r.content or b""
+            text = r.text if r.text is not None else content.decode("utf-8", "replace")
+            resp = {
+                "status": r.status_code,
+                "headers": {str(k).lower(): v for k, v in r.headers.items()},
+                "body": text,
+                "length": len(content),
+                "content_type": r.headers.get("content-type", ""),
+                "location": r.headers.get("location", ""),
+                "error": "",
+                "duration_ms": round((time.monotonic() - started) * 1000.0, 2),
+            }
+        except requests.RequestException as exc:
+            resp = {
+                "status": 0,
+                "headers": {},
+                "body": "",
+                "length": 0,
+                "content_type": "",
+                "error": str(exc)[:300],
+                "duration_ms": round((time.monotonic() - started) * 1000.0, 2),
+            }
+        if hasattr(worker, "observe_response"):
+            try:
+                worker.observe_response(req, resp, elapsed_ms=resp.get("duration_ms"), source="endpoint_probe")
+            except Exception:
+                pass
+        status_code = int(resp.get("status") or 0)
+        endpoint_url = url.split("?", 1)[0]
+        ledger = getattr(self, "coverage_ledger", None)
+        if ledger is not None:
+            try:
+                ledger.record_endpoint_status(
+                    url=url,
+                    method=method,
+                    path=urlparse(url).path or "/",
+                    http_status=status_code,
+                    executed=True,
+                )
+            except Exception:
+                pass
+        findings: List[Dict[str, Any]] = []
+        exposure = self._response_exposure_finding(req, resp, target_url=url, payload="")
+        if exposure:
+            findings.append(exposure)
+        reachable = status_code not in (0, 404, 410)
+        summary = (
+            f"Endpoint probe {method} {urlparse(url).path or '/'}: HTTP {status_code} "
+            f"({resp.get('length', 0)}B){' reachable' if reachable else ' unreachable'}"
+        )
+        fact = {
+            "summary": summary,
+            "source": "observed",
+            "verified": True,
+            "data": {
+                "surface_map": False,
+                "target": url,
+                "method": method,
+                "endpoint": endpoint_url,
+                "gap_type": "endpoint_unexecuted",
+                "status": status_code,
+                "reachable": reachable,
+                "error": resp.get("error") or "",
+                "length": resp.get("length"),
+            },
+        }
+        worker.activity(
+            intent_id,
+            "endpoint_probe",
+            target=url,
+            status="completed" if status_code else "error",
+            summary=summary,
+            extra={"status": status_code, "reachable": reachable},
+        )
+        return {
+            "status": "completed" if status_code else "failed",
+            "summary": summary,
+            "facts": [fact],
+            "findings": findings,
+            "assets": [
+                {
+                    "url": endpoint_url,
+                    "method": method,
+                    "tested": bool(reachable),
+                    "source": "endpoint_probe",
+                    "status": status_code,
+                }
+            ],
+            "payloads_tested": 0,
+            "responses": 1,
+            "baseline": {
+                "status": status_code,
+                "length": resp.get("length"),
+                "body": resp.get("body"),
+                "headers": resp.get("headers"),
+            },
+            "duration_seconds": round(time.monotonic() - started, 3),
+        }
+
     # ------------------------------------------------------------------
     # authz intent
     # ------------------------------------------------------------------
@@ -10558,6 +11623,14 @@ class ZipiaTaskEngine:
 
         baseline_req, baseline_resp = send(base_url, method, base_headers, base_body)
         base_summary = workflow_baseline_summary(baseline_resp)
+        primitive_findings: List[Dict[str, Any]] = []
+        seen_exposure_keys: set = set()
+        baseline_exposure = self._response_exposure_finding(
+            baseline_req, baseline_resp, target_url=base_url, payload="", extra_data={"primitive": primitive}
+        )
+        if baseline_exposure:
+            primitive_findings.append(baseline_exposure)
+            seen_exposure_keys.add(tuple(sorted(baseline_exposure.get("data", {}).get("signals") or [])))
         tests: List[Dict[str, Any]] = []
         headers_tested: List[str] = []
         cookies_tested: List[str] = []
@@ -10610,7 +11683,7 @@ class ZipiaTaskEngine:
             tests = active_header_injection_tests(data.get("header_names") or [], max_tests=4)
 
         enriched_steps: List[Dict[str, Any]] = []
-        findings: List[Dict[str, Any]] = []
+        findings: List[Dict[str, Any]] = list(primitive_findings)
         for test in tests:
             t_url = str(test.get("url") or base_url)
             t_method = str(test.get("method") or method).upper()
@@ -10639,6 +11712,18 @@ class ZipiaTaskEngine:
                 primitive=primitive,
                 baseline_headers=baseline_resp.get("headers") or {},
             )
+            test_exposure = self._response_exposure_finding(
+                req,
+                resp,
+                target_url=t_url,
+                payload=str(test.get("payload") or ""),
+                extra_data={"primitive": primitive},
+            )
+            if test_exposure:
+                exp_key = tuple(sorted(test_exposure.get("data", {}).get("signals") or []))
+                if exp_key not in seen_exposure_keys:
+                    seen_exposure_keys.add(exp_key)
+                    findings.append(test_exposure)
             if test.get("header_name"):
                 headers_tested.append(str(test["header_name"]))
             if test.get("cookie_name"):
@@ -10660,7 +11745,7 @@ class ZipiaTaskEngine:
             if strong and (judgment.get("signals") or []):
                 signals = list(judgment.get("signals") or [])
                 if primitive == "header":
-                    title = f"Request header injection/handling anomaly ({test.get('header_name')})"
+                    title = f"Request header handling anomaly ({test.get('header_name')}) on {urlparse(t_url).path or t_url}"
                     category = "header_injection"
                     severity = "medium"
                 elif primitive == "cookie_jwt":
@@ -10702,14 +11787,21 @@ class ZipiaTaskEngine:
                         "traffic": traffic,
                         "reproduce": reproduce,
                         "reproduce_markers": markers[:8],
-                        "data": {"signals": signals, "primitive": primitive},
+                        "data": {
+                            "signals": signals,
+                            "primitive": primitive,
+                            "header_name": test.get("header_name") or "",
+                            "endpoint": urlparse(t_url).path or t_url,
+                        },
                     }
                 )
         elapsed = round(time.monotonic() - started, 3)
+        strong_count = sum(
+            1 for s in enriched_steps if str((s.get("judgment") or {}).get("evidence_level")) == "strong"
+        )
         fact_summary = (
             f"Active {primitive} primitive tested {len(tests)} case(s): "
-            f"{sum(1 for s in enriched_steps if str((s.get('judgment') or {}).get('evidence_level')) == 'strong')} strong signal(s), "
-            f"{len(findings)} finding(s)"
+            f"{strong_count} strong signal(s)"
         )
         fact = {
             "summary": fact_summary,
@@ -11125,6 +12217,34 @@ class ZipiaTaskEngine:
             "source": "chain-context-preserved",
         }
 
+    @staticmethod
+    def _chain_branch_duplicates_parent(
+        request: Dict[str, Any],
+        branch_data: Dict[str, Any],
+        payload_records: List[Dict[str, Any]],
+    ) -> bool:
+        """True when the chain branch would reproduce the parent bound request."""
+        try:
+            kw = str(branch_data.get("keyword") or "FUZZ")
+            first_payload = str((payload_records[0] if payload_records else {}).get("payload") or "")
+            cand_url = str(branch_data.get("target") or branch_data.get("url") or "").replace(kw, first_payload)
+            cand_body = branch_data.get("data")
+            if cand_body is not None:
+                cand_body = str(cand_body).replace(kw, first_payload)
+            parent_url = str((request or {}).get("url") or "")
+            parent_method = str((request or {}).get("method") or "GET").upper()
+            parent_body = (request or {}).get("body")
+            cand_method = str(branch_data.get("method") or "GET").upper()
+            return bool(
+                cand_url
+                and parent_url
+                and cand_url == parent_url
+                and cand_method == parent_method
+                and ("" if cand_body is None else str(cand_body)) == ("" if parent_body is None else str(parent_body))
+            )
+        except Exception:
+            return False
+
     def _run_chain(self, intent: Dict[str, Any], worker: Any) -> Dict[str, Any]:
         intent_id = intent["id"]
         data = intent.get("data") or {}
@@ -11431,6 +12551,9 @@ class ZipiaTaskEngine:
         branch_data["chain_expected_observable"] = expected_observable
         branch_data["chain_disambiguation"] = disambiguation
         branch_data["chain_context_preserved"] = True
+        branch_data["parent_finding_fingerprint"] = str(
+            finding.get("fingerprint") or finding.get("root_cause_key") or finding_id
+        )
         branch_data["target_spec"] = target_spec
         branch_data["target"] = target_spec.get("url")
         branch_data["method"] = target_spec.get("method")
@@ -11443,6 +12566,37 @@ class ZipiaTaskEngine:
             branch_data["direction"] = "fuzz"
         branch_intent = dict(intent)
         branch_intent["data"] = branch_data
+        # Guard: never replay/spawn a chain branch that reproduces the exact
+        # bound request already captured by the parent finding.
+        try:
+            if self._chain_branch_duplicates_parent(request, branch_data, payload_records):
+                _kw = str(branch_data.get("keyword") or "FUZZ")
+                _first_payload = str((payload_records[0] if payload_records else {}).get("payload") or "")
+                _cand_url = str(branch_data.get("target") or branch_data.get("url") or "").replace(_kw, _first_payload)
+                _cand_method = str(branch_data.get("method") or "GET").upper()
+                return {
+                    "status": "completed",
+                    "summary": f"Chain branch skipped: reproduces identical bound request for {finding_id}",
+                    "facts": [{
+                        "summary": f"Chain branch skipped for {finding_id}: identical bound request fingerprint",
+                        "source": "observed",
+                        "verified": True,
+                        "data": {
+                            "surface_map": False,
+                            "chain_stage": stage,
+                            "chain_from_finding_id": finding_id,
+                            "chain_skipped_reason": "identical_request_fingerprint",
+                            "target": _cand_url,
+                            "method": _cand_method,
+                        },
+                    }],
+                    "assets": [],
+                    "payloads_tested": 0,
+                    "responses": 0,
+                    "duration_seconds": round(time.monotonic() - started, 3),
+                }
+        except Exception:
+            pass
         branch_result = self._run_fuzz(branch_intent, worker)
         if not isinstance(branch_result, dict):
             branch_result = {"status": "completed", "summary": str(branch_result)}
@@ -11512,8 +12666,6 @@ class ZipiaTaskEngine:
         started = time.monotonic()
         target = self._make_template(intent)
         template = target.template
-        out_dir = os.path.join(self.work_root, "workers", _safe_label(worker.worker_id), _safe_label(intent_id))
-        os.makedirs(out_dir, exist_ok=True)
         worker.activity(
             intent_id,
             "probe_start",
@@ -11896,7 +13048,7 @@ class ZipiaTaskEngine:
         ]
         fact_summary = (
             f"Tested {target.label} with {len(payloads)} payload(s): "
-            f"{len(anomalous)} anomalous, {len(findings_payload)} confirmed finding(s)"
+            f"{len(anomalous)} anomalous, {len(findings_payload)} finding candidate(s)"
         )
         fact = {
             "summary": fact_summary,
@@ -11914,6 +13066,12 @@ class ZipiaTaskEngine:
                 "analysis_summary": analysis_summary[:500],
                 "analysis_error": analysis_error,
                 "top_hits": top_hits,
+                "blindspot_review": passive_blindspot_review(
+                    template.url,
+                    template,
+                    baseline,
+                    mapped=self._surface_cache or {},
+                ),
                 "signals": sorted({s for h in enriched for s in (h.get("signals") or [])})[:20],
                 "workflow": {
                     "injection_point": point_info,
@@ -12054,12 +13212,23 @@ class ZipiaTaskEngine:
             "assets": [],
         }
 
-    def _record_v7_coverage(self, intent: Dict[str, Any], result: Dict[str, Any]) -> None:
+    def _record_v7_coverage(
+        self,
+        intent: Dict[str, Any],
+        result: Dict[str, Any],
+        *,
+        include_verifications: bool = True,
+    ) -> None:
         ledger = self.coverage_ledger
         if ledger is None or not isinstance(result, dict):
             return
         try:
             data = intent.get("data") or {}
+            identity_ctx = str(
+                data.get("auth_context")
+                or data.get("identity")
+                or ("primary" if getattr(getattr(self, "primary", None), "authenticated", False) else "anonymous")
+            )
             if result.get("status") in ("skipped", "deferred", "cancelled"):
                 ledger.record_execution(
                     endpoint=str(data.get("endpoint") or data.get("target") or ""),
@@ -12068,7 +13237,7 @@ class ZipiaTaskEngine:
                     param=str(data.get("param") or "") or None,
                     location=str(data.get("location") or "query"),
                     category=str(data.get("category") or data.get("focus") or "generic"),
-                    auth_context=str(data.get("auth_context") or "anonymous"),
+                    auth_context=identity_ctx,
                     status=str(result.get("status") or "skipped"),
                 )
             for asset in result.get("assets") or []:
@@ -12085,7 +13254,7 @@ class ZipiaTaskEngine:
                                     param=str(p.get("name")),
                                     location=str(p.get("location") or "query"),
                                     category=str(data.get("category") or "generic"),
-                                    auth_context="anonymous",
+                                    auth_context=identity_ctx,
                                     status="executed",
                                 )
                     else:
@@ -12095,18 +13264,139 @@ class ZipiaTaskEngine:
                             param=str(data.get("param") or "") or None,
                             location=str(data.get("location") or "query"),
                             category=str(data.get("category") or "generic"),
-                            auth_context="anonymous",
+                            auth_context=identity_ctx,
                             status="executed",
                         )
-            for f in result.get("findings") or []:
-                if isinstance(f, dict):
-                    ledger.record_verification_from_finding(f)
+            if include_verifications:
+                for f in result.get("findings") or []:
+                    if isinstance(f, dict) and f.get("evidence_refs") and bool(f.get("verified", True)):
+                        ledger.record_verification_from_finding(f)
         except Exception:
             pass
+
+    def on_findings_stored(
+        self,
+        intent: Dict[str, Any],
+        result: Dict[str, Any],
+        finding_results: List[Dict[str, Any]],
+        worker: Any = None,
+    ) -> None:
+        """Update outcome/coverage ledgers only for store-accepted findings."""
+        store = getattr(worker, "findings_store", None) or getattr(self, "_findings_store_ref", None)
+        outcome_store = getattr(self, "outcome_store", None)
+        ledger = getattr(self, "coverage_ledger", None)
+        state_store = getattr(self, "state_store", None)
+        accepted: List[Dict[str, Any]] = []
+        leads_seen: List[Dict[str, Any]] = []
+        for fr in finding_results or []:
+            if not isinstance(fr, dict):
+                continue
+            fid = str(fr.get("finding_id") or "")
+            if fid:
+                with self._finalized_lock:
+                    if fid in self._finalized_finding_ids:
+                        continue
+                    self._finalized_finding_ids.add(fid)
+                stored = store.get(fid) if store is not None and hasattr(store, "get") else None
+                is_lead = bool(store is not None and hasattr(store, "is_lead") and store.is_lead(fid))
+                if isinstance(stored, dict) and stored.get("verified") and not is_lead:
+                    accepted.append(stored)
+                    if ledger is not None:
+                        try:
+                            ledger.record_verification_from_finding(stored)
+                        except Exception:
+                            pass
+                else:
+                    lead_obj = stored if isinstance(stored, dict) else fr
+                    if lead_obj:
+                        leads_seen.append(lead_obj)
+            lid = str(fr.get("lead_id") or "")
+            if lid:
+                with self._finalized_lock:
+                    if lid in self._finalized_lead_ids:
+                        continue
+                    self._finalized_lead_ids.add(lid)
+                lead_obj = None
+                if store is not None and hasattr(store, "leads"):
+                    lead_obj = (store.leads or {}).get(lid)
+                leads_seen.append(lead_obj or dict(fr))
+        # Executor-level leads that were not written as store findings are
+        # still recorded as negative observations, never confirmed.
+        for lead in result.get("leads") or []:
+            if isinstance(lead, dict) and not lead.get("id"):
+                leads_seen.append(lead)
+        if outcome_store is not None:
+            for f in accepted:
+                try:
+                    outcome_store.record_finding(f, outcome="confirmed")
+                except Exception:
+                    pass
+            for lead in leads_seen:
+                if not isinstance(lead, dict):
+                    continue
+                try:
+                    outcome_store.record_finding(lead, outcome="no_signal", weight=0.5)
+                except Exception:
+                    pass
+            # Cheap bounded anomaly retest (opt-out ZIPIA_V7_CHEAP_RETEST=0).
+            if os.environ.get("ZIPIA_V7_CHEAP_RETEST", "1") not in ("0", "false", "no", ""):
+                for f in accepted[:3]:
+                    try:
+                        rt = retest_anomaly(
+                            f,
+                            attempts=1,
+                            timeout=min(5, int(getattr(self.args, "timeout", 5) or 5)),
+                        )
+                        if rt.get("attempted"):
+                            record_retest_feedback(outcome_store, f, rt, note="task cheap anomaly retest")
+                    except Exception:
+                        pass
+            try:
+                outcome_store.save()
+            except Exception:
+                pass
+            if state_store is not None:
+                try:
+                    state_store.save_outcome_ledger(outcome_store.to_dict())
+                except Exception:
+                    pass
+        if ledger is not None:
+            try:
+                ledger.save()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _state_task_id(intent: Dict[str, Any]) -> str:
+        tid = str(intent.get("id") or intent.get("intent_id") or "").strip()
+        if tid:
+            return tid if tid.startswith("intent:") else f"intent:{tid}"
+        try:
+            blob = json.dumps(intent.get("data") if isinstance(intent, dict) else {}, sort_keys=True, default=str)
+        except Exception:
+            blob = str(intent)[:400]
+        return f"intent:{hashlib.sha256(blob.encode('utf-8', 'replace')).hexdigest()[:16]}"
 
     def __call__(self, intent: Dict[str, Any], worker: Any) -> Dict[str, Any]:
         data = intent.get("data") or {}
         direction = str(data.get("direction") or "fuzz").lower()
+        state_store = getattr(self, "state_store", None)
+        state_task_id = self._state_task_id(intent)
+        if state_store is not None:
+            try:
+                state_store.checkpoint_task(
+                    state_task_id,
+                    status="in_progress",
+                    phase=direction,
+                    intent={
+                        "direction": direction,
+                        "target": str(data.get("target") or data.get("url") or "")[:400],
+                        "summary": str(data.get("summary") or intent.get("label") or "")[:240],
+                    },
+                    metadata={"round": data.get("round"), "phase": getattr(self.args, "v7_phase", "")},
+                )
+            except Exception:
+                pass
         if zipia_v7.v7_enabled("testability") and direction in ("fuzz", "probe", "enumerate"):
             try:
                 if self.testability_ledger is None:
@@ -12119,26 +13409,66 @@ class ZipiaTaskEngine:
                     origin = f"{tp.scheme}://{tp.netloc}" if tp.scheme and tp.netloc else ""
                 except Exception:
                     origin = ""
+                auth_available = bool(
+                    getattr(self.primary, "authenticated", False)
+                    or getattr(self.primary, "cookies", None)
+                    or getattr(self.primary, "headers", None)
+                )
+                hist_adjustment = 0.0
+                outcome_store = getattr(self, "outcome_store", None)
+                if outcome_store is not None and hasattr(outcome_store, "priority_adjustment"):
+                    try:
+                        hist_adjustment = float(
+                            outcome_store.priority_adjustment(
+                                {
+                                    "category": str(data.get("category") or ""),
+                                    "param": str(data.get("param") or ""),
+                                    "endpoint": target_url,
+                                    "technique": str(data.get("technique") or ""),
+                                }
+                            )
+                        )
+                    except Exception:
+                        hist_adjustment = 0.0
+                dec_ctx = {
+                    "auth_available": auth_available,
+                    "phase": (getattr(self.args, "v7_phase", "") or ""),
+                    "historical_feedback": hist_adjustment,
+                    "observable": data.get("observable", True),
+                }
+                # Automatic re-evaluation of previously deferred candidates when
+                # auth/phase context changes.
+                if getattr(self.testability_ledger, "deferred", None):
+                    try:
+                        updates = self.testability_ledger.revisit(
+                            dict(dec_ctx, new_context=True),
+                            scope_origins=[origin] if origin else None,
+                        )
+                        self._testability_revisits = updates
+                    except Exception:
+                        pass
                 dec = decide_testability(
                     {
                         "url": target_url,
                         "method": str(data.get("method") or "GET"),
                         "source": str(data.get("source") or ""),
                         "param": data.get("param"),
+                        "location": data.get("location"),
+                        "category": data.get("category"),
+                        "tags": data.get("tags") or data.get("risk_tags") or [],
                         "status": data.get("status"),
                         "risk_score": data.get("risk_score"),
+                        "observable": data.get("observable"),
                     },
                     scope_origins=[origin] if origin else None,
-                    context={
-                        "auth_available": bool(
-                            getattr(self.primary, "authenticated", False)
-                            or getattr(self.primary, "cookies", None)
-                            or getattr(self.primary, "headers", None)
-                        ),
-                        "phase": (getattr(self.args, "v7_phase", "") or ""),
-                    },
+                    context=dec_ctx,
                 )
                 self.testability_ledger.record(dec)
+                if state_store is not None:
+                    try:
+                        state_store.save_testability(self.testability_ledger.to_dict())
+                    except Exception:
+                        pass
                 if dec.decision in (TESTABILITY_SKIP, TESTABILITY_DEFER):
                     status = "skipped" if dec.decision == TESTABILITY_SKIP else "deferred"
                     fact = {
@@ -12152,6 +13482,15 @@ class ZipiaTaskEngine:
                             "surface_map": False,
                         },
                     }
+                    if state_store is not None:
+                        try:
+                            state_store.complete_task(
+                                state_task_id,
+                                status=status,
+                                result={"summary": f"testability {dec.decision.lower()}: {dec.rationale}", "decision": dec.decision},
+                            )
+                        except Exception:
+                            pass
                     return {
                         "status": status,
                         "summary": f"testability {dec.decision.lower()}: {dec.rationale}",
@@ -12162,8 +13501,62 @@ class ZipiaTaskEngine:
                     }
             except Exception:
                 pass
-        result = self._run_dispatch(intent, worker)
-        self._record_v7_coverage(intent, result)
+        try:
+            result = self._run_dispatch(intent, worker)
+        except Exception as exc:
+            if state_store is not None:
+                try:
+                    state_store.complete_task(
+                        state_task_id,
+                        status="failed",
+                        result={"error": sanitize_error_message(exc)},
+                    )
+                except Exception:
+                    pass
+            raise
+        # v7 evidence intelligence + outcome feedback in task mode.
+        if isinstance(result, dict) and zipia_v7.v7_enabled("evidence"):
+            try:
+                raw_findings = [f for f in (result.get("findings") or []) if isinstance(f, dict)]
+                task_leads: List[Dict[str, Any]] = []
+                if raw_findings:
+                    ev_res = apply_evidence_intelligence(
+                        raw_findings,
+                        task_leads,
+                        observed_hits=result.get("observed_hits") or [],
+                        baseline=result.get("baseline") if isinstance(result.get("baseline"), dict) else None,
+                    )
+                    result["findings"] = ev_res.get("confirmed") or []
+                    result["leads"] = ev_res.get("leads") or []
+                    result["evidence_intelligence"] = {
+                        "confirmed_count": ev_res.get("confirmed_count", 0),
+                        "lead_count": ev_res.get("lead_count", 0),
+                    }
+                    # Outcome/coverage verification updates are deferred until
+                    # the authoritative FindingsStore accepts each finding in
+                    # the worker write-back (see on_findings_stored).
+            except Exception:
+                pass
+        self._record_v7_coverage(intent, result, include_verifications=False)
+        if state_store is not None:
+            try:
+                result_status = str((result or {}).get("status") or "completed") if isinstance(result, dict) else "completed"
+                state_store.complete_task(
+                    state_task_id,
+                    status=result_status,
+                    result={
+                        "status": result_status,
+                        "summary": str((result or {}).get("summary") or "")[:240] if isinstance(result, dict) else "",
+                        "facts": len((result or {}).get("facts") or []) if isinstance(result, dict) else 0,
+                        "findings": len((result or {}).get("findings") or []) if isinstance(result, dict) else 0,
+                    },
+                )
+                if self.testability_ledger is not None:
+                    state_store.save_testability(self.testability_ledger.to_dict())
+                if getattr(self, "coverage_ledger", None) is not None:
+                    state_store.save_coverage_ledger(self.coverage_ledger.to_dict())
+            except Exception:
+                pass
         return result
 
     def _run_dispatch(self, intent: Dict[str, Any], worker: Any) -> Dict[str, Any]:
@@ -12177,6 +13570,9 @@ class ZipiaTaskEngine:
             return self._run_chain(intent, worker)
         if direction == "map":
             return self._run_map(intent, worker)
+        if data.get("gap_type") == "endpoint_unexecuted" or direction in ("probe_endpoint", "endpoint_probe"):
+            if not data.get("primitive") and not data.get("chain_stage"):
+                return self._run_endpoint_probe(intent, worker)
         if direction == "authz":
             return self._run_authz(intent, worker)
         if isinstance(data.get("parameters"), list) and len(data.get("parameters") or []) >= 2:
@@ -12184,14 +13580,31 @@ class ZipiaTaskEngine:
         return self._run_fuzz(intent, worker)
 
 
+def _origin_scope_key(url: str) -> str:
+    try:
+        p = urlparse(str(url or ""))
+        scheme = (p.scheme or "http").lower()
+        host = (p.hostname or "").lower().strip(".")
+        port = p.port
+        if port is None:
+            port = 443 if scheme == "https" else 80
+        return f"{scheme}://{host}:{port}"
+    except Exception:
+        return str(url or "").strip().lower()
+
+
 def _derive_company_name(url: str) -> str:
-    host = (urlparse(url).hostname or "default").lower().strip(".")
-    parts = [p for p in host.split(".") if p]
-    if not parts:
+    """Origin-scoped company key (scheme + host + port); never share across ports."""
+    try:
+        p = urlparse(str(url or ""))
+        scheme = (p.scheme or "http").lower()
+        host = (p.hostname or "default").lower().strip(".") or "default"
+        port = p.port
+        if port is None:
+            port = 443 if scheme == "https" else 80
+        return f"{scheme}-{host}-{port}"
+    except Exception:
         return "default"
-    if len(parts) >= 2 and not host.replace(".", "").isdigit():
-        return ".".join(parts[-2:])
-    return host
 
 
 def _company_dir_default(company: str) -> str:
@@ -12223,10 +13636,27 @@ def load_default_task() -> Dict[str, Any]:
     return {"task_id": DEFAULT_TASK_ID, "goal": "", "links": []}
 
 
-def resolve_goal_with_default(goal: Any, target: str, fallback_prefix: str) -> str:
-    """Use explicit --goal, else the default task goal, else derive a safe target goal."""
+def resolve_goal_with_default(goal: Any, target: str, fallback_prefix: str, *, allow_default: bool = True) -> str:
+    """Use explicit --goal, else a same-origin default task goal, else derive safely."""
     explicit = str(goal or "").strip()
-    default_goal = str(load_default_task().get("goal") or "").strip()
+    default_goal = ""
+    if allow_default:
+        try:
+            task = load_default_task()
+            target_key = _origin_scope_key(target)
+            scopes = task.get("scopes") if isinstance(task.get("scopes"), dict) else {}
+            if target_key and isinstance(scopes.get(target_key), dict):
+                default_goal = str((scopes.get(target_key) or {}).get("goal") or "").strip()
+            if not default_goal and target_key:
+                for link in reversed(task.get("links") or []):
+                    if not isinstance(link, dict):
+                        continue
+                    link_target = str(link.get("target") or link.get("url") or "")
+                    if _origin_scope_key(link_target) == target_key:
+                        default_goal = str(link.get("goal") or "").strip()
+                        break
+        except Exception:
+            default_goal = ""
     chosen = explicit or default_goal
     if not chosen:
         host = urlparse(str(target or "")).netloc or str(target or "").strip() or "target"
@@ -12248,14 +13678,21 @@ def connect_default_task(
     now = dt.datetime.now(dt.timezone.utc).isoformat()
     task = load_default_task()
     goal_text = str(goal or "").strip()[:1200]
+    origin_key = _origin_scope_key(target)
+    scopes = task.get("scopes") if isinstance(task.get("scopes"), dict) else {}
     if goal_text:
         task["goal"] = goal_text
+        if origin_key:
+            scopes[origin_key] = {"goal": goal_text, "updated_at": now}
+            task["scopes"] = scopes
+            task["target_origin"] = origin_key
     link: Dict[str, Any] = {
         "task_id": DEFAULT_TASK_ID,
         "task_dir": task_dir,
         "command": command,
-        "goal": str(task.get("goal") or goal_text),
+        "goal": str(goal_text or task.get("goal") or ""),
         "target": str(target or ""),
+        "origin": origin_key,
         "connected_at": now,
     }
     if run_dir:
@@ -12398,8 +13835,8 @@ def _task_ui_graph(runner: Any) -> Dict[str, Any]:
     return {"nodes": nodes, "edges": edges, "summary": summary, "sequences": []}
 
 
-def run_task_command(args: argparse.Namespace) -> int:
-    """CLI entrypoint for `zipia task`: event-driven planner/worker run."""
+def _run_task_command_impl(args: argparse.Namespace) -> int:
+    """Internal task command implementation (wrapped for robust interrupt finalization)."""
     started = time.monotonic()
     worker_count = getattr(args, "workers", None)
     effective_workers = max(1, int(3 if worker_count is None else worker_count))
@@ -12448,22 +13885,74 @@ def run_task_command(args: argparse.Namespace) -> int:
     if validation_error:
         print(f"[!] {validation_error}", file=sys.stderr)
         return 2
+    isolated_run = bool(
+        getattr(args, "fresh", False)
+        or os.environ.get("ZIPIA_ISOLATED", "").lower() in ("1", "true", "yes")
+        or os.environ.get("ZIPIA_FRESH", "").lower() in ("1", "true", "yes")
+    )
     company = str(getattr(args, "company", "") or _derive_company_name(tmpl.url))
-    company_dir = str(getattr(args, "company_dir", "") or _company_dir_default(company))
-    task_goal = resolve_goal_with_default(args.goal, tmpl.url, "Find and prove security vulnerabilities")
+    if isolated_run:
+        company = f"{company}-run-{os.path.basename(os.path.abspath(args.output))}"
+    company_dir = str(
+        getattr(args, "company_dir", "")
+        or (os.path.join(os.path.abspath(args.output), "company") if isolated_run else _company_dir_default(company))
+    )
+    os.makedirs(company_dir, mode=0o700, exist_ok=True)
+    try:
+        from agent.graph import cleanup_stale_temp_files as _cleanup_tmp
+        _cleanup_tmp(os.path.abspath(args.output))
+        _cleanup_tmp(company_dir)
+    except Exception:
+        pass
+    task_goal = resolve_goal_with_default(
+        args.goal,
+        tmpl.url,
+        "Find and prove security vulnerabilities",
+        allow_default=not isolated_run,
+    )
     default_task_link = connect_default_task(
         "task",
         task_goal,
         run_dir=args.output,
         target=tmpl.url,
+        extra={"isolated": isolated_run} if isolated_run else None,
     )
     engine = ZipiaTaskEngine(args, tmpl, primary, secondary, base_cookie, brain, args.output)
+    task_state_store, task_state_migration = _v7_init_state_store(args.output, legacy_root=args.output)
+    task_recovered: List[Dict[str, Any]] = []
+    try:
+        task_recovered = task_state_store.resume_stale_tasks(max_age_seconds=0)
+    except Exception:
+        task_recovered = []
+    engine.state_store = task_state_store
+    try:
+        engine.outcome_store = OutcomeFeedbackStore(task_state_store.outcome_ledger_path)
+    except Exception:
+        engine.outcome_store = None
+    try:
+        engine.testability_ledger = TestabilityLedger(os.path.join(args.output, "testability_ledger.json"))
+    except Exception:
+        engine.testability_ledger = None
+    task_run_key = f"task:{getattr(args, 'task_id', '') or os.path.basename(os.path.abspath(args.output))}"
+    try:
+        task_state_store.checkpoint_task(
+            task_run_key,
+            status="in_progress",
+            phase="start",
+            metadata={"target": tmpl.url, "goal": task_goal, "command": "task"},
+        )
+    except Exception:
+        pass
     task_coverage_ledger: Optional[CoverageLedger] = None
     if zipia_v7.v7_enabled("coverage") or zipia_v7.v7_enabled("scheduler"):
         task_coverage_ledger = CoverageLedger(
             os.path.join(args.output, "coverage_ledger.json"),
             target=tmpl.url,
         )
+        try:
+            task_coverage_ledger.recover_interrupted_tasks()
+        except Exception:
+            pass
         engine.coverage_ledger = task_coverage_ledger
         if zipia_v7.v7_enabled("scheduler"):
             try:
@@ -12532,6 +14021,11 @@ def run_task_command(args: argparse.Namespace) -> int:
             runner.planner.exploration_scheduler = engine.exploration_scheduler
         except Exception:
             pass
+    try:
+        runner.planner.testability_ledger = engine.testability_ledger
+        runner.planner.outcome_store = engine.outcome_store
+    except Exception:
+        pass
     if graph_server is not None:
         try:
             graph_server["activity"](f"Task started: {task_goal}", "task")
@@ -12577,16 +14071,63 @@ def run_task_command(args: argparse.Namespace) -> int:
     if task_coverage_ledger is not None:
         try:
             task_coverage_ledger.save()
+            gap_tasks = task_coverage_ledger.generate_gap_tasks(limit=10, phase="late")
+            if not gap_tasks:
+                try:
+                    gap_tasks = task_coverage_ledger.open_gap_tasks(limit=10)
+                except Exception:
+                    gap_tasks = []
             if isinstance(summary, dict):
                 summary["coverage_ledger"] = {
                     "artifact": task_coverage_ledger.path,
                     "summary": task_coverage_ledger.summary(),
-                    "gap_tasks": task_coverage_ledger.generate_gap_tasks(limit=10, phase="late"),
+                    "gap_tasks": gap_tasks,
                 }
                 if isinstance(summary.get("artifacts"), dict):
                     summary["artifacts"]["coverage_ledger"] = task_coverage_ledger.path
         except Exception:
             pass
+    task_state_report: Dict[str, Any] = {}
+    try:
+        if task_coverage_ledger is not None:
+            task_state_store.save_coverage_ledger(task_coverage_ledger.to_dict())
+        if engine.testability_ledger is not None:
+            task_state_store.save_testability(engine.testability_ledger.to_dict())
+        elif not task_state_store.exists("testability"):
+            task_state_store.save_testability(
+                {"schema_version": 1, "kind": "zipia_testability_ledger", "decisions": [], "deferred": []}
+            )
+        if not task_state_store.exists("outcome_ledger"):
+            task_state_store.save_outcome_ledger(
+                {"schema_version": 1, "kind": "zipia_outcome_ledger", "records": []}
+            )
+        if zipia_v7.v7_enabled("brain") and isinstance(getattr(brain, "v7_cache", None), dict):
+            task_state_store.save_novelty_cache(
+                {
+                    "schema_version": 1,
+                    "kind": "zipia_novelty_cache",
+                    "entries": dict(brain.v7_cache),
+                    "pre_triage": dict(getattr(brain, "v7_pre_triage_stats", {}) or {}),
+                }
+            )
+        final_status = str((summary or {}).get("status") or "completed") if isinstance(summary, dict) else "completed"
+        task_state_store.complete_task(
+            task_run_key,
+            status="completed" if final_status in ("done", "completed") else final_status,
+            result={"status": final_status},
+        )
+        task_state_report = _v7_state_snapshot(
+            task_state_store,
+            migration=task_state_migration,
+            recovered_tasks=len(task_recovered),
+        )
+        if isinstance(summary, dict):
+            summary["state_layer"] = task_state_report
+            if isinstance(summary.get("artifacts"), dict):
+                summary["artifacts"]["state_dir"] = task_state_store.state_dir
+                summary["artifacts"]["state_task_file"] = task_state_store.task_state_path
+    except Exception:
+        pass
     try:
         graph_html_path = os.path.join(args.output, "graph.html")
         graph_json_path = os.path.join(args.output, "graph.json")
@@ -12669,6 +14210,194 @@ def run_task_command(args: argparse.Namespace) -> int:
     if status == "timeout":
         return 3
     return 4
+
+
+def _write_minimal_interrupt_artifacts(
+    args: argparse.Namespace,
+    state_store: Any,
+    task_run_key: str,
+    error: str = "",
+) -> Dict[str, Any]:
+    """Best-effort finalization when interrupted before/outside TaskRunner.run."""
+    output = os.path.abspath(str(getattr(args, "output", "") or os.getcwd()))
+    os.makedirs(output, mode=0o700, exist_ok=True)
+    os.makedirs(os.path.join(output, "agent"), exist_ok=True)
+    os.makedirs(os.path.join(output, "findings"), exist_ok=True)
+    target = str(getattr(args, "url", "") or "")
+    goal = resolve_goal_with_default(
+        getattr(args, "goal", None),
+        target,
+        "Find and prove security vulnerabilities",
+        allow_default=False,
+    )
+    task_id = os.path.basename(output)
+    try:
+        existing = state_store.get_task(task_run_key) if hasattr(state_store, "get_task") else None
+        if not (isinstance(existing, dict) and str(existing.get("status") or "").lower() == "interrupted"):
+            state_store.record_interrupted_task(
+                task_run_key,
+                reason="interrupted_by_operator",
+                details={"source": "task_command_wrapper"},
+            )
+    except Exception:
+        try:
+            state_store.complete_task(task_run_key, status="interrupted", result={"status": "interrupted"})
+        except Exception:
+            pass
+    try:
+        if hasattr(state_store, "exists"):
+            if not state_store.exists("outcome_ledger"):
+                state_store.save_outcome_ledger({"schema_version": 1, "kind": "zipia_outcome_ledger", "records": []})
+            if not state_store.exists("testability"):
+                state_store.save_testability({"schema_version": 1, "kind": "zipia_testability_ledger", "decisions": [], "deferred": []})
+            if not state_store.exists("coverage_ledger"):
+                state_store.save_coverage_ledger({"schema_version": 1, "kind": "zipia_coverage_ledger", "endpoints": {}, "parameters": {}, "categories": {}, "auth_contexts": {}, "history": [], "tasks": {}})
+    except Exception:
+        pass
+    findings_path = os.path.join(output, "findings", "findings.json")
+    report_json_path = os.path.join(output, "report.json")
+    artifacts = {
+        "run_dir": output,
+        "report_md": os.path.join(output, "report.md"),
+        "report_json": report_json_path,
+        "report_html": os.path.join(output, "report.html"),
+        "findings_json": findings_path,
+        "findings_workflow": os.path.join(output, "findings", "findings_workflow.json"),
+        "leads_json": os.path.join(output, "findings", "leads.json"),
+        "exploration_graph": os.path.join(output, "exploration_graph.json"),
+    }
+    if not os.path.exists(report_json_path):
+        try:
+            store = FindingsStore(output, task_id=task_id)
+            base_report = {
+                "tool": "zipia",
+                "version": TOOL_VERSION,
+                "target": target,
+                "goal": goal,
+                "status": "interrupted",
+                "task_status": "interrupted",
+                "closed_reason": "interrupted_by_operator",
+                "partial": True,
+                "authorized_use_only": True,
+                "elapsed_seconds": 0.0,
+                "errors": [error] if error else [],
+                "artifacts": artifacts,
+            }
+            paths = store.write_exports(extra=base_report)
+            artifacts.update(paths)
+            try:
+                report_obj = json.load(open(paths["report_json"], encoding="utf-8"))
+                with open(artifacts["report_html"], "w", encoding="utf-8") as fh:
+                    fh.write(render_report_html(report_obj))
+            except Exception:
+                pass
+        except Exception:
+            pass
+    exp_path = os.path.join(output, "exploration_graph.json")
+    if not os.path.exists(exp_path):
+        try:
+            exp_graph = ExplorationGraph(exp_path, task_id=task_id, goal=goal)
+            exp_graph.status = "interrupted"
+            exp_graph.closed_reason = "interrupted_by_operator"
+            exp_graph.add_goal(goal, data={"target": target, "blackbox": True}, source="interrupt")
+            for node in exp_graph.nodes.values():
+                if isinstance(node, dict) and node.get("kind") == "intent" and node.get("status") in ("running", "in_progress", "queued"):
+                    node["status"] = "cancelled"
+            exp_graph.save()
+        except Exception:
+            pass
+    summary_path = os.path.join(output, "agent", "summary.json")
+    summary: Dict[str, Any] = {
+        "task_id": task_id,
+        "status": "interrupted",
+        "closed_reason": "interrupted_by_operator",
+        "goal": goal,
+        "target": target,
+        "elapsed_seconds": 0.0,
+        "planner_rounds": 0,
+        "workers": 0,
+        "findings": 0,
+        "verified_findings": 0,
+        "leads": 0,
+        "artifacts": artifacts,
+    }
+    if not os.path.exists(summary_path):
+        try:
+            from agent.graph import atomic_write_json as _atomic_write_json
+            _atomic_write_json(summary_path, summary, mode=0o600)
+        except Exception:
+            pass
+    return summary
+
+
+def run_task_command(args: argparse.Namespace) -> int:
+    """CLI entrypoint for `zipia task` with robust early/mid-run interrupt handling."""
+    started = time.monotonic()
+    output = os.path.abspath(str(getattr(args, "output", "") or os.path.join(os.getcwd(), "runs", "task")))
+    os.makedirs(output, mode=0o700, exist_ok=True)
+    os.makedirs(os.path.join(output, "state"), mode=0o700, exist_ok=True)
+    try:
+        state_store, _migration = _v7_init_state_store(output, legacy_root=output)
+    except Exception:
+        state_store = None
+    task_run_key = f"task:{getattr(args, 'task_id', '') or os.path.basename(output)}"
+    if state_store is not None:
+        try:
+            state_store.checkpoint_task(
+                task_run_key,
+                status="in_progress",
+                phase="start",
+                metadata={
+                    "target": str(getattr(args, "url", "") or ""),
+                    "goal": str(getattr(args, "goal", "") or ""),
+                    "command": "task",
+                    "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                },
+            )
+        except Exception:
+            pass
+    prev_handlers: Dict[int, Any] = {}
+    signal_count = {"n": 0}
+
+    def _handler(signum: int, frame: Any) -> None:
+        signal_count["n"] += 1
+        if signal_count["n"] == 1:
+            raise KeyboardInterrupt("interrupted_by_operator")
+        # Subsequent signals during finalization are ignored.
+        return
+
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handler)
+            except Exception:
+                pass
+    try:
+        return _run_task_command_impl(args)
+    except KeyboardInterrupt:
+        # Shield fallback artifact writing from a second signal.
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    signal.signal(sig, signal.SIG_IGN)
+                except Exception:
+                    pass
+        if state_store is not None:
+            _write_minimal_interrupt_artifacts(args, state_store, task_run_key)
+        else:
+            try:
+                _write_minimal_interrupt_artifacts(args, zipia_state.StateStore(os.path.join(output, "state")), task_run_key)
+            except Exception:
+                pass
+        return 130
+    finally:
+        if threading.current_thread() is threading.main_thread():
+            for sig, handler in prev_handlers.items():
+                try:
+                    signal.signal(sig, handler)
+                except Exception:
+                    pass
 
 
 def _retest_load_report(run_dir: str) -> Optional[Dict[str, Any]]:
@@ -13161,7 +14890,8 @@ def run_self_tests() -> None:
     assert ef["severity"] == "high" and ef["category"] == "sensitive_data_exposure", ef
     assert "AWS_SECRET_ACCESS_KEY=" in ef["evidence"], ef
     assert "supersecret123" not in json.dumps(ef) and "wJalr" not in json.dumps(ef), ef
-    assert "CWE-200" in ef["owasp_refs"] and "OWASP-Top10-2025-A02" in ef["owasp_refs"], ef
+    assert "CWE-200" in ef["owasp_refs"] and "API3:2023" in ef["owasp_refs"], ef
+    assert not ({"CWE-538", "API8:2023", "WSTG-v42-CONF-07", "OWASP-Top10-2025-A05"} & set(ef["owasp_refs"])), ef
 
     json_cred = '{"apiKey": "sk-live-abc1234567890", "items": []}'
     assert "sensitive_credential_material" in canary_signals("x", json_cred)
@@ -13613,6 +15343,31 @@ def run_self_tests() -> None:
         pass
     _ccid, _cok = _over_chain.add_intent("ok chain", {"direction": "exploit", "chain_stage": "chain:xss", "chain_intent": True}, parent_ids=[_cf], goal_id=_cg)
     assert _cok and any(e.get("from") == _ccid and e.get("to") == _cf and e.get("type") == "derived_from" for e in _over_chain.edges)
+
+    # v7 consolidated modules: persistent state, coverage work queue and
+    # evidence confidence levels / cross-endpoint root-cause grouping.
+    _state = zipia_state.StateStore(os.path.join(_tmp, "v7_state"))
+    assert _state.save_testability({"decisions": [{"decision": "TEST"}]})
+    assert _state.testability()["decisions"][0]["decision"] == "TEST"
+    _state.checkpoint_task("selftest-intent", status="in_progress", phase="fuzz")
+    _rec = _state.record_interrupted_tasks(reason="selftest")
+    _res = _state.resume_stale_tasks(max_age_seconds=0)
+    assert _rec and _res and _state.get_task("selftest-intent")["resume_count"] == 1
+    from zipia_coverage import CoverageLedger as _V7CoverageLedger
+    _cov = _V7CoverageLedger(os.path.join(_tmp, "v7_coverage.json"), target="http://t.example/search?q=FUZZ")
+    _cov.record_mapping({"endpoints": [{"method": "GET", "url": "http://t.example/search", "path": "/search", "params": [{"name": "q", "location": "query"}]}]})
+    _tasks = _cov.generate_gap_tasks(limit=100, phase="early")
+    assert _tasks and _cov.generate_gap_tasks(limit=100, phase="early") == []
+    assert _cov.open_gap_tasks(limit=4)
+    _proof_ref = {"purpose": "proof", "verified": True, "request": {"method": "GET", "url": "http://t.example/search?q='", "headers": {}}, "response": {"status": 500, "length": 40, "body": "SQLITE_ERROR", "headers": {}}}
+    _ea = normalize_finding({"title": "SQLi", "category": "sqli", "severity": "high", "confidence": 0.9, "payload": "'", "evidence": "SQLITE_ERROR", "evidence_refs": [_proof_ref], "data": {"param": "q", "location": "query"}})
+    _eb = normalize_finding({"title": "SQLi 2", "category": "sqli", "severity": "high", "confidence": 0.9, "payload": "'", "evidence": "SQLITE_ERROR", "evidence_refs": [dict(_proof_ref, request={"method": "GET", "url": "http://t.example/filter?q='", "headers": {}})], "data": {"param": "q", "location": "query"}})
+    _merged = merge_findings([], [_ea, _eb])
+    assert len(_merged) == 1 and len(_merged[0].get("affected_endpoints") or []) >= 2
+    _ev = evaluate_evidence({"title": "XSS", "category": "xss", "severity": "medium", "payload": "<script>"})
+    assert _ev["confidence_level"] == "lead" and not _ev["confirmed"]
+    _ev2 = evaluate_evidence(_proof_ref and {"title": "SQLi", "category": "sqli", "payload": "'", "evidence_refs": [_proof_ref]})
+    assert _ev2["confidence_level"] in ("likely", "confirmed") and _ev2["confirmed"]
 
 
 EXAMPLES_TEXT = """zipia examples - copy/paste friendly

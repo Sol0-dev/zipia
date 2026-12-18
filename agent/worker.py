@@ -815,6 +815,15 @@ class Worker:
                 finding_ids.append(self._write_finding(intent_id, item, pre_asset_ids))
             except Exception as exc:
                 self.activity(intent_id, "finding_error", status="error", summary=str(exc)[:400])
+        # Disjoint evidence gate: retrospective outcome/coverage ledgers may
+        # only mark confirmed/verified AFTER the authoritative findings store
+        # has accepted the finding (leads never count as confirmed).
+        hook = getattr(self.executor, "on_findings_stored", None)
+        if callable(hook):
+            try:
+                hook(intent, result, finding_ids, self)
+            except Exception as exc:
+                self.activity(intent_id, "ledger_hook_error", status="warning", summary=str(exc)[:300])
 
         # Append executor-provided activities (worker helpers may already have logged some).
         for act in result.get("activities") or []:

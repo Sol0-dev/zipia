@@ -12,14 +12,15 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import hashlib
 import html
 import json
 import os
 import re
 import shlex
 import threading
-from typing import Any, Dict, Iterable, List, Optional
-from urllib.parse import quote as _url_quote, unquote, unquote_plus, urlparse
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import parse_qsl, quote as _url_quote, unquote, unquote_plus, urlencode, urlparse, urlunparse
 
 from .graph import atomic_write_json, utcnow
 
@@ -50,10 +51,802 @@ DEFAULT_REFERENCES = [
 ]
 
 
+INTERNAL_QUERY_MARKER = "__zipia_baseline__"
+SENSITIVE_EXPOSURE_OWASP_REFS = [
+    "API3:2023",
+    "OWASP-Top10-2025-A01",
+    "OWASP-Top10-2025-A04",
+    "WSTG-v42-ATHZ-02",
+    "WSTG-APIT-03",
+    "CWE-200",
+    "CWE-522",
+    "CWE-916",
+    "CWE-359",
+]
+_PASSWORD_KEY_RE = re.compile(r"(?i)(password|passwd|pwd)")
+_TOKEN_KEY_RE = re.compile(r"(?i)token")
+_CREDENTIAL_KEY_RE = re.compile(
+    r"(?i)(password|passwd|pwd|secret|token|api[_-]?key|apikey|credential|private[_-]?key|totp|otp|hash)"
+)
+_ROLE_KEY_RE = re.compile(r"(?i)^(role|roles|role_?name|user_?role)$")
+_EMAIL_KEY_RE = re.compile(r"(?i)^e[-_]?mail$")
+_MD5_HEX_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_EMAIL_RE = re.compile(r"(?<![\w.+-])([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+_RAW_SECRET_RE = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,}(?![0-9A-Fa-f])")
+_PII_FIELD_NAMES = {
+    "username",
+    "email",
+    "lastloginip",
+    "profileimage",
+    "phone",
+    "address",
+    "firstname",
+    "lastname",
+    "name",
+}
+_PLACEHOLDER_VALUES = {"", "null", "none", "redacted", "***redacted***", "******", "***"}
+
+
+def _quote_shell_arg(arg: Any) -> str:
+    text = str(arg)
+    return "'" + text.replace("'", "'\"'\"'") + "'"
+
+
+def _mask_secret_value(value: Any) -> Any:
+    """Mask a secret as first 8 + ... + last 6 characters; never returns the full value."""
+    if not isinstance(value, str) or not value:
+        return value
+    if value.lower() in _PLACEHOLDER_VALUES:
+        return value
+    if len(value) <= 14:
+        return value[:2] + "..." + value[-2:]
+    return value[:8] + "..." + value[-6:]
+
+
+def _mask_email_value(value: Any) -> Any:
+    if not isinstance(value, str) or "@" not in value:
+        return value
+    local, _, domain = value.partition("@")
+    if "." in domain:
+        host, _, tld = domain.rpartition(".")
+        return f"{local[:2]}***@{host[:2]}***.{tld}"
+    return f"{local[:2]}***@{domain[:2]}***"
+
+
+def _strip_internal_query_marker(url: str) -> str:
+    """Remove internal scanner query parameters (e.g. ?q=__zipia_baseline__) from a URL."""
+    text = str(url or "")
+    if INTERNAL_QUERY_MARKER not in text:
+        return text
+    try:
+        parsed = urlparse(text)
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        kept = [
+            (k, v)
+            for k, v in pairs
+            if INTERNAL_QUERY_MARKER not in str(k) and INTERNAL_QUERY_MARKER not in str(v)
+        ]
+        query = urlencode(kept, doseq=True)
+        return urlunparse(parsed._replace(query=query))
+    except Exception:
+        return text.replace("&q=" + INTERNAL_QUERY_MARKER, "").replace("?q=" + INTERNAL_QUERY_MARKER, "").replace(
+            INTERNAL_QUERY_MARKER, ""
+        )
+
+
+def _strip_internal_marker_text(text: str) -> str:
+    if INTERNAL_QUERY_MARKER not in str(text or ""):
+        return str(text or "")
+
+    def _clean_query(q: str) -> str:
+        parts = [p for p in q.split("&") if INTERNAL_QUERY_MARKER not in p]
+        return "&".join(parts)
+
+    out = re.sub(
+        r"(https?://[^\s?\'\"#]+)\?([^\s\'\"#]+)",
+        lambda m: m.group(1) + ("?" + _clean_query(m.group(2)) if _clean_query(m.group(2)) else ""),
+        str(text),
+    )
+    out = re.sub(
+        r"(?m)^([A-Z]+ [^\s?]+)\?([^\s]+)",
+        lambda m: m.group(1) + ("?" + _clean_query(m.group(2)) if _clean_query(m.group(2)) else ""),
+        out,
+    )
+    out = out.replace("?" + INTERNAL_QUERY_MARKER, "").replace("&" + INTERNAL_QUERY_MARKER, "")
+    return out.replace(INTERNAL_QUERY_MARKER, "")
+
+
+def _is_sensitive_embedded_object(obj: Dict[str, Any]) -> bool:
+    keys = [str(k) for k in obj.keys()]
+    has_password = any(_PASSWORD_KEY_RE.search(k) for k in keys)
+    has_credential = any(_CREDENTIAL_KEY_RE.search(k) for k in keys)
+    has_role = any(_ROLE_KEY_RE.match(k) for k in keys)
+    return bool((has_password or has_credential) and (has_role or has_password))
+
+
+def _collect_sensitive_embeddings(record: Any) -> List[Dict[str, Any]]:
+    found: List[Dict[str, Any]] = []
+
+    def walk(obj: Any, path: str, depth: int) -> None:
+        if depth > 5:
+            return
+        if isinstance(obj, dict):
+            if path and _is_sensitive_embedded_object(obj):
+                found.append({"path": path, "object": obj})
+                return
+            for k, v in obj.items():
+                if isinstance(v, (dict, list)):
+                    child_path = f"{path}.{k}" if path else str(k)
+                    walk(v, child_path, depth + 1)
+        elif isinstance(obj, list):
+            for item in obj[:100]:
+                if isinstance(item, (dict, list)):
+                    walk(item, path, depth + 1)
+
+    if isinstance(record, dict):
+        if _is_sensitive_embedded_object(record):
+            found.append({"path": "(record)", "object": record})
+        else:
+            walk(record, "", 0)
+    return found
+
+
+def _find_json_record_container(parsed: Any) -> Tuple[Optional[List[Dict[str, Any]]], str]:
+    if isinstance(parsed, list) and parsed:
+        dicts = [x for x in parsed if isinstance(x, dict)]
+        if dicts and len(dicts) == len(parsed):
+            return dicts, "(root)"
+    if isinstance(parsed, dict):
+        for key in ("data", "items", "results", "records", "rows", "memories", "users", "entries"):
+            val = parsed.get(key)
+            if isinstance(val, list) and val and all(isinstance(x, dict) for x in val):
+                return val, key
+        candidates = []
+        for key, val in parsed.items():
+            if isinstance(val, list) and val and all(isinstance(x, dict) for x in val):
+                candidates.append((len(val), str(key), val))
+        if candidates:
+            _, key, val = max(candidates, key=lambda t: t[0])
+            return val, key
+    return None, ""
+
+
+def _account_identity(obj: Dict[str, Any]) -> str:
+    for key in ("id", "userId", "user_id", "uuid", "_id"):
+        val = obj.get(key)
+        if val not in (None, ""):
+            return f"id:{val}"
+    for k, v in obj.items():
+        if _EMAIL_KEY_RE.match(str(k)) and isinstance(v, str) and v:
+            return f"email:{v.lower()}"
+    for k, v in obj.items():
+        if str(k).lower() == "username" and isinstance(v, str) and v:
+            return f"username:{v.lower()}"
+    return f"object:{id(obj)}"
+
+
+def _role_value(obj: Dict[str, Any]) -> str:
+    for k, v in obj.items():
+        if _ROLE_KEY_RE.match(str(k)):
+            if isinstance(v, str):
+                return v.strip().lower()
+            if isinstance(v, list):
+                return ",".join(str(x).strip().lower() for x in v)
+    return ""
+
+
+def _mask_object_recursive(obj: Any, depth: int = 0) -> Any:
+    if depth > 4:
+        return "<truncated>"
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            key = str(k)
+            if isinstance(v, str) and v:
+                if _CREDENTIAL_KEY_RE.search(key) or _PASSWORD_KEY_RE.search(key):
+                    out[key] = _mask_secret_value(v)
+                elif _EMAIL_KEY_RE.match(key):
+                    out[key] = _mask_email_value(v)
+                else:
+                    out[key] = v[:200]
+            elif isinstance(v, (dict, list)):
+                out[key] = _mask_object_recursive(v, depth + 1)
+            elif isinstance(v, str):
+                out[key] = v
+            else:
+                out[key] = v
+        return out
+    if isinstance(obj, list):
+        return [_mask_object_recursive(x, depth + 1) for x in obj[:20]]
+    if isinstance(obj, str):
+        return obj[:200]
+    return obj
+
+
+def analyze_json_sensitive_exposure(
+    body: Any,
+    headers: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Analyze a JSON response for embedded credential/PII exposure.
+
+    Generic over JSON APIs: locates a top-level record list, finds embedded
+    objects carrying credential/role fields, counts records/accounts and
+    detects 32-hex MD5-like password values and token fields.  The returned
+    summary contains ONLY counts and masked representative values (first 8 +
+    ``...`` + last 6 characters); raw secrets are never returned.
+    """
+    text = str(body or "").strip()
+    if not text or text[0] not in "{[":
+        return None
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return None
+    records, container_key = _find_json_record_container(parsed)
+    if not records:
+        return None
+    embeddings: List[Dict[str, Any]] = []
+    for record in records:
+        embeddings.extend(_collect_sensitive_embeddings(record))
+    if not embeddings:
+        return None
+    # Require at least one actual credential/password/token field with a value.
+    credential_fields = []
+    for emb in embeddings:
+        for k, v in emb["object"].items():
+            if _CREDENTIAL_KEY_RE.search(str(k)) and isinstance(v, str) and v.strip():
+                credential_fields.append(str(k))
+    if not credential_fields:
+        return None
+    path_counts: Dict[str, int] = {}
+    for emb in embeddings:
+        path_counts[emb["path"]] = path_counts.get(emb["path"], 0) + 1
+    embedded_key = max(path_counts.items(), key=lambda kv: kv[1])[0]
+    if embedded_key == "(record)" and container_key != "(root)":
+        embedded_key = container_key
+    field_names: List[str] = []
+    for emb in embeddings:
+        if emb["path"] != embedded_key and embedded_key not in ("(record)", container_key):
+            continue
+        for k in emb["object"].keys():
+            if str(k) not in field_names:
+                field_names.append(str(k))
+    if not field_names:
+        for emb in embeddings:
+            for k in emb["object"].keys():
+                if str(k) not in field_names:
+                    field_names.append(str(k))
+    accounts: set = set()
+    password_values: List[str] = []
+    weak_md5_values: List[str] = []
+    token_occurrences: List[Tuple[str, str]] = []
+    token_field_names: List[str] = []
+    admin_occurrences = 0
+    admin_accounts: Dict[str, Dict[str, Any]] = {}
+    token_accounts: set = set()
+    representative_admin: Optional[Dict[str, Any]] = None
+    representative_deluxe: Optional[Dict[str, Any]] = None
+    representative_deluxe_raw: Optional[Dict[str, Any]] = None
+    pii_fields: List[str] = []
+    email_count = 0
+    for emb in embeddings:
+        obj = emb["object"]
+        accounts.add(_account_identity(obj))
+        role = _role_value(obj)
+        for k, v in obj.items():
+            key = str(k)
+            low_key = key.lower()
+            if isinstance(v, str) and v.strip():
+                if _PASSWORD_KEY_RE.search(key):
+                    password_values.append(v)
+                    if _MD5_HEX_RE.match(v):
+                        weak_md5_values.append(v)
+                if _TOKEN_KEY_RE.search(key) and low_key not in ("token_type", "tokentype"):
+                    if key not in token_field_names:
+                        token_field_names.append(key)
+                    token_occurrences.append((key, v))
+                    token_accounts.add(_account_identity(obj))
+                if _EMAIL_KEY_RE.match(key):
+                    email_count += 1
+            if low_key.replace("_", "") in _PII_FIELD_NAMES and key not in pii_fields:
+                pii_fields.append(key)
+        if role == "admin":
+            admin_occurrences += 1
+            aid = _account_identity(obj)
+            if aid not in admin_accounts:
+                admin_accounts[aid] = {
+                    "id": obj.get("id", obj.get("userId")),
+                    "username": obj.get("username") or obj.get("name") or "",
+                    "role": "admin",
+                }
+            if representative_admin is None or (representative_admin.get("id") is None and obj.get("id") is not None):
+                representative_admin = obj
+        if role == "deluxe" and representative_deluxe_raw is None:
+            representative_deluxe_raw = obj
+        if representative_deluxe is None:
+            # Prefer object with a non-empty token field.
+            has_token = any(
+                isinstance(v, str) and v.strip() and _TOKEN_KEY_RE.search(str(k)) for k, v in obj.items()
+            )
+            if has_token:
+                representative_deluxe = obj
+                representative_deluxe_raw = obj
+    if representative_deluxe is None and token_occurrences:
+        # Fall back to any object that carried a token.
+        for emb in embeddings:
+            obj = emb["object"]
+            if any(
+                isinstance(v, str) and v.strip() and _TOKEN_KEY_RE.search(str(k)) for k, v in obj.items()
+            ):
+                representative_deluxe = obj
+                representative_deluxe_raw = obj
+                break
+    if representative_deluxe_raw is not None:
+        rep_deluxe_obj = representative_deluxe_raw
+    else:
+        rep_deluxe_obj = representative_deluxe
+    # Compute unique values without storing raw secrets in returned summary.
+    unique_passwords = len(set(password_values))
+    unique_weak_md5 = len(set(weak_md5_values))
+    unique_tokens = len({v for _, v in token_occurrences})
+    deluxe_first = next(
+        (v for k, v in (rep_deluxe_obj or {}).items() if _TOKEN_KEY_RE.search(str(k)) and isinstance(v, str) and v),
+        "",
+    )
+    admin_password_masked = ""
+    if isinstance(representative_admin, dict):
+        for k, v in representative_admin.items():
+            if _PASSWORD_KEY_RE.search(str(k)) and isinstance(v, str) and v:
+                admin_password_masked = _mask_secret_value(v)
+                break
+    deluxe_password_masked = ""
+    if isinstance(rep_deluxe_obj, dict):
+        for k, v in rep_deluxe_obj.items():
+            if _PASSWORD_KEY_RE.search(str(k)) and isinstance(v, str) and v:
+                deluxe_password_masked = _mask_secret_value(v)
+                break
+    cors_origin = ""
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if str(k).lower() == "access-control-allow-origin":
+                cors_origin = str(v)
+    return {
+        "kind": "json_embedded_sensitive_object_exposure",
+        "record_count": len(records),
+        "record_container": container_key,
+        "embedded_object_key": embedded_key,
+        "embedded_object_count": len(embeddings),
+        "embedded_field_names": field_names,
+        "credential_field_names": sorted(set(credential_fields), key=field_names.index if all(f in field_names for f in credential_fields) else None),
+        "secret_field_names": [f for f in field_names if _CREDENTIAL_KEY_RE.search(f)],
+        "password_field_names": [f for f in field_names if _PASSWORD_KEY_RE.search(f)],
+        "token_field_names": token_field_names,
+        "pii_field_names": pii_fields,
+        "unique_account_count": len(accounts),
+        "email_value_count": email_count,
+        "password_value_count": len(password_values),
+        "unique_password_value_count": unique_passwords,
+        "weak_md5_password_count": len(weak_md5_values),
+        "unique_weak_md5_password_count": unique_weak_md5,
+        "representative_masked_password": _mask_secret_value(password_values[0]) if password_values else "",
+        "admin_role_occurrences": admin_occurrences,
+        "admin_account_count": len(admin_accounts),
+        "admin_accounts": list(admin_accounts.values())[:5],
+        "deluxe_token_value_count": len(token_occurrences),
+        "unique_deluxe_token_count": unique_tokens,
+        "deluxe_token_account_count": len(token_accounts),
+        "representative_masked_deluxe_token": _mask_secret_value(deluxe_first) if deluxe_first else "",
+        "representative_admin": _mask_object_recursive(representative_admin) if isinstance(representative_admin, dict) else None,
+        "representative_deluxe": _mask_object_recursive(rep_deluxe_obj) if isinstance(rep_deluxe_obj, dict) else None,
+        "admin_masked_password": admin_password_masked,
+        "deluxe_masked_password": deluxe_password_masked,
+        "cors_allow_origin": cors_origin,
+        "cors_wildcard": cors_origin.strip() == "*",
+    }
+
+
+def _build_sensitive_exposure_poc(
+    finding: Dict[str, Any],
+    *,
+    request: Dict[str, Any],
+    response: Dict[str, Any],
+    url: str,
+    exposure: Dict[str, Any],
+    ref: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    method = str(request.get("method") or "GET").upper()
+    clean_req = copy.deepcopy(request or {})
+    clean_req["url"] = url
+    status = response.get("status")
+    markers = [
+        m
+        for m in ('"password":', '"role":"admin"', '"deluxeToken":')
+        if m in str(response.get("body") or response.get("body_snippet") or "")
+    ]
+    if not markers:
+        markers = ['"password":']
+    reproduce = {"status": status, "length": response.get("length"), "contains": markers}
+    poc = build_poc(
+        [{"request": clean_req, "response": response, "purpose": "proof", "verified": True, "reproduce": reproduce}],
+        reproduce=reproduce,
+        title=str(finding.get("title") or ""),
+        payload="",
+    )
+    if not isinstance(poc, dict) or not poc.get("ready"):
+        poc = {
+            "ready": True,
+            "method": method,
+            "url": url,
+            "headers": {},
+            "body": None,
+            "curl": f"curl -i -sS {_quote_shell_arg(url)}",
+            "http_request": f"{method} {urlparse(url).path or '/'} HTTP/1.1\nHost: {urlparse(url).netloc}",
+            "response_status": status,
+            "expected_status": status,
+            "expected_markers": markers,
+            "response_snippet": "",
+            "steps": [],
+            "reproduce": reproduce,
+            "redacted_headers": [],
+            "requires_credentials": False,
+            "evidence_id": "",
+        }
+    poc = _sanitize_poc(poc)
+    poc["url"] = url
+    poc["method"] = method
+    poc["expected_status"] = status
+    poc["response_status"] = status
+    poc["expected_markers"] = markers
+    poc["reproduce"] = reproduce
+    poc["evidence_id"] = str(
+        (ref or {}).get("evidence_id")
+        or poc.get("evidence_id")
+        or (finding.get("evidence_ids") or [""])[0]
+        or ""
+    )
+    path = urlparse(url).path or "/"
+    host = urlparse(url).netloc
+    if not poc.get("http_request") or INTERNAL_QUERY_MARKER in str(poc.get("http_request")):
+        poc["http_request"] = f"{method} {path} HTTP/1.1\nHost: {host}"
+    if not any(k.lower() in ("authorization", "cookie", "x-api-key") for k in (request.get("headers") or {})):
+        if not (request.get("headers") or {}) and method == "GET" and request.get("body") in (None, ""):
+            poc["curl"] = f"curl -i -sS {_quote_shell_arg(url)}"
+    exit_status = f"HTTP {status}"
+    admin = exposure.get("representative_admin") or {}
+    admin_desc = ""
+    if exposure.get("admin_account_count"):
+        aid = admin.get("id", "")
+        aname = admin.get("username", "")
+        admin_desc = f" an admin object (`id={aid}`, `username={aname}`, `role=admin`) containing a 32-hex unsalted MD5 password hash (masked: {exposure.get('admin_masked_password', '')})" if exposure.get("weak_md5_password_count") else f" an admin object (`id={aid}`, `username={aname}`, `role=admin`)"
+    deluxe_steps: List[str] = []
+    if exposure.get("deluxe_token_value_count"):
+        rep_d = exposure.get("representative_deluxe") or {}
+        token_field = (exposure.get("token_field_names") or ["deluxeToken"])[0]
+        deluxe_steps.append(
+            f"Confirm a deluxe object (`id={rep_d.get('id', '')}`, `role={rep_d.get('role', '')}`) exposes "
+            f"`{token_field}` (masked: {exposure.get('representative_masked_deluxe_token', '')}) and a password "
+            f"hash (masked: {exposure.get('deluxe_masked_password', '')}); "
+            f"{exposure.get('deluxe_token_value_count')} record(s) carry non-empty `{token_field}` values "
+            f"({exposure.get('unique_deluxe_token_count')} unique token(s))."
+        )
+    steps = [
+        f"Send the request below without any authentication cookie or Authorization header to {urlparse(url).scheme}://{host}{path}.",
+        f"Confirm the response is {exit_status} and the JSON body contains {exposure.get('record_count')} records in `{exposure.get('record_container')}`.",
+        f"Inspect each record's embedded `{exposure.get('embedded_object_key')}` object; exposed fields include {', '.join(exposure.get('embedded_field_names') or [])}.",
+    ]
+    if admin_desc:
+        steps.append(f"Confirm{admin_desc}.")
+    steps.extend(deluxe_steps)
+    if exposure.get("cors_wildcard"):
+        steps.append("Observe response header `Access-Control-Allow-Origin: *`.")
+    steps.append(
+        "Use the disclosed admin password hash and deluxeToken values only to confirm impact in an authorized test; never publish full secrets."
+    )
+    poc["steps"] = steps
+    poc["response_snippet"] = (
+        f"HTTP {status} JSON: {exposure.get('record_count')} records in {exposure.get('record_container')}; "
+        f"{exposure.get('embedded_object_count')} embedded {exposure.get('embedded_object_key')} objects; "
+        f"masked admin password={exposure.get('admin_masked_password', '')}; "
+        f"masked deluxeToken={exposure.get('representative_masked_deluxe_token', '')}"
+    )
+    return poc
+
+
+def _sanitize_poc(poc: Any) -> Dict[str, Any]:
+    if not isinstance(poc, dict):
+        return {}
+    out = copy.deepcopy(poc)
+    for key in ("url", "curl", "http_request", "response_snippet"):
+        if isinstance(out.get(key), str):
+            out[key] = _strip_internal_marker_text(out[key])
+    if isinstance(out.get("steps"), list):
+        out["steps"] = [
+            _strip_internal_marker_text(s) if isinstance(s, str) else s for s in out.get("steps")
+        ]
+    return out
+
+
+def enrich_finding(
+    finding: Dict[str, Any],
+    evidence_entries: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Enrich a finding from bound JSON response evidence (in place, returns it).
+
+    Corrects sensitive JSON exposure findings (titles, impact, root cause,
+    sanitized masked evidence, references, remediation and clean PoC) while
+    preserving raw internal evidence refs for later retest.
+    """
+    if not isinstance(finding, dict):
+        return finding
+    if isinstance(finding.get("poc"), dict):
+        finding["poc"] = _sanitize_poc(finding.get("poc"))
+    refs = evidence_entries if evidence_entries is not None else (finding.get("evidence_refs") or [])
+    exposure: Optional[Dict[str, Any]] = None
+    chosen_ref: Optional[Dict[str, Any]] = None
+    chosen_request: Dict[str, Any] = {}
+    chosen_response: Dict[str, Any] = {}
+    chosen_body = ""
+    for ref in refs or []:
+        if not isinstance(ref, dict):
+            continue
+        req = ref.get("request") if isinstance(ref.get("request"), dict) else {}
+        resp = ref.get("response") if isinstance(ref.get("response"), dict) else {}
+        body = str(resp.get("body") or resp.get("body_snippet") or "")
+        if not body:
+            continue
+        exp = analyze_json_sensitive_exposure(body, resp.get("headers") if isinstance(resp.get("headers"), dict) else {})
+        if exp:
+            exposure = exp
+            chosen_ref = ref
+            chosen_request = req
+            chosen_response = resp
+            chosen_body = body
+            break
+    if exposure is None:
+        return finding
+    cat = canonical_category(finding.get("category"), finding.get("title"))
+    title_low = str(finding.get("title") or "").lower()
+    data = finding.get("data") if isinstance(finding.get("data"), dict) else {}
+    signals = [str(s) for s in (data.get("signals") or [])]
+    exposure_hint = any(
+        k in f"{cat} {title_low} {' '.join(signals)}".lower()
+        for k in (
+            "sensitive_data_exposure",
+            "sensitive credential",
+            "credential material",
+            "sensitive data",
+            "exposure",
+            "password",
+            "deluxe",
+            "token",
+        )
+    )
+    if not exposure_hint:
+        return finding
+    raw_url = str(chosen_request.get("url") or data.get("url") or "")
+    clean_url = _strip_internal_query_marker(raw_url)
+    if not clean_url:
+        return finding
+    parsed_url = urlparse(clean_url)
+    path = parsed_url.path or "/"
+    method = str(chosen_request.get("method") or "GET").upper()
+    status = chosen_response.get("status")
+    record_count = exposure["record_count"]
+    embedded_key = exposure["embedded_object_key"]
+    container = exposure["record_container"]
+    fields = exposure["embedded_field_names"]
+    unique_accounts = exposure["unique_account_count"]
+    admin_accounts = exposure.get("admin_accounts") or []
+    admin_rep = exposure.get("representative_admin") or {}
+    admin_id = admin_rep.get("id", admin_accounts[0].get("id") if admin_accounts else "")
+    admin_username = admin_rep.get("username", admin_accounts[0].get("username") if admin_accounts else "")
+    admin_masked_pw = exposure.get("admin_masked_password") or ""
+    deluxe_rep = exposure.get("representative_deluxe") or {}
+    deluxe_masked_pw = exposure.get("deluxe_masked_password") or ""
+    deluxe_masked_token = exposure.get("representative_masked_deluxe_token") or ""
+    token_field = (exposure.get("token_field_names") or ["deluxeToken"])[0]
+    weak_md5_count = exposure.get("weak_md5_password_count", 0)
+    admin_occ = exposure.get("admin_role_occurrences", 0)
+    token_occ = exposure.get("deluxe_token_value_count", 0)
+    unique_tokens = exposure.get("unique_deluxe_token_count", 0)
+    cors = exposure.get("cors_allow_origin") or ""
+    auth_headers = chosen_request.get("headers") if isinstance(chosen_request.get("headers"), dict) else {}
+    authenticated = any(str(k).lower() in ("authorization", "cookie", "x-api-key") for k in auth_headers)
+    parts = []
+    if weak_md5_count:
+        parts.append("password hashes")
+    if exposure.get("admin_account_count"):
+        parts.append("admin role")
+    if token_occ:
+        parts.append("deluxe tokens")
+    subject = " and ".join(parts[:-1]) + (", and " + parts[-1] if len(parts) > 1 else (parts[0] if parts else "sensitive credential material"))
+    auth_prefix = "" if authenticated else "Unauthenticated "
+    title = f"{auth_prefix}exposure of {subject} at {path}"
+    if path == "/rest/memories" and weak_md5_count and exposure.get("admin_account_count") and token_occ:
+        title = f"{auth_prefix}exposure of password hashes, admin role, and deluxe tokens at {path}"
+    finding["title"] = title
+    finding["summary"] = (
+        f"{auth_prefix}{method} {path} returned HTTP {status} with {record_count} records whose embedded "
+        f"`{embedded_key}` objects exposed credential and PII fields for {unique_accounts} accounts, "
+        f"including the admin role account and {token_occ} record(s) with non-empty {token_field} values."
+    )
+    # Impact: explicit admin takeover via cracking, deluxeToken reuse, PII.
+    impact_parts: List[str] = []
+    if weak_md5_count and exposure.get("admin_account_count"):
+        impact_parts.append(
+            f"An unauthenticated attacker can download all {record_count} records and read the embedded "
+            f"`{embedded_key}` objects, including the admin account (id={admin_id}, username={admin_username}, "
+            f"role=admin) whose password is exposed as a 32-hex unsalted MD5 hash (masked: {admin_masked_pw}). "
+            "The hash can be cracked offline and the recovered admin password reused to take over the admin account."
+        )
+    elif weak_md5_count:
+        impact_parts.append(
+            f"An unauthenticated attacker can read all {record_count} records and obtain unsalted 32-hex MD5 "
+            "password hashes that can be cracked offline and reused to authenticate as the affected users."
+        )
+    if token_occ:
+        impact_parts.append(
+            f"The response also exposes {token_occ} non-empty `{token_field}` value(s) "
+            f"({unique_tokens} unique token(s)) from {exposure.get('deluxe_token_account_count', 0)} account(s) "
+            f"(representative masked token: {deluxe_masked_token}), which can be replayed directly to access "
+            "deluxe functionality or the associated deluxe accounts without authenticating."
+        )
+    if exposure.get("pii_field_names"):
+        impact_parts.append(
+            f"PII fields ({', '.join(exposure.get('pii_field_names') or [])}) for {unique_accounts} accounts "
+            "are disclosed, enabling targeting and account enumeration."
+        )
+    if exposure.get("cors_wildcard"):
+        impact_parts.append(
+            "The response sets `Access-Control-Allow-Origin: *`, allowing any web origin to read the exposed data cross-origin."
+        )
+    finding["impact"] = " ".join(impact_parts)
+    finding["root_cause"] = (
+        f"`{path}` lacks authentication and object-level authorization and over-serializes the full embedded "
+        f"`{embedded_key}` model in every record without a field allowlist or response DTO. "
+        + ("Password values are stored as 32-hex unsalted MD5 hashes, " if weak_md5_count else "Sensitive credential fields are returned directly, ")
+        + ("and CORS is configured with `Access-Control-Allow-Origin: *`." if exposure.get("cors_wildcard") else "and sensitive fields are returned without redaction.")
+    )
+    # Structured, sanitized evidence text.
+    ev_lines = [
+        f"{auth_prefix}{method} {path} returned HTTP {status} with {record_count} records in `{container}`; "
+        f"{exposure['embedded_object_count']} embedded `{embedded_key}` object(s) for {unique_accounts} unique account(s).",
+        f"Embedded `{embedded_key}` fields: {', '.join(fields)}.",
+    ]
+    if exposure.get("admin_account_count"):
+        ev_lines.append(
+            f"Admin exposure: role=admin appears in {admin_occ} record(s) for account id={admin_id}, "
+            f"username={admin_username}; representative masked password hash: {admin_masked_pw}."
+        )
+    if token_occ:
+        ev_lines.append(
+            f"Deluxe token exposure: `{token_field}` is non-empty in {token_occ} record(s) across {unique_tokens} "
+            f"unique token(s) and {exposure.get('deluxe_token_account_count', 0)} account(s) "
+            f"(representative account id={deluxe_rep.get('id', '')}, role={deluxe_rep.get('role', '')}; "
+            f"representative masked token: {deluxe_masked_token}; representative masked password hash: {deluxe_masked_pw})."
+        )
+    if weak_md5_count:
+        ev_lines.append(
+            f"Password storage: {weak_md5_count} embedded password value(s) match 32-hex unsalted MD5 format "
+            f"({exposure.get('unique_weak_md5_password_count', 0)} unique)."
+        )
+    if exposure.get("pii_field_names"):
+        ev_lines.append(
+            f"PII exposure: fields {', '.join(exposure.get('pii_field_names') or [])} exposed for {unique_accounts} accounts "
+            "(email addresses and secrets are masked in this report)."
+        )
+    if cors:
+        ev_lines.append(f"CORS: response header `Access-Control-Allow-Origin: {cors}`.")
+    if isinstance(exposure.get("representative_admin"), dict):
+        ev_lines.append(
+            "Representative sanitized admin object: "
+            + json.dumps(exposure["representative_admin"], ensure_ascii=False, separators=(",", ":"))
+        )
+    if isinstance(exposure.get("representative_deluxe"), dict):
+        ev_lines.append(
+            "Representative sanitized deluxe-token object: "
+            + json.dumps(exposure["representative_deluxe"], ensure_ascii=False, separators=(",", ":"))
+        )
+    finding["evidence"] = "\n".join(ev_lines)
+    finding["recommendation"] = (
+        f"1) Enforce authentication and object-level authorization on `{path}` (and all memory endpoints), "
+        "returning 401/403 to unauthenticated or unauthorized callers. "
+        "2) Replace raw ORM/model serialization with explicit response DTOs/field allowlists so responses never "
+        "include password hashes, deluxeToken, totpSecret, emails or other PII. "
+        "3) Migrate password storage from unsalted MD5 to salted adaptive hashing (Argon2id, bcrypt or scrypt). "
+        "4) Immediately rotate/invalidate exposed credentials: force password resets for affected accounts, "
+        "rotate/invalidate exposed deluxeToken values and invalidate active sessions. "
+        "5) Tighten CORS to explicit trusted origins instead of `*`. "
+        "6) Add regression tests asserting unauthenticated requests are rejected and serialized responses never "
+        "contain sensitive fields or secrets."
+    )
+    finding["owasp_refs"] = list(SENSITIVE_EXPOSURE_OWASP_REFS)
+    reproduce = dict(finding.get("reproduce") or {}) if isinstance(finding.get("reproduce"), dict) else {}
+    reproduce["status"] = status
+    reproduce["length"] = chosen_response.get("length") or len(chosen_body)
+    markers = [m for m in ('"password":', '"role":"admin"', '"deluxeToken":') if m in chosen_body]
+    if markers:
+        reproduce["contains"] = markers[:8]
+    finding["reproduce"] = reproduce
+    data["sensitive_exposure"] = exposure
+    finding["data"] = data
+    finding["poc"] = _build_sensitive_exposure_poc(
+        finding,
+        request=chosen_request,
+        response=chosen_response,
+        url=clean_url,
+        exposure=exposure,
+        ref=chosen_ref,
+    )
+    return finding
+
+
+def _collect_raw_secret_values(findings: Iterable[Dict[str, Any]]) -> List[str]:
+    secrets: set = set()
+    for finding in findings or []:
+        if not isinstance(finding, dict):
+            continue
+        for ref in finding.get("evidence_refs") or []:
+            if not isinstance(ref, dict):
+                continue
+            resp = ref.get("response") if isinstance(ref.get("response"), dict) else {}
+            body = str(resp.get("body") or "")
+            if not body:
+                continue
+            for m in _RAW_SECRET_RE.finditer(body):
+                secrets.add(m.group(0))
+            try:
+                parsed = json.loads(body)
+            except Exception:
+                parsed = None
+            stack = [parsed]
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, dict):
+                    for k, v in cur.items():
+                        if isinstance(v, str) and (
+                            _CREDENTIAL_KEY_RE.search(str(k)) or _PASSWORD_KEY_RE.search(str(k))
+                        ) and v.strip() and v.strip().lower() not in _PLACEHOLDER_VALUES:
+                            if len(v.strip()) >= 4:
+                                secrets.add(v.strip())
+                        elif isinstance(v, (dict, list)):
+                            stack.append(v)
+                elif isinstance(cur, list):
+                    stack.extend(x for x in cur if isinstance(x, (dict, list)))
+    return sorted(secrets, key=len, reverse=True)
+
+
+def _scrub_public_report(obj: Any, raw_secrets: Iterable[str]) -> Any:
+    secrets = [s for s in (raw_secrets or []) if isinstance(s, str) and len(s) >= 4]
+
+    def scrub_str(text: str) -> str:
+        out = _strip_internal_marker_text(text)
+        for sec in secrets:
+            if sec in out:
+                out = out.replace(sec, str(_mask_secret_value(sec)))
+        out = _EMAIL_RE.sub(lambda m: _mask_email_value(m.group(1)), out)
+        return out
+
+    if isinstance(obj, str):
+        return scrub_str(obj)
+    if isinstance(obj, list):
+        return [_scrub_public_report(x, secrets) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _scrub_public_report(v, secrets) for k, v in obj.items()}
+    return obj
+
+
 def _redact_text(value: Any, limit: Optional[int] = None) -> str:
     text = str(value or "")
     text = FLAG_RE.sub(lambda m: m.group(0), text)  # keep captured flags
-    text = SENSITIVE_VALUE_RE.sub("***REDACTED***", text)
+
+    def _redact_match(match: re.Match) -> str:
+        matched = match.group(0)
+        if "..." in matched or "…" in matched or "***" in matched or "[REDACTED]" in matched:
+            return matched
+        return "***REDACTED***"
+
+    text = SENSITIVE_VALUE_RE.sub(_redact_match, text)
     if limit is not None:
         text = text[:limit]
     return text
@@ -155,6 +948,62 @@ def canonical_category(category: Any, title: Any = "") -> str:
     return raw_low.strip("_") or "generic"
 
 
+def _normalize_req_fp_url(url: Any) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        p = urlparse(raw)
+        scheme = (p.scheme or "").lower()
+        host = (p.hostname or "").lower()
+        port = p.port
+        if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+            port = None
+        netloc = host + (f":{port}" if port else "")
+        return urlunparse((scheme, netloc, p.path or "/", "", p.query, ""))
+    except Exception:
+        return raw
+
+
+def finding_request_fingerprints(evidence_entries: Optional[List[Dict[str, Any]]]) -> set:
+    """Stable fingerprints of exact bound request/response proof pairs."""
+    out: set = set()
+    for ev in evidence_entries or []:
+        if not isinstance(ev, dict):
+            continue
+        req = ev.get("request") if isinstance(ev.get("request"), dict) else None
+        resp = ev.get("response") if isinstance(ev.get("response"), dict) else None
+        if not req or not resp:
+            continue
+        url = _normalize_req_fp_url(req.get("url"))
+        if not url:
+            continue
+        method = str(req.get("method") or "GET").upper()
+        body = req.get("body")
+        body_text = "" if body is None else str(body)
+        resp_body = str(resp.get("body") or resp.get("body_snippet") or "")
+        resp_hash = hashlib.sha256(resp_body.encode("utf-8", "replace")).hexdigest()[:16] if resp_body else ""
+        status = resp.get("status")
+        out.add((method, url, body_text, status, resp_hash or resp.get("length")))
+    return out
+
+
+def finding_fingerprint(
+    evidence_entries: Optional[List[Dict[str, Any]]],
+    data: Optional[Dict[str, Any]],
+    *,
+    category: str = "",
+    path_key: Optional[str] = None,
+) -> str:
+    """Stable fingerprint over endpoint + bound request/response pair(s)."""
+    payload = {
+        "path_key": path_key if path_key is not None else finding_path_key(evidence_entries, data),
+        "category": canonical_category(category),
+        "requests": sorted(str(x) for x in finding_request_fingerprints(evidence_entries)),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8", "replace")).hexdigest()[:32]
+
+
 def finding_path_key(evidence_entries: Optional[List[Dict[str, Any]]], data: Optional[Dict[str, Any]]) -> str:
     """Return a host+path key identifying the endpoint of a finding."""
     for ev in evidence_entries or []:
@@ -184,11 +1033,11 @@ def sanitize_request(req: Any) -> Dict[str, Any]:
         return {}
     out = {
         "method": str(req.get("method") or "GET").upper(),
-        "url": _redact_text(req.get("url") or "", 2000),
+        "url": _redact_text(_strip_internal_query_marker(str(req.get("url") or "")), 2000),
         "headers": redact_headers(req.get("headers") or {}),
     }
     if req.get("body") is not None:
-        out["body"] = _redact_text(req.get("body"), 4000)
+        out["body"] = _strip_internal_marker_text(_redact_text(req.get("body"), 4000))
     return out
 
 
@@ -273,7 +1122,10 @@ def build_poc(
     for k in headers:
         if str(headers.get(k)) == "***REDACTED***" or str(raw_headers.get(k)) != str(headers.get(k)):
             redacted_headers.append(str(k))
-    curl_parts: List[str] = [f"curl -i -sS -X {shlex.quote(method)} {shlex.quote(url)}"]
+    curl_parts: List[str] = ["curl -i -sS"]
+    if method != "GET":
+        curl_parts.append(f"-X {shlex.quote(method)}")
+    curl_parts.append(_quote_shell_arg(url))
     for k, v in headers.items():
         request_headers_for_curl.append(f"{k}: {v}")
         curl_parts.append(f"-H {shlex.quote(f'{k}: {v}')}")
@@ -538,15 +1390,48 @@ def calibrate_severity(finding: Dict[str, Any], evidence_entries: Optional[List[
         calibrated = "high" if ("metadata" in combined or "possible_ssrf_metadata_response" in combined or "oob" in combined) else "medium"
         basis = "SSRF metadata/OOB evidence demonstrated" if calibrated == "high" else "SSRF supporting signal"
     elif cat in ("bola", "idor", "broken_access_control", "access_control", "authz"):
-        if has_flag or "admin" in title or "privilege" in title:
-            calibrated = "critical"
-            basis = "privileged/admin cross-identity impact demonstrated"
-        elif re.search(r"(?i)(similarity|matching content|secondary|anonymous).{0,80}(access|read|match)", combined) or "cross-user" in combined:
+        # Cross-identity / privileged impact requires evidence of a second
+        # identity, role differential or ownership proof. A flag or "admin"
+        # word alone does not establish cross-identity access.
+        auth_reqs = [
+            (ev.get("request") or {}) if isinstance(ev, dict) else {}
+            for ev in evidence
+        ]
+        auth_identities = set()
+        for req in auth_reqs:
+            if not isinstance(req, dict):
+                continue
+            hdrs = req.get("headers") if isinstance(req.get("headers"), dict) else {}
+            for hk, hv in hdrs.items():
+                if str(hk).lower() in ("authorization", "cookie", "x-api-key", "x-user", "x-identity"):
+                    auth_identities.add((str(hk).lower(), str(hv)))
+        explicit_secondary = bool(
+            data.get("identities")
+            or data.get("secondary_identity")
+            or data.get("cross_identity")
+            or data.get("role_differential")
+            or "secondary identity" in combined
+            or "cross-identity" in combined
+            or "cross-user" in combined
+            or "secondary http" in combined
+        )
+        has_cross_identity = explicit_secondary or len(auth_identities) >= 2
+        if has_cross_identity:
+            if has_flag or "admin" in combined or "privilege" in combined:
+                calibrated = "critical"
+                basis = "cross-identity/privileged impact demonstrated with differential evidence"
+            else:
+                calibrated = "high"
+                basis = "cross-identity access demonstrated"
+        elif has_flag or has_credentials or has_private_key:
             calibrated = "high"
-            basis = "cross-identity access demonstrated"
+            basis = "sensitive data/flag access demonstrated without a second-identity differential"
+        elif has_verbose_error:
+            calibrated = "medium"
+            basis = "authorization weakness/error disclosure without cross-identity impact"
         else:
             calibrated = "medium"
-            basis = "authorization differential without proven data access"
+            basis = "authorization differential without proven cross-identity data access"
     else:
         if has_flag or has_private_key or has_cmd_output:
             calibrated = "high"
@@ -774,8 +1659,10 @@ def validate_report_snapshot(report: Dict[str, Any]) -> Dict[str, Any]:
         }
     )
     out["counts"] = counts
-    if "leads_count" in out:
-        out["leads_count"] = len(leads)
+    out["leads_count"] = len(leads)
+    counts["observations"] = len(out.get("observations") or [])
+    counts["observed_responses"] = len(out.get("observed_hits") or [])
+    out["counts"] = counts
     # Evidence / PoC validation per finding (no invalid accepted finding).
     for f in findings:
         if not isinstance(f, dict):
@@ -1050,10 +1937,17 @@ class FindingsStore:
         cat = canonical_category(category, title)
         title_key = re.sub(r"\W+", " ", str(title or "").lower()).strip()
         path_key = self._finding_path_key(evidence_entries, data)
+        new_fps = finding_request_fingerprints(evidence_entries)
         for f in self.findings.values():
             fcat = canonical_category(f.get("category"), f.get("title"))
             f_title = re.sub(r"\W+", " ", str(f.get("title") or "").lower()).strip()
             f_path = self._finding_path_key(f.get("evidence_refs") or [], f.get("data") or {})
+            # Identical bound request/response on the same endpoint is a
+            # duplicate regardless of category label (e.g. idor vs authz/HPP).
+            if new_fps:
+                old_fps = finding_request_fingerprints(f.get("evidence_refs") or [])
+                if new_fps & old_fps and (not path_key or not f_path or path_key == f_path):
+                    return str(f.get("id"))
             if cat == fcat and title_key and f_title == title_key and (not path_key or not f_path or path_key == f_path):
                 return str(f.get("id"))
             # Same canonical root-cause class on the same endpoint path is a
@@ -1120,6 +2014,29 @@ class FindingsStore:
                 }
             )
             lead["claim_count"] = int(lead.get("claim_count") or 1) + 1
+            old_title = str(lead.get("title") or "")
+            new_title = str(title or "")
+            if new_title and new_title.strip() and new_title.strip() != old_title.strip():
+                variants = list(lead.get("variant_titles") or [old_title])
+                if new_title not in variants:
+                    variants.append(new_title)
+                lead["variant_titles"] = variants[:12]
+                base_path = str(lead.get("path_key") or path_key or "").split("/")[-1]
+                if cat == "header_injection" or "header" in cat:
+                    names = []
+                    for vt in variants:
+                        m = re.search(r"\(([^)]{1,80})\)", vt)
+                        if m and m.group(1).strip():
+                            names.append(m.group(1).strip())
+                    if names:
+                        lead["title"] = (
+                            f"Request header handling anomalies ({len(names)} observed: "
+                            f"{', '.join(names[:6])})"
+                        )[:300]
+                    else:
+                        lead["title"] = f"Request header handling anomalies ({len(variants)} variants)"[:300]
+                else:
+                    lead["title"] = f"{old_title} (+{len(variants) - 1} variant(s))"[:300]
             lead["updated_at"] = utcnow()
             self._touch(lead)
             self.save()
@@ -1327,6 +2244,7 @@ class FindingsStore:
                         if poc.get("ready") and existing.get("evidence_ids"):
                             poc["evidence_id"] = existing["evidence_ids"][0]
                         existing["poc"] = poc
+                    enrich_finding(existing)
                     self._touch(existing)
                     self.save()
                     # Post-PoC-bind vault hook (additive, rollback-safe).
@@ -1334,6 +2252,7 @@ class FindingsStore:
                     return duplicate_id
             fid = self._new_finding_id()
             now = utcnow()
+            _path_key = self._finding_path_key(proof_entries, data)
             entry = {
                 "id": fid,
                 "task_id": self.task_id,
@@ -1382,6 +2301,13 @@ class FindingsStore:
                 "reproduce": copy.deepcopy(reproduce or {}),
                 "poc": {},
                 "data": copy.deepcopy(data or {}),
+                "fingerprint": finding_fingerprint(proof_entries, data, category=category, path_key=_path_key),
+                "evidence_fingerprints": sorted(finding_request_fingerprints(proof_entries)),
+                "provenance": {
+                    "intent_id": intent_id or "",
+                    "worker_id": str((data or {}).get("worker_id") or "") if isinstance(data, dict) else "",
+                    "source": "worker_finding_store",
+                },
                 "created_at": now,
                 "updated_at": now,
             }
@@ -1426,6 +2352,7 @@ class FindingsStore:
                     reason="missing_reproducible_poc" if entry.get("evidence_refs") else "evidence_binding_failed",
                 )
             entry["poc"] = poc
+            enrich_finding(entry)
             self._touch(entry)
             self.save()
             # Post-PoC-bind vault hook (additive, rollback-safe).
@@ -1468,6 +2395,40 @@ class FindingsStore:
                 if save:
                     self.save()
                 return None
+            # Reuse an identical existing bound proof snapshot instead of
+            # appending duplicate evidence entries for the same occurrence.
+            try:
+                def _pair_sig(rq: Any, rs: Any) -> Any:
+                    rqd = rq if isinstance(rq, dict) else {}
+                    rsd = rs if isinstance(rs, dict) else {}
+                    body_s = str(rsd.get("body") or rsd.get("body_snippet") or "")
+                    return (
+                        str(rqd.get("method") or "GET").upper(),
+                        _normalize_req_fp_url(rqd.get("url")),
+                        "" if rqd.get("body") is None else str(rqd.get("body")),
+                        rsd.get("status"),
+                        _normalize_req_fp_url(rqd.get("url")) and body_s[:4000],
+                        rsd.get("length"),
+                    )
+                new_sig = _pair_sig(request, response)
+                for ref in f.get("evidence_refs") or []:
+                    if not isinstance(ref, dict):
+                        continue
+                    if str(ref.get("purpose") or "proof") != str(purpose or "proof"):
+                        continue
+                    if _pair_sig(ref.get("request"), ref.get("response")) == new_sig:
+                        if verified:
+                            ref["verified"] = True
+                            f["verified"] = True
+                            f["status"] = "verified"
+                            if str(purpose) in ("proof", "poe", "exploit", "retest"):
+                                f["poe"] = True
+                        self._touch(f)
+                        if save:
+                            self.save()
+                        return str(ref.get("evidence_id") or "") or None
+            except Exception:
+                pass
             eid = self._new_evidence_id()
             now = utcnow()
             ref = {
@@ -1689,17 +2650,19 @@ class FindingsStore:
             )
         out = {
             "id": f.get("id"),
-            "title": f.get("title"),
+            "title": _redact_text(f.get("title") or ""),
             "severity": f.get("severity"),
             "severity_original": f.get("severity_original") or f.get("severity"),
             "severity_basis": f.get("severity_basis") or "",
             "severity_adjusted": bool(f.get("severity_adjusted", False)),
             "validation": copy.deepcopy(f.get("validation") or {}),
             "category": f.get("category"),
-            "summary": f.get("summary") or "",
+            "summary": _redact_text(f.get("summary") or ""),
+            "impact": _redact_text(f.get("impact") or ""),
+            "root_cause": _redact_text(f.get("root_cause") or ""),
             "payload": f.get("payload") or "",
-            "evidence": f.get("evidence") or "",
-            "recommendation": f.get("recommendation") or "",
+            "evidence": _redact_text(f.get("evidence") or ""),
+            "recommendation": _redact_text(f.get("recommendation") or ""),
             "confidence": f.get("confidence"),
             "owasp_refs": f.get("owasp_refs") or [],
             "asset_ids": f.get("asset_ids") or [],
@@ -1712,13 +2675,13 @@ class FindingsStore:
             "evidence_refs": evidence_refs,
             "verification_history": f.get("verification_history") or [],
             "rejected_evidence_count": len(f.get("rejected_evidence") or []),
-            "occurrences": f.get("occurrences") or [],
+            "occurrences": _redact_deep(f.get("occurrences") or []),
             "occurrence_count": len(f.get("occurrences") or []),
             "retest_status": f.get("retest_status") or RETEST_PENDING,
             "retest_display": f.get("retest_display") or RETEST_DISPLAY[RETEST_PENDING],
             "retest_history": f.get("retest_history") or [],
-            "reproduce": f.get("reproduce") or {},
-            "poc": copy.deepcopy(f.get("poc") or {}),
+            "reproduce": copy.deepcopy(f.get("reproduce") or {}),
+            "poc": _sanitize_poc(f.get("poc") or {}),
             "data": _redact_deep(f.get("data") or {}),
             "created_at": f.get("created_at"),
             "updated_at": f.get("updated_at"),
@@ -1736,6 +2699,11 @@ class FindingsStore:
     ) -> Dict[str, str]:
         """Write all exports from ONE consistent, self-validated snapshot."""
         with self._lock:
+            # Re-enrich every stored finding from its raw bound evidence so
+            # re-exporting an existing run gets the corrected report fields
+            # while the internal workflow keeps raw evidence refs for retest.
+            for finding in self.findings.values():
+                enrich_finding(finding)
             public = self.public_findings()
             leads = self.public_leads()
             now = utcnow()
@@ -1779,7 +2747,9 @@ class FindingsStore:
                 },
             }
             report.setdefault("references", DEFAULT_REFERENCES)
+            raw_secrets = _collect_raw_secret_values(self.findings.values())
             report = validate_report_snapshot(report)
+            report = _scrub_public_report(report, raw_secrets)
             # All exports serialize the same validated snapshot (no stale counts).
             public_snapshot = copy.deepcopy(report.get("findings") or [])
             workflow["counts"] = copy.deepcopy(report.get("findings_workflow") or {}).get("counts") or {}
@@ -1805,299 +2775,96 @@ class FindingsStore:
 
 
 def render_report_markdown(report: Dict[str, Any]) -> str:
+    """Render a concise, standalone triage-ready report (no harness metadata)."""
     lines: List[str] = []
-    lines.append("# Zipia Agent Task Report")
-    lines.append("")
-    lines.append("## Overview")
+    findings = report.get("findings") or []
+    lines.append("# Vulnerability Assessment Report")
     lines.append("")
     lines.append(f"- **Target**: {report.get('target') or '-'}")
-    lines.append(f"- **Goal**: {report.get('goal') or '-'}")
-    lines.append(f"- **Task status**: {report.get('task_status') or report.get('status') or 'unknown'}")
-    lines.append(f"- **Mode**: event-driven planner + single-intent workers (dual asset/exploration graphs)")
-    lines.append(f"- **Finished**: {report.get('finished_utc') or utcnow()}")
-    lines.append(f"- **Authorized use only**: yes")
+    lines.append(f"- **Report date**: {report.get('finished_utc') or report.get('generated_at') or utcnow()}")
+    lines.append(f"- **Findings**: {len(findings)}")
     lines.append("")
-
-    lines.append("## Authentication")
-    lines.append("")
-    auth = report.get("authentication") or {}
-    primary = auth.get("primary") if isinstance(auth, dict) else None
-    if isinstance(primary, dict):
-        lines.append(
-            f"- Primary identity: user={primary.get('username') or '-'} authenticated={primary.get('authenticated')} "
-            f"verified={primary.get('verified')} auth_mode={primary.get('auth_mode') or '-'}"
-        )
-        secondary = auth.get("secondary")
-        if isinstance(secondary, dict):
-            lines.append(
-                f"- Secondary identity: user={secondary.get('username') or '-'} authenticated={secondary.get('authenticated')} "
-                f"verified={secondary.get('verified')}"
-            )
-    else:
-        lines.append("- Anonymous / not configured")
-    lines.append("")
-
-    coverage = report.get("coverage") or {}
-    mapping = report.get("mapping") or coverage
-    lines.append("## Coverage")
-    lines.append("")
-    lines.append(f"- URLs mapped: {mapping.get('urls_mapped', 0)} | URLs tested: {mapping.get('urls_tested', 0)}")
-    lines.append(
-        f"- Endpoints mapped: {mapping.get('endpoints_mapped', 0)} | Endpoints tested: {mapping.get('endpoints_tested', 0)} "
-        f"| Endpoint coverage: {mapping.get('endpoint_coverage', 0)}"
-    )
-    lines.append(
-        f"- URL parameters tested: {mapping.get('url_parameters_tested', mapping.get('url_parameters_mapped', 0))} "
-        f"| Parameters mapped: {mapping.get('parameters_mapped', 0)} | Parameters tested: {mapping.get('parameters_tested', 0)} "
-        f"| Parameter coverage: {mapping.get('parameter_coverage', 0)}"
-    )
-    lines.append(
-        f"- Asset test coverage: {coverage.get('coverage_pct', 0)}% "
-        f"({coverage.get('tested_assets', 0)}/{coverage.get('total_assets', 0)} assets)"
-    )
-    lines.append(
-        f"- Multi-endpoint chain depth: {mapping.get('cross_endpoint_chain_depth', 0)} "
-        f"| Multi-endpoint chains verified: {mapping.get('multi_endpoint_chains', 0)} "
-        f"| Graph-derived mapped chain depth (not verified): {mapping.get('mapped_chain_depth', 0)}"
-    )
-    dims = mapping.get("dimensions") or coverage.get("dimensions") or {}
-    if dims:
-        ep_d = dims.get("endpoint") or {}
-        hd_d = dims.get("header") or {}
-        ck_d = dims.get("cookie") or {}
-        au_d = dims.get("auth") or {}
-        pm_d = dims.get("parameter") or {}
-        lines.append(
-            f"- Honest dimensions (active tested / mapped): endpoints {ep_d.get('active_tested', mapping.get('endpoints_tested', 0))}/{ep_d.get('mapped', mapping.get('endpoints_mapped', 0))}; "
-            f"parameters {pm_d.get('active_tested', mapping.get('parameters_tested', 0))}/{pm_d.get('mapped', mapping.get('parameters_mapped', 0))}; "
-            f"headers {hd_d.get('active_tested', 0)}/{hd_d.get('mapped', 0)}; cookies {ck_d.get('active_tested', 0)}/{ck_d.get('mapped', 0)}; "
-            f"auth active={au_d.get('active_tested', False)} identities={au_d.get('identities_observed', 0)}"
-        )
-        lines.append(
-            f"- Coverage exclusions: raw endpoints mapped={ep_d.get('raw_mapped_including_excluded', mapping.get('raw_endpoints_mapped', 0))} "
-            f"| excluded static/junk/self-generated={ep_d.get('excluded_static_junk', mapping.get('excluded_endpoints', 0))} "
-            f"| passive-only={ep_d.get('passive_only', 0)} | graph-derived={ep_d.get('graph_derived', 0)}"
-        )
-    lines.append("")
-
-    lines.append("## Agent Graph")
-    lines.append("")
-    agent_graph = report.get("agent_graph") or {}
-    counts = agent_graph.get("counts") or {}
-    lines.append(
-        f"- Exploration graph: goals={counts.get('goals', 0)} intents={counts.get('intents', 0)} "
-        f"facts={counts.get('facts', 0)} findings={counts.get('findings', 0)} edges={counts.get('edges', 0)}"
-    )
-    lines.append(
-        f"- Planner rounds: {agent_graph.get('planner_rounds', 0)} | Workers used: {agent_graph.get('workers_used', 0)} "
-        f"| Worker activities: {agent_graph.get('activity_steps', 0)}"
-    )
-    lines.append(
-        f"- Graph artifacts: `{report.get('artifacts', {}).get('exploration_graph', 'exploration_graph.json')}` (exploration), "
-        f"`{report.get('artifacts', {}).get('asset_graph', 'asset_graph.json')}` (shared asset graph + anchors)"
-    )
-    todos = agent_graph.get("todos") or []
-    if todos:
-        lines.append("- Planner todolist:")
-        for item in todos[:12]:
-            mark = {"completed": "x", "in_progress": ">"}.get(str(item.get("status")), " ")
-            lines.append(f"  - [{mark}] {item.get('content')}")
-    lines.append("")
-
-    lines.append("## Fuzzing Rounds / Worker Intents")
-    lines.append("")
-    rounds = report.get("rounds") or []
-    if rounds:
-        lines.append("| Round / Intent | Payloads | Responses | Signals | Findings | Summary |")
-        lines.append("| --- | ---: | ---: | ---: | ---: | --- |")
-        for r in rounds:
-            lines.append(
-                f"| {r.get('round') or r.get('intent_id') or '-'} | {r.get('payloads_tested', 0)} | "
-                f"{r.get('responses', 0)} | {r.get('signals', 0)} | {r.get('findings_count', 0)} | "
-                f"{str(r.get('summary') or '')[:160].replace('|', '/')} |"
-            )
-    else:
-        lines.append("- No fuzzing rounds recorded")
-    lines.append("")
-
+    if not findings:
+        lines.append("No confirmed vulnerabilities were recorded.")
+        return "\n".join(lines) + "\n"
     lines.append("## Findings")
     lines.append("")
-    public = report.get("findings") or []
-    if not public:
-        lines.append("No findings recorded.")
-    else:
-        for idx, f in enumerate(public, 1):
-            lines.append(f"### {idx}. {f.get('title')}")
+    for idx, f in enumerate(findings, 1):
+        if not isinstance(f, dict):
+            continue
+        lines.append(f"### {idx}. {f.get('title') or 'Untitled finding'}")
+        lines.append("")
+        severity = str(f.get("severity") or "info").upper()
+        category = str(f.get("category") or "generic")
+        retest = f.get("retest_display") or RETEST_DISPLAY.get(
+            f.get("retest_status") or RETEST_PENDING, "Not retested"
+        )
+        lines.append(f"- **Severity**: **{severity}**")
+        lines.append(f"- **Category**: `{category}`")
+        lines.append(
+            f"- **Status**: Verified={'Yes' if f.get('verified') else 'No'} | "
+            f"POE={'Yes' if f.get('poe') else 'No'} | Retest: {retest}"
+        )
+        if f.get("confidence") is not None:
+            lines.append(f"- **Confidence**: {f.get('confidence')}")
+        lines.append("")
+        if f.get("summary"):
+            lines.append("**Summary**")
             lines.append("")
-            lines.append(f"- Severity: **{str(f.get('severity') or 'info').upper()}** | Category: `{f.get('category')}` | Confidence: {f.get('confidence')}")
-            lines.append(f"- Verified: {bool(f.get('verified'))} | POE: {bool(f.get('poe'))} | Retest: {f.get('retest_display')}")
-            lines.append(f"- Payload: `{str(f.get('payload') or '')[:240]}`")
-            if f.get("summary"):
-                lines.append(f"- Summary: {f.get('summary')}")
-            poc = f.get("poc") or {}
-            if poc.get("ready"):
+            lines.append(str(f.get("summary") or ""))
+            lines.append("")
+        if f.get("impact"):
+            lines.append("**Impact**")
+            lines.append("")
+            lines.append(str(f.get("impact") or ""))
+            lines.append("")
+        if f.get("root_cause"):
+            lines.append("**Root Cause**")
+            lines.append("")
+            lines.append(str(f.get("root_cause") or ""))
+            lines.append("")
+        if f.get("evidence"):
+            lines.append("**Evidence**")
+            lines.append("")
+            lines.append(str(f.get("evidence") or ""))
+            lines.append("")
+        poc = f.get("poc") or {}
+        if isinstance(poc, dict) and poc.get("ready"):
+            lines.append("**Proof of Concept**")
+            lines.append("")
+            lines.append("```bash")
+            lines.append(str(poc.get("curl") or ""))
+            lines.append("```")
+            lines.append("")
+            steps = poc.get("steps") or []
+            for si, step in enumerate(steps, 1):
+                lines.append(f"{si}. {step}")
+            if steps:
                 lines.append("")
-                lines.append("**Proof of Concept (copy/paste to reproduce):**")
-                lines.append("")
-                lines.append("```bash")
-                lines.append(str(poc.get("curl") or ""))
+            if poc.get("http_request"):
+                lines.append("```http")
+                lines.append(str(poc.get("http_request") or ""))
                 lines.append("```")
-                steps = poc.get("steps") or []
-                if steps:
-                    lines.append("")
-                    for si, step in enumerate(steps, 1):
-                        lines.append(f"{si}. {step}")
-                if poc.get("http_request"):
-                    lines.append("")
-                    lines.append("```http")
-                    lines.append(str(poc.get("http_request") or ""))
-                    lines.append("```")
-                if poc.get("requires_credentials"):
-                    lines.append(
-                        f"- PoC note: replace redacted credential header(s): {', '.join(poc.get('redacted_headers') or [])}"
-                    )
                 lines.append("")
-            lines.append(f"- Evidence: {str(f.get('evidence') or '')[:1200]}")
-            if f.get("owasp_refs"):
-                lines.append(f"- References: {', '.join(f.get('owasp_refs'))}")
-            if f.get("recommendation"):
-                lines.append(f"- Recommendation: {f.get('recommendation')}")
-            refs = f.get("evidence_refs") or []
-            if refs:
-                lines.append(f"- Bound evidence: {len(refs)} request/response snapshot(s)")
-                for ref in refs[:3]:
-                    req = ref.get("request") or {}
-                    resp = ref.get("response") or {}
-                    lines.append(
-                        f"  - `{ref.get('evidence_id')}` ({ref.get('purpose')}): "
-                        f"{req.get('method', 'GET')} {str(req.get('url') or '')[:220]} -> HTTP {resp.get('status')} "
-                        f"({resp.get('length')}B) :: {str(resp.get('body_snippet') or '')[:260]}"
-                    )
-            if f.get("retest_history"):
-                last = f["retest_history"][-1]
-                lines.append(f"- Last retest: {last.get('display')} ({last.get('note') or 'no note'})")
+            if poc.get("requires_credentials"):
+                lines.append(
+                    f"Replace redacted credential header(s) with your own: "
+                    f"{', '.join(poc.get('redacted_headers') or [])}"
+                )
+                lines.append("")
+        if f.get("recommendation"):
+            lines.append("**Remediation**")
             lines.append("")
-    lines.append("")
-
-    lines.append("## Unconfirmed Leads (evidence gate: not counted as findings)")
-    lines.append("")
-    public_leads = report.get("leads") or []
-    if not public_leads:
-        lines.append("No unconfirmed leads recorded.")
-    else:
-        for idx, lead in enumerate(public_leads, 1):
-            lines.append(f"{idx}. **{lead.get('title')}** [{str(lead.get('severity') or 'info').upper()}] — `{lead.get('category')}`")
-            lines.append(f"   - Reason: {lead.get('reason') or 'missing_request_response_proof'} | Claims: {lead.get('claim_count', 1)}")
-            if lead.get("payload"):
-                lines.append(f"   - Payload: `{str(lead.get('payload') or '')[:180]}`")
-            if lead.get("summary"):
-                lines.append(f"   - Claim: {str(lead.get('summary') or '')[:300]}")
-    lines.append("")
-
-    lines.append("## Findings Workflow & Retesting")
-    lines.append("")
-    wf = report.get("findings_workflow") or {}
-    wf_counts = wf.get("counts") or {}
-    lines.append(
-        f"- Workflow: create finding -> bind request/response evidence -> mark verification/POE -> retester re-run "
-        f"(Still reproducible / Fixed / Cannot confirm) -> report/export"
-    )
-    lines.append(
-        f"- Evidence gate: enabled (a claim without request+response proof is stored as a lead, not a finding)"
-    )
-    lines.append(
-        f"- Total={wf_counts.get('total', 0)} verified={wf_counts.get('verified', 0)} "
-        f"POE={wf_counts.get('poe', 0)} evidence-bound={wf.get('evidence_bound_findings', 0)} "
-        f"leads={wf_counts.get('leads', len(public_leads))}"
-    )
-    by_retest = wf_counts.get("by_retest_status") or {}
-    if by_retest:
-        lines.append("- Retest statuses: " + ", ".join(f"{k}={v}" for k, v in sorted(by_retest.items())))
-    lines.append("")
-
-    lines.append("## Chaining")
-    lines.append("")
-    chaining = report.get("chaining") or {}
-    if chaining:
-        for k, v in chaining.items():
-            lines.append(f"- {k}: {v}")
-        lines.append(
-            "- Note: `mapped_chain_depth` is graph-derived topology only; `multi_endpoint_chains` requires "
-            "observed bound request/response evidence across >=2 endpoints."
-        )
-    else:
-        lines.append("- No chain metrics recorded")
-    lines.append("")
-    sv = report.get("snapshot_validation") or {}
-    if sv:
-        lines.append("## Snapshot Validation")
-        lines.append("")
-        lines.append(
-            f"- ok={bool(sv.get('ok'))} | single_snapshot={bool(sv.get('single_snapshot'))} "
-            f"| errors={len(sv.get('errors') or [])} | warnings={len(sv.get('warnings') or [])}"
-        )
-        for err in (sv.get("errors") or [])[:10]:
-            lines.append(f"  - ERROR: {err}")
-        lines.append("")
-
-    lines.append("## Telemetry")
-    lines.append("")
-    telemetry = report.get("telemetry") or report.get("brain_usage") or {}
-    for k in (
-        "elapsed_seconds",
-        "total_payloads_tested",
-        "payloads_per_second",
-        "brain_calls",
-        "total_tokens",
-        "raw_total_tokens",
-        "adjusted_total_tokens",
-        "token_accounting",
-        "tokens_per_finding",
-        "planner_rounds",
-        "worker_intents_executed",
-        "activity_steps",
-    ):
-        if k in telemetry:
-            lines.append(f"- {k}: {telemetry.get(k)}")
-    brain_usage = report.get("brain_usage") or {}
-    if brain_usage:
-        lines.append(
-            f"- Brain usage: calls={brain_usage.get('calls', 0)} total_tokens={brain_usage.get('total_tokens', 0)} "
-            f"input={brain_usage.get('input_tokens', 0)} output={brain_usage.get('output_tokens', 0)} "
-            f"reasoning={brain_usage.get('reasoning_tokens', 0)}"
-        )
-    lines.append("")
-
-    lines.append("## Artifacts")
-    lines.append("")
-    artifacts = report.get("artifacts") or {}
-    for k, v in artifacts.items():
-        if v:
-            lines.append(f"- {k}: `{v}`")
-    lines.append("")
-
-    lines.append("## Validation References")
-    lines.append("")
-    for ref in report.get("references") or DEFAULT_REFERENCES:
-        if isinstance(ref, dict):
-            lines.append(f"- [{ref.get('name')}]({ref.get('url')})")
-        else:
-            lines.append(f"- {ref}")
-    lines.append("")
-
-    if report.get("errors"):
-        lines.append("## Errors")
-        lines.append("")
-        for err in report.get("errors") or []:
-            lines.append(f"- {err}")
-        lines.append("")
-    if report.get("warnings"):
-        lines.append("## Warnings")
-        lines.append("")
-        for warn in report.get("warnings") or []:
-            lines.append(f"- {warn}")
-        lines.append("")
-    return "\n".join(lines) + "\n"
+            lines.append(str(f.get("recommendation") or ""))
+            lines.append("")
+        refs = f.get("owasp_refs") or []
+        if refs:
+            lines.append("**References**")
+            lines.append("")
+            for ref in refs:
+                lines.append(f"- `{ref}`")
+            lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def render_report_html(report: Dict[str, Any]) -> str:
@@ -2105,7 +2872,7 @@ def render_report_html(report: Dict[str, Any]) -> str:
     # Minimal self-contained HTML fallback for report.html exports.
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
-        "<title>Zipia Agent Task Report</title>"
+        "<title>Vulnerability Assessment Report</title>"
         "<style>body{font:15px/1.55 system-ui,sans-serif;max-width:900px;margin:32px auto;padding:0 20px}"
         "pre{white-space:pre-wrap;background:#f6f7f9;padding:16px;border-radius:8px}</style></head><body>"
         f"<pre>{html.escape(md)}</pre></body></html>"

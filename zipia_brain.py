@@ -16,7 +16,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 try:
     import zipia_v7
@@ -512,6 +512,694 @@ def compute_reasoning_budget(
         "recent_failures": recent_failures,
         "rationale": rationale,
     }
+
+
+# ---------------------------------------------------------------------------
+# v7 brain token-efficiency helpers: signature grouping, structured JSON,
+# context overflow summaries and intent-cache canonicalisation.
+# ---------------------------------------------------------------------------
+def _length_band(length: Any) -> str:
+    """Coarse deterministic content-length band for response grouping."""
+    try:
+        n = max(0, int(length or 0))
+    except Exception:
+        n = 0
+    if n == 0:
+        return "0"
+    if n < 128:
+        return "1-127"
+    if n < 512:
+        return "128-511"
+    if n < 2048:
+        return "512-2k"
+    if n < 8192:
+        return "2k-8k"
+    if n < 32768:
+        return "8k-32k"
+    return "32k+"
+
+
+def response_body_shape(body: Any, content_type: str = "") -> str:
+    """Return a compact deterministic body-shape label (never the raw body)."""
+    text = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body or "")
+    ctype = str(content_type or "").lower()
+    low = text.lstrip().lower()
+    if not text.strip():
+        kind = "empty"
+    elif "json" in ctype or low.startswith(("{", "[")):
+        kind = "json"
+    elif "html" in ctype or low.startswith(("<!doctype", "<html", "<div", "<body", "<p")):
+        kind = "html"
+    elif "xml" in ctype or low.startswith("<?xml"):
+        kind = "xml"
+    else:
+        kind = "text"
+    error_like = any(
+        marker in low
+        for marker in ("sql", "syntax error", "traceback", "stack trace", "exception", "error", "forbidden", "blocked")
+    )
+    # Structural punctuation skeleton: counts clipped + short stable hash of
+    # normalised tokens so structurally similar pages group together.
+    tokens = re.findall(r"""[a-zA-Z_]+|[0-9]+|[{}<>\[\]()"'=:;/]""", text[:4096])
+    skeleton = " ".join(
+        "N" if tok.isdigit() else ("W" if re.match(r"^[a-zA-Z_]+$", tok) else tok)
+        for tok in tokens[:80]
+    )
+    shape_hash = hashlib.sha256(skeleton.encode("utf-8", "replace")).hexdigest()[:12] if skeleton else ""
+    return f"{kind}:{'err' if error_like else 'ok'}:{shape_hash}"
+
+
+def response_signature(response: Any) -> Dict[str, Any]:
+    """Compact deterministic grouping key for a hit/response."""
+    if not isinstance(response, dict):
+        return {
+            "status": None,
+            "content_type": "",
+            "length_band": "0",
+            "body_shape": "non_dict",
+            "signals": [],
+        }
+    body = _body_text_of(response)
+    status = response.get("status")
+    length = response.get("length")
+    if length is None and body:
+        length = len(body)
+    ctype = str(response.get("content_type") or "")[:60].lower()
+    signals = sorted({str(s)[:80] for s in (response.get("signals") or []) if s}) if isinstance(response.get("signals"), (list, tuple)) else []
+    return {
+        "status": int(status) if isinstance(status, (int, float)) or (isinstance(status, str) and status.isdigit()) else status,
+        "content_type": ctype,
+        "length_band": _length_band(length),
+        "body_shape": response_body_shape(body, ctype),
+        "signals": signals[:8],
+    }
+
+
+def _signature_key(signature: Dict[str, Any]) -> str:
+    raw = json.dumps(signature, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:20]
+
+
+def group_response_signatures(
+    hits: Iterable[Any],
+    *,
+    max_groups: int = 12,
+    max_representatives: int = 2,
+    max_payloads: int = 4,
+) -> Dict[str, Any]:
+    """Group hits/responses by status/content-type/length-band/body-shape/signals.
+
+    Returns a bounded, serializable structure with compact representatives so a
+    prompt can carry grouped evidence instead of repeated raw response history.
+    """
+    items = [h for h in (hits or [])]
+    max_g = max(1, min(int(max_groups or 12), 40))
+    max_rep = max(1, min(int(max_representatives or 2), 5))
+    groups_map: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+    for idx, hit in enumerate(items):
+        sig = response_signature(hit)
+        key = _signature_key(sig)
+        if key not in groups_map:
+            groups_map[key] = {
+                "signature_key": key,
+                "signature": sig,
+                "count": 0,
+                "first_index": idx,
+                "representatives": [],
+                "payloads": [],
+                "categories": [],
+                "statuses": [],
+                "reflected_count": 0,
+                "baseline_like_count": 0,
+                "signals": list(sig.get("signals") or []),
+            }
+            order.append(key)
+        group = groups_map[key]
+        group["count"] += 1
+        if isinstance(hit, dict):
+            if hit.get("reflected"):
+                group["reflected_count"] += 1
+            if hit.get("baseline_like"):
+                group["baseline_like_count"] += 1
+            payload = str(hit.get("payload") or "")
+            if payload and payload[:160] not in group["payloads"] and len(group["payloads"]) < max(1, int(max_payloads or 4)):
+                group["payloads"].append(payload[:160])
+            cat = str(hit.get("category") or "")
+            if cat and cat[:60] not in group["categories"] and len(group["categories"]) < 6:
+                group["categories"].append(cat[:60])
+            status = hit.get("status")
+            if status is not None and status not in group["statuses"] and len(group["statuses"]) < 4:
+                group["statuses"].append(status)
+        if len(group["representatives"]) < max_rep:
+            fp = compact_response_fingerprint(hit)
+            # Keep only decision-relevant keys in grouped representatives.
+            rep = {
+                k: fp.get(k)
+                for k in (
+                    "status", "length", "content_type", "body_hash", "body_head",
+                    "signals", "signal_markers", "reflected", "baseline_like",
+                    "url", "payload", "category", "param", "delta_length",
+                )
+                if k in fp and fp.get(k) not in (None, "", [], {})
+            }
+            group["representatives"].append(rep)
+    ordered = sorted(
+        (groups_map[k] for k in order),
+        key=lambda g: (-int(g["count"]), int(g["first_index"]), g["signature_key"]),
+    )
+    bounded = ordered[:max_g]
+    omitted_groups = max(0, len(ordered) - len(bounded))
+    omitted_hits = sum(int(g["count"]) for g in ordered[max_g:])
+    public_groups = []
+    for g in bounded:
+        public_groups.append(
+            {
+                "signature_key": g["signature_key"],
+                "signature": g["signature"],
+                "count": g["count"],
+                "representatives": g["representatives"],
+                "payloads": g["payloads"],
+                "categories": g["categories"],
+                "statuses": g["statuses"],
+                "reflected_count": g["reflected_count"],
+                "baseline_like_count": g["baseline_like_count"],
+                "signals": g["signals"],
+            }
+        )
+    return {
+        "groups": public_groups,
+        "group_count": len(public_groups),
+        "total_groups": len(ordered),
+        "total_hits": len(items),
+        "omitted_groups": omitted_groups,
+        "omitted_hits": omitted_hits,
+        "truncated": bool(omitted_groups or omitted_hits),
+        "bounded": True,
+    }
+
+
+# Backwards/ergonomics alias used by prompt builders/tests.
+group_hit_signatures = group_response_signatures
+
+
+def repair_json_text(text: Any) -> str:
+    """Deterministically extract/repair JSON from fenced or noisy model text."""
+    if isinstance(text, (dict, list)):
+        return json.dumps(text, ensure_ascii=False, separators=(",", ":"), default=str)
+    cleaned = str(text or "").strip().lstrip("\ufeff")
+    if not cleaned:
+        raise ValueError("empty model response")
+    candidates: List[str] = []
+    fence = re.search(r"```(?:json|jsonc)?\s*(.*?)```", cleaned, flags=re.I | re.S)
+    if fence:
+        inner = fence.group(1).strip()
+        if inner:
+            candidates.append(inner)
+    stripped = re.sub(r"^```(?:json|jsonc)?\s*", "", cleaned, flags=re.I)
+    stripped = re.sub(r"\s*```$", "", stripped).strip()
+    if stripped not in candidates:
+        candidates.append(stripped)
+    if cleaned not in candidates:
+        candidates.append(cleaned)
+
+    def try_parse(candidate: str) -> Optional[str]:
+        if not candidate:
+            return None
+        try:
+            json.loads(candidate)
+            return candidate
+        except Exception:
+            pass
+        fixed = re.sub(r",(\s*[}\]])", r"\1", candidate)
+        try:
+            json.loads(fixed)
+            return fixed
+        except Exception:
+            return None
+
+    for cand in candidates:
+        hit = try_parse(cand)
+        if hit is not None:
+            return hit
+        for opener in "[{":
+            for i, ch in enumerate(cand):
+                if ch != opener:
+                    continue
+                balanced = _find_balanced(cand, i)
+                if not balanced:
+                    continue
+                hit = try_parse(balanced)
+                if hit is not None:
+                    return hit
+    raise ValueError(f"could not parse JSON from model response: {cleaned[:300]!r}")
+
+
+def _schema_type_ok(value: Any, expected: Any) -> bool:
+    if isinstance(expected, (list, tuple)):
+        return any(_schema_type_ok(value, t) for t in expected)
+    t = str(expected or "").lower()
+    if t == "object":
+        return isinstance(value, dict)
+    if t == "array":
+        return isinstance(value, list)
+    if t == "string":
+        return isinstance(value, str)
+    if t == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if t == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if t == "boolean":
+        return isinstance(value, bool)
+    if t == "null":
+        return value is None
+    return True
+
+
+def _normalize_structured(value: Any, spec: Optional[Dict[str, Any]], path: str, errors: List[str]) -> Any:
+    if not isinstance(spec, Mapping):
+        return value
+    spec_d = dict(spec)
+    expected = spec_d.get("type")
+    if expected is not None and not _schema_type_ok(value, expected):
+        errors.append(f"{path}: expected {expected}, got {type(value).__name__}")
+        return value
+    if isinstance(value, dict):
+        props = spec_d.get("properties") if isinstance(spec_d.get("properties"), Mapping) else {}
+        defaults = spec_d.get("defaults") if isinstance(spec_d.get("defaults"), Mapping) else {}
+        allow_extra = spec_d.get("additional_properties", spec_d.get("allow_extra", True))
+        out: Dict[str, Any] = {}
+        for req in spec_d.get("required") or []:
+            if req not in value and req not in defaults:
+                errors.append(f"{path}.{req}: missing required field")
+        for key, val in value.items():
+            if key in props:
+                out[key] = _normalize_structured(val, props.get(key), f"{path}.{key}", errors)
+            elif allow_extra:
+                out[key] = _clip_obj(val, max_str=800, max_items=40)
+            else:
+                errors.append(f"{path}.{key}: unexpected field")
+        for key, default in defaults.items():
+            if key not in out:
+                out[key] = copy.deepcopy(default)
+        for key, pspec in props.items():
+            if key not in out and isinstance(pspec, Mapping) and "default" in pspec:
+                out[key] = copy.deepcopy(pspec.get("default"))
+        return out
+    if isinstance(value, list):
+        item_spec = spec_d.get("items") if isinstance(spec_d.get("items"), Mapping) else None
+        max_items = spec_d.get("max_items")
+        vals = [_normalize_structured(v, item_spec, f"{path}[{i}]", errors) for i, v in enumerate(value)]
+        if max_items is not None:
+            try:
+                vals = vals[: max(0, int(max_items))]
+            except Exception:
+                pass
+        min_items = spec_d.get("min_items")
+        if min_items is not None and len(vals) < int(min_items):
+            errors.append(f"{path}: expected at least {min_items} item(s)")
+        return vals
+    if isinstance(value, str):
+        max_len = spec_d.get("max_len")
+        if max_len is not None:
+            value = value[: max(0, int(max_len))]
+        min_len = spec_d.get("min_len")
+        if min_len is not None and len(value) < int(min_len):
+            errors.append(f"{path}: expected at least {min_len} char(s)")
+        if spec_d.get("lower"):
+            value = value.lower()
+        enum = spec_d.get("enum")
+        if enum is not None and value not in enum:
+            errors.append(f"{path}: value {value!r} not in {list(enum)}")
+        return value
+    if spec_d.get("enum") is not None and value not in spec_d.get("enum"):
+        errors.append(f"{path}: value {value!r} not in {list(spec_d.get('enum'))}")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        min_v = spec_d.get("min")
+        max_v = spec_d.get("max")
+        if min_v is not None and value < min_v:
+            errors.append(f"{path}: value below minimum {min_v}")
+        if max_v is not None and value > max_v:
+            errors.append(f"{path}: value above maximum {max_v}")
+    return value
+
+
+def validate_structured_json(
+    raw: Any,
+    schema: Optional[Dict[str, Any]] = None,
+    *,
+    fallback: Any = None,
+    strict: bool = False,
+) -> Dict[str, Any]:
+    """Parse/repair/validate a structured model JSON value deterministically.
+
+    Accepts text or an already-parsed value. Fenced JSON and leading/trailing
+    prose are repaired deterministically; schema failures are rejected and the
+    safe ``fallback`` is returned unless ``strict`` is requested.
+    """
+    errors: List[str] = []
+    repaired = False
+    parsed: Any = None
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "replace")
+    if isinstance(raw, str):
+        try:
+            fixed = repair_json_text(raw)
+            repaired = fixed.strip() != raw.strip()
+            parsed = json.loads(fixed)
+        except Exception as exc:
+            errors.append(f"invalid_json: {str(exc)[:240]}")
+    else:
+        parsed = copy.deepcopy(raw)
+    if not errors:
+        parsed = _normalize_structured(parsed, schema, "$", errors)
+    if errors:
+        if strict:
+            raise ValueError("; ".join(errors[:8]))
+        return {
+            "ok": False,
+            "value": copy.deepcopy(fallback) if fallback is not None else None,
+            "errors": errors[:12],
+            "repaired": repaired,
+            "fallback_used": fallback is not None,
+        }
+    return {
+        "ok": True,
+        "value": parsed,
+        "errors": [],
+        "repaired": repaired,
+        "fallback_used": False,
+    }
+
+
+_HIGH_SIGNAL_LINE_RE = re.compile(
+    r"(signal|error|sql|stack|traceback|exception|warn|critical|high|confirmed|verified|"
+    r"reflected|canary|finding|evidence|payload|parameter|endpoint|anomaly|injection|"
+    r"xss|ssti|sqli|lfi|ssrf|auth|403|406|422|451|500|verified|target|goal|result)",
+    re.I,
+)
+
+
+def summarize_context_overflow(
+    items: Any,
+    *,
+    max_chars: int = 4000,
+    max_items: int = 10,
+    query: str = "",
+    max_signal_lines: int = 12,
+) -> Dict[str, Any]:
+    """Summarize oversized context into retained keys, omitted counts and signals.
+
+    Deterministic and bounded; never repeats full raw recon history. Output is
+    JSON-serializable and suitable for embedding in a bounded prompt.
+    """
+    limit = max(200, int(max_chars or 4000))
+    max_i = max(1, int(max_items or 10))
+    signal_limit = max(1, min(int(max_signal_lines or 12), 30))
+    retained_keys: List[str] = []
+    omitted_keys: List[str] = []
+    omitted_counts: Dict[str, int] = {"items": 0, "keys": 0, "chars": 0}
+    high_signal_lines: List[str] = []
+
+    def collect_lines(text: str) -> None:
+        for line in str(text or "").splitlines():
+            stripped = " ".join(line.split())
+            if not stripped or len(high_signal_lines) >= signal_limit:
+                continue
+            if _HIGH_SIGNAL_LINE_RE.search(stripped):
+                clipped = stripped[:200]
+                if clipped not in high_signal_lines:
+                    high_signal_lines.append(clipped)
+
+    if isinstance(items, Mapping):
+        entries = list(items.items())
+        original_chars = 0
+        for k, v in entries:
+            try:
+                original_chars += len(str(k)) + len(json.dumps(v, ensure_ascii=False, default=str))
+            except Exception:
+                original_chars += len(str(k)) + len(str(v))
+            collect_lines(str(v) if not isinstance(v, (dict, list)) else json.dumps(v, ensure_ascii=False, default=str))
+        # Rank keys by query relevance and signal-bearing values.
+        scored = []
+        for idx, (k, v) in enumerate(entries):
+            text = f"{k} {json.dumps(v, ensure_ascii=False, default=str) if isinstance(v, (dict, list)) else v}"
+            toks = _tokens(text)
+            q_toks = _tokens(query)
+            score = float(len(toks & q_toks))
+            if _HIGH_SIGNAL_LINE_RE.search(str(k)) or _HIGH_SIGNAL_LINE_RE.search(text):
+                score += 0.5
+            scored.append((score, idx, str(k), v))
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        retained: Dict[str, Any] = {}
+        used = 0
+        retained_budget = max(120, limit // 2)
+        for _score, _idx, k, v in scored:
+            if len(retained_keys) >= max_i:
+                omitted_keys.append(k)
+                continue
+            clipped = _clip_obj(v, max_str=220, max_items=max(2, max_i))
+            try:
+                size = len(k) + len(json.dumps(clipped, ensure_ascii=False, default=str))
+            except Exception:
+                size = len(k) + len(str(clipped))
+            if retained_keys and used + size > retained_budget:
+                omitted_keys.append(k)
+                continue
+            retained[k] = clipped
+            retained_keys.append(k)
+            used += size
+        omitted_counts["items"] = len(entries) - len(retained)
+        omitted_counts["keys"] = len(omitted_keys)
+        omitted_counts["chars"] = max(0, original_chars - used)
+        retained_value: Any = retained
+    elif isinstance(items, (list, tuple)):
+        vals = list(items)
+        original_chars = 0
+        for v in vals:
+            try:
+                text = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, default=str)
+            except Exception:
+                text = str(v)
+            original_chars += len(text)
+            collect_lines(text)
+        chosen = select_relevant_context(vals, budget_chars=max(120, limit // 2), query=query, max_items=max_i)
+        retained_value = chosen
+        for idx, v in enumerate(vals):
+            label = str(v.get("id") or v.get("key") or v.get("name")) if isinstance(v, Mapping) else f"item_{idx}"
+            if any(v is c or v == c for c in chosen) and label not in retained_keys and len(retained_keys) < max_i:
+                retained_keys.append(label[:80])
+            else:
+                omitted_keys.append(label[:80])
+        omitted_counts["items"] = max(0, len(vals) - len(chosen))
+        omitted_counts["keys"] = len(omitted_keys)
+        try:
+            used_chars = len(json.dumps(chosen, ensure_ascii=False, default=str))
+        except Exception:
+            used_chars = sum(len(str(x)) for x in chosen)
+        omitted_counts["chars"] = max(0, original_chars - used_chars)
+    elif isinstance(items, str):
+        original_chars = len(items)
+        collect_lines(items)
+        kept_lines = [line[:240] for line in items.splitlines()[: max_i]]
+        retained_value = kept_lines
+        retained_keys = [f"line_{i}" for i in range(len(kept_lines))]
+        omitted_counts["items"] = max(0, len(items.splitlines()) - len(kept_lines))
+        omitted_counts["keys"] = 0
+        omitted_counts["chars"] = max(0, original_chars - sum(len(x) for x in kept_lines))
+    else:
+        text = str(items or "")
+        original_chars = len(text)
+        collect_lines(text)
+        retained_value = text[: max(120, limit // 2)]
+        retained_keys = ["value"] if retained_value else []
+        omitted_counts["chars"] = max(0, original_chars - len(retained_value))
+
+    summary_obj = {
+        "retained_keys": retained_keys[:max_i],
+        "omitted_keys": omitted_keys[:max_i],
+        "omitted_counts": {k: int(v) for k, v in omitted_counts.items()},
+        "high_signal_lines": high_signal_lines[:signal_limit],
+        "original_chars": int(original_chars),
+        "budget_chars": int(limit),
+        "bounded": True,
+    }
+    summary_json = _bounded_json(summary_obj, max(160, limit // 3), max_str=180, max_items=8)
+    return {
+        **summary_obj,
+        "retained": _clip_obj(retained_value, max_str=220, max_items=max_i),
+        "summary": summary_json,
+        "truncated": bool(omitted_counts.get("items") or omitted_counts.get("chars")),
+    }
+
+
+# Schemas used by structured brain decision calls.
+CHOOSE_NEXT_TEST_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "required": ["action"],
+    "properties": {
+        "action": {"type": "string", "enum": ["send", "stop"]},
+        "stage": {"type": "string", "max_len": 80, "default": ""},
+        "family": {"type": "string", "max_len": 80, "default": ""},
+        "payload": {"type": "string", "max_len": 500, "default": ""},
+        "technique": {"type": "string", "max_len": 160, "default": ""},
+        "expected_observable": {"type": "string", "max_len": 300, "default": ""},
+        "decision": {"type": "string", "max_len": 80, "default": ""},
+        "rationale": {"type": "string", "max_len": 400, "default": ""},
+    },
+    "additional_properties": True,
+}
+
+ANALYZE_ROUND_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string", "max_len": 400, "default": ""},
+        "findings": {"type": "array", "max_items": 60, "default": []},
+        "next_payloads": {"type": "array", "max_items": 200, "default": []},
+    },
+    "additional_properties": True,
+}
+
+
+# Canonical cache kind aliases and context key aliases for intent caching.
+CACHE_KIND_ALIASES: Dict[str, str] = {
+    "choose_next": "choose_next_test",
+    "next_test": "choose_next_test",
+    "choose": "choose_next_test",
+    "choose_next_test": "choose_next_test",
+    "analyze": "analyze_round",
+    "round_analysis": "analyze_round",
+    "analyze_round": "analyze_round",
+    "analyze_authz": "analyze_authz",
+    "authz_analysis": "analyze_authz",
+    "authz": "analyze_authz",
+    "payloads": "generate_payloads",
+    "generate": "generate_payloads",
+    "generate_payloads": "generate_payloads",
+}
+
+_CACHE_KEY_ALIASES: Dict[str, str] = {
+    "target_url": "target",
+    "url": "target",
+    "endpoint": "target",
+    "endpoint_url": "target",
+    "objective": "goal",
+    "goal_text": "goal",
+    "task": "goal",
+    "parameter": "param",
+    "param_name": "param",
+    "param_location": "location",
+    "loc": "location",
+    "position": "location",
+    "history_entries": "history",
+    "recon_history": "history",
+    "round_history": "history",
+}
+
+
+def canonical_cache_kind(kind: str) -> str:
+    low = str(kind or "").strip().lower().replace("-", "_")
+    return CACHE_KIND_ALIASES.get(low, low)
+
+
+def _canonicalize_cache_aliases(obj: Any) -> Any:
+    if isinstance(obj, Mapping):
+        out: Dict[str, Any] = {}
+        for key, val in obj.items():
+            k = _CACHE_KEY_ALIASES.get(str(key), str(key))
+            norm_val = _canonicalize_cache_aliases(val)
+            if k in out:
+                # Prefer the canonical non-empty value, but retain distinct
+                # semantics by leaving conflicting aliases deterministic.
+                if out[k] in (None, "", [], {}):
+                    out[k] = norm_val
+            else:
+                out[k] = norm_val
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [_canonicalize_cache_aliases(v) for v in obj]
+    return obj
+
+
+def _canonical_intent_fields(obj: Any) -> Dict[str, str]:
+    """Extract canonical goal/target/param/location/history-hash fields."""
+    if not isinstance(obj, Mapping):
+        return {"goal": "", "target": "", "param": "", "location": "", "history_hash": ""}
+    src = _canonicalize_cache_aliases(obj)
+    ctx = src.get("context") if isinstance(src.get("context"), Mapping) else {}
+    inj = ctx.get("injection_point") if isinstance(ctx.get("injection_point"), Mapping) else {}
+    if not inj and isinstance(src.get("injection_point"), Mapping):
+        inj = src.get("injection_point")
+    ledger = src.get("ledger") if isinstance(src.get("ledger"), Mapping) else {}
+    target_spec = ctx.get("target_spec") if isinstance(ctx.get("target_spec"), Mapping) else {}
+
+    def first(candidates: Iterable[Any]) -> str:
+        for c in candidates:
+            if isinstance(c, str) and c.strip():
+                return c.strip()[:240]
+            if isinstance(c, (int, float)) and not isinstance(c, bool):
+                return str(c)
+        return ""
+
+    goal = first([src.get("goal"), ctx.get("goal"), src.get("focus"), ctx.get("focus")])
+    target = first(
+        [
+            src.get("target"), ctx.get("target"), target_spec.get("target") or target_spec.get("url"),
+            inj.get("target") or inj.get("url") or inj.get("endpoint"), ledger.get("target"),
+            src.get("latest", {}).get("url") if isinstance(src.get("latest"), Mapping) else "",
+        ]
+    )
+    param = first([src.get("param"), ctx.get("param"), target_spec.get("param"), inj.get("param") or inj.get("name")])
+    location = first([src.get("location"), ctx.get("location"), target_spec.get("location"), inj.get("location")])
+    history: Any = None
+    for holder in (src, ctx):
+        for key in ("history", "prior_findings", "round_history"):
+            if key in holder and holder.get(key) is not None:
+                history = holder.get(key)
+                break
+        if history is not None:
+            break
+    if history is None and isinstance(ledger.get("steps"), list):
+        history = ledger.get("steps")
+    try:
+        history_blob = json.dumps(history or [], ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    except Exception:
+        history_blob = repr(history)
+    history_hash = hashlib.sha256(history_blob.encode("utf-8", "replace")).hexdigest()[:16]
+    return {
+        "goal": goal,
+        "target": target,
+        "param": param,
+        "location": location,
+        "history_hash": history_hash,
+    }
+
+
+def canonical_intent_cache_key(kind: str, obj: Any, intent: Optional[Dict[str, Any]] = None) -> str:
+    ckind = canonical_cache_kind(kind)
+    canonical_input = _canonicalize_cache_aliases(obj)
+    fields = _canonical_intent_fields(obj)
+    if isinstance(intent, Mapping):
+        override = _canonical_intent_fields(intent)
+        for key in ("goal", "target", "param", "location"):
+            if override.get(key):
+                fields[key] = override[key]
+        if intent.get("history_hash"):
+            fields["history_hash"] = str(intent.get("history_hash"))[:64]
+    payload = {
+        "kind": ckind,
+        "goal": fields["goal"],
+        "target": fields["target"],
+        "param": fields["param"],
+        "location": fields["location"],
+        "history_hash": fields["history_hash"],
+        "input": canonical_input,
+    }
+    try:
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    except Exception:
+        raw = repr(payload)
+    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:32]
 
 
 class BrainError(RuntimeError):
@@ -1056,32 +1744,52 @@ class Brain:
             pass
 
     @staticmethod
-    def decision_cache_key(kind: str, obj: Any) -> str:
-        try:
-            raw = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
-        except Exception:
-            raw = repr(obj)
-        return hashlib.sha256(f"{kind}:{raw}".encode("utf-8", "replace")).hexdigest()[:32]
+    def decision_cache_key(kind: str, obj: Any, intent: Optional[Dict[str, Any]] = None) -> str:
+        """Canonical intent cache key (goal/target/param/location/history hash).
 
-    def cached_decision(self, kind: str, decision_input: Any) -> Any:
+        Kind aliases (e.g. choose_next -> choose_next_test) and input key aliases
+        (url/target_url -> target) resolve to the same canonical key so persistent
+        decisions are reused across equivalent calls.
+        """
+        return canonical_intent_cache_key(kind, obj, intent=intent)
+
+    def intent_cache_key(self, kind: str, decision_input: Any, intent: Optional[Dict[str, Any]] = None) -> str:
+        return canonical_intent_cache_key(kind, decision_input, intent=intent)
+
+    def cached_decision(self, kind: str, decision_input: Any, *, intent: Optional[Dict[str, Any]] = None) -> Any:
         self._v7_defaults()
         if not self.v7_on():
             return None
-        key = self.decision_cache_key(kind, decision_input)
-        entry = self.v7_cache.get(f"{kind}:{key}")
+        ckind = canonical_cache_kind(kind)
+        key = self.intent_cache_key(ckind, decision_input, intent=intent)
+        entry = self.v7_cache.get(f"{ckind}:{key}")
+        if entry is None:
+            # Backwards-compatible read of legacy kind keys.
+            legacy = self.decision_cache_key(ckind, decision_input)
+            entry = self.v7_cache.get(f"{ckind}:{legacy}")
         if not isinstance(entry, dict) or "decision" not in entry:
             return None
         self.v7_pre_triage_stats["cache_hits"] = int(self.v7_pre_triage_stats.get("cache_hits") or 0) + 1
         return copy.deepcopy(entry["decision"])
 
-    def store_decision(self, kind: str, decision_input: Any, decision: Any) -> None:
+    # Alias for callers that prefer intent-oriented naming.
+    cached_intent_decision = cached_decision
+
+    def store_decision(self, kind: str, decision_input: Any, decision: Any, *, intent: Optional[Dict[str, Any]] = None) -> None:
         self._v7_defaults()
         if not self.v7_on():
             return
-        key = self.decision_cache_key(kind, decision_input)
-        self.v7_cache[f"{kind}:{key}"] = {
+        ckind = canonical_cache_kind(kind)
+        key = self.intent_cache_key(ckind, decision_input, intent=intent)
+        fields = _canonical_intent_fields(decision_input)
+        if isinstance(intent, Mapping):
+            for field in ("goal", "target", "param", "location"):
+                if intent.get(field):
+                    fields[field] = str(intent.get(field))[:240]
+        self.v7_cache[f"{ckind}:{key}"] = {
             "decision": copy.deepcopy(decision),
-            "kind": kind,
+            "kind": ckind,
+            "intent": {k: fields.get(k) for k in ("goal", "target", "param", "location", "history_hash")},
             "created_at": time.time(),
         }
         # Bound in-memory/persisted cache size.
@@ -1093,6 +1801,8 @@ class Brain:
             )[:500]
             self.v7_cache = dict(keep)
         self._v7_save_cache()
+
+    store_intent_decision = store_decision
 
     def delta_context(self, session_key: str, context: Dict[str, Any]) -> Dict[str, Any]:
         """Return delta-only context vs the previous call for this session key."""
@@ -1193,6 +1903,9 @@ class Brain:
         timeout: Optional[int] = None,
         model_override: Optional[str] = None,
         tier: str = "cheap",
+        *,
+        json_schema: Optional[Dict[str, Any]] = None,
+        json_fallback: Any = None,
     ) -> str:
         if len(prompt) > 60000:
             raise BrainError(f"prompt too large ({len(prompt)} chars) - context overflow guard")
@@ -1252,6 +1965,15 @@ class Brain:
                 call_usage["tier"] = tier
                 call_usage["model"] = model_used
                 ok = bool(text and text.strip()) and not error
+                if ok and json_schema is not None:
+                    validation = validate_structured_json(text, json_schema, fallback=json_fallback)
+                    if validation.get("ok") or validation.get("fallback_used"):
+                        text = json.dumps(validation.get("value"), ensure_ascii=False, separators=(",", ":"))
+                    else:
+                        ok = False
+                        error = "structured_json_invalid: " + "; ".join(
+                            str(e) for e in (validation.get("errors") or [])[:4]
+                        )
                 if ok:
                     call_usage["error"] = ""
                     self._record_attempt(call_usage, True)
@@ -1281,6 +2003,34 @@ class Brain:
             if not (self.auto_free and not self.api_base and not model_override):
                 break
         raise BrainError(last_error)
+
+    def ask_json(
+        self,
+        prompt: str,
+        schema: Optional[Dict[str, Any]] = None,
+        *,
+        fallback: Any = None,
+        title: Optional[str] = None,
+        timeout: Optional[int] = None,
+        model_override: Optional[str] = None,
+        tier: str = "cheap",
+    ) -> Dict[str, Any]:
+        """Ask the model and deterministically parse/validate structured JSON.
+
+        Returns the validation envelope from ``validate_structured_json`` with
+        a safe fallback when the response is invalid or fenced/trailing prose
+        needs deterministic repair.
+        """
+        text = self.ask(
+            prompt,
+            title=title,
+            timeout=timeout,
+            model_override=model_override,
+            tier=tier,
+        )
+        return validate_structured_json(text, schema, fallback=fallback)
+
+    ask_structured = ask_json
 
     def _attempt_opencode(
         self,
@@ -1492,14 +2242,46 @@ class Brain:
     def _json_dumps(obj: Any) -> str:
         return json.dumps(obj, ensure_ascii=False, indent=2)
 
+    def summarize_context(self, context: Any, max_chars: int = 4000, query: str = "", max_items: int = 10) -> Dict[str, Any]:
+        """Public wrapper for deterministic overflow summarisation."""
+        return summarize_context_overflow(context, max_chars=max_chars, query=query, max_items=max_items)
+
     def _build_bounded_prompt(self, parts: List[str], title: str, max_chars: Optional[int] = None) -> str:
         prompt = "\n".join(p for p in parts if p is not None)
         limit = int(max_chars or MAX_PROMPT_CHARS)
         limit = max(400, min(limit, 60000))
         if len(prompt) > limit:
-            # Keep the head (instructions/schema) and tail bounded; never overflow context.
-            keep = max(300, limit - 200)
-            prompt = prompt[: int(keep * 0.7)] + "\n...[trimmed to context budget]...\n" + prompt[-int(keep * 0.3) :]
+            # Replace raw overflow with a structured summary (retained keys,
+            # omitted counts, high-signal lines) and keep bounded head/tail.
+            marker = "\n...[trimmed to context budget]...\n"
+            summary = summarize_context_overflow(
+                list(parts), max_chars=max(200, limit // 2), query=title, max_items=8, max_signal_lines=10
+            )
+            summary_payload = {
+                "retained_keys": summary.get("retained_keys"),
+                "omitted_counts": summary.get("omitted_counts"),
+                "high_signal_lines": summary.get("high_signal_lines"),
+                "original_chars": summary.get("original_chars"),
+            }
+            summary_budget = max(120, min(limit // 3, 900))
+            summary_txt = "[context_overflow_summary] " + _bounded_json(
+                summary_payload, summary_budget, max_str=160, max_items=6
+            )
+            available = limit - len(marker) - len(summary_txt)
+            if available < 120:
+                summary_budget = max(80, limit // 4)
+                summary_txt = "[context_overflow_summary] " + _bounded_json(
+                    summary_payload, summary_budget, max_str=120, max_items=4
+                )
+                available = max(40, limit - len(marker) - len(summary_txt))
+            head_len = max(20, int(available * 0.65))
+            tail_len = max(0, available - head_len - 1)
+            out = prompt[:head_len] + marker + summary_txt
+            if tail_len > 0:
+                out += "\n" + prompt[-tail_len:]
+            if len(out) > limit:
+                out = out[:limit]
+            return out
         return prompt
 
     def generate_payloads(
@@ -1618,8 +2400,9 @@ class Brain:
         ctx["ledger"] = compact_ledger
         v7 = self.v7_on()
         cache_input = {"context": ctx, "focus": focus, "tier": tier}
+        intent_hint = ctx.get("intent") if isinstance(ctx.get("intent"), Mapping) else None
         if v7:
-            cached = self.cached_decision("choose_next_test", cache_input)
+            cached = self.cached_decision("choose_next_test", cache_input, intent=intent_hint)
             if isinstance(cached, dict) and cached.get("action") in ("send", "stop"):
                 return cached
             latest = ctx.get("latest") if isinstance(ctx.get("latest"), dict) else {}
@@ -1643,7 +2426,7 @@ class Brain:
                     "rationale": "pre-triage: inert baseline-like response with no prior signal",
                     "pre_triage": "skip_llm",
                 }
-                self.store_decision("choose_next_test", cache_input, out)
+                self.store_decision("choose_next_test", cache_input, out, intent=intent_hint)
                 return out
             budget = compute_reasoning_budget(ctx, [latest] if latest else [], tier=tier)
             if str(budget.get("tier")) == "deep":
@@ -1680,11 +2463,24 @@ class Brain:
             model_override=self.escalation_model if deep else None,
             tier="deep" if deep else "cheap",
         )
-        parsed = extract_json(text)
-        if not isinstance(parsed, dict) or parsed.get("action") not in ("send", "stop"):
-            raise BrainError("invalid next-test decision JSON")
+        safe_stop = {
+            "action": "stop",
+            "stage": "",
+            "family": "",
+            "payload": "",
+            "technique": "",
+            "expected_observable": "",
+            "decision": "invalid_model_output",
+            "rationale": "structured validation rejected invalid next-test decision",
+        }
+        validation = validate_structured_json(text, CHOOSE_NEXT_TEST_SCHEMA, fallback=None)
+        if not validation.get("ok"):
+            out = dict(safe_stop)
+            out["validation"] = {"ok": False, "errors": validation.get("errors", [])[:8], "fallback_used": True}
+            return out
+        parsed = validation.get("value") if isinstance(validation.get("value"), dict) else {}
         out = {
-            "action": str(parsed.get("action")),
+            "action": str(parsed.get("action") or ""),
             "stage": str(parsed.get("stage") or ""),
             "family": str(parsed.get("family") or parsed.get("category") or "").lower(),
             "payload": str(parsed.get("payload") or "")[:500],
@@ -1693,10 +2489,18 @@ class Brain:
             "decision": str(parsed.get("decision") or "")[:80],
             "rationale": str(parsed.get("rationale") or "")[:400],
         }
-        if out["action"] == "send" and (not out["payload"] or not out["stage"]):
-            raise BrainError("next-test decision missing payload or stage")
+        if out["action"] not in ("send", "stop") or (
+            out["action"] == "send" and (not out["payload"] or not out["stage"])
+        ):
+            out = dict(safe_stop)
+            out["validation"] = {
+                "ok": False,
+                "errors": ["next-test decision missing action/payload/stage"],
+                "fallback_used": True,
+            }
+            return out
         if v7:
-            self.store_decision("choose_next_test", cache_input, out)
+            self.store_decision("choose_next_test", cache_input, out, intent=intent_hint)
         return out
 
     def analyze_round(
@@ -1739,7 +2543,11 @@ class Brain:
                 "tier": reasoning_tier,
                 "extra_task": extra_task,
             }
-            cached = self.cached_decision("analyze_round", v7_cache_input)
+            cached = self.cached_decision(
+                "analyze_round",
+                v7_cache_input,
+                intent=context.get("intent") if isinstance(context.get("intent"), Mapping) else None,
+            )
             if isinstance(cached, dict):
                 cached = dict(cached)
                 cached["cache_hit"] = True
@@ -1750,7 +2558,13 @@ class Brain:
             prompt_hits = list(pre_triage.get("review_hits") or [])[: int(v7_budget.get("max_hits") or 8)]
             if not prompt_hits:
                 prompt_hits = compact_response_fingerprints(hits, limit=int(v7_budget.get("max_hits") or 8))
-        ctx_view: Any = self.delta_context(f"analyze_round:{round_num}", context) if v7 else context
+        if v7:
+            scope_fields = _canonical_intent_fields({"context": context})
+            scope_blob = f"{scope_fields.get('target', '')}|{scope_fields.get('goal', '')}"
+            scope_hash = hashlib.sha256(scope_blob.encode("utf-8", "replace")).hexdigest()[:12]
+            ctx_view: Any = self.delta_context(f"analyze_round:{scope_hash}", context)
+        else:
+            ctx_view = context
         ctx_budget = min(3200, int((v7_budget or {}).get("max_prompt_chars") or 3200))
         if v7:
             ctx_budget = max(800, ctx_budget // 2)
@@ -1791,6 +2605,17 @@ class Brain:
                 (f"CTX_DELTA:{ctx_json}" if v7 else f"CTX:{ctx_json}"),
                 f"ROUND:{round_num}",
                 (f"FINGERPRINTS:{hits_json}" if v7 else f"HITS:{hits_json}"),
+                (
+                    "SIGNATURE_GROUPS:"
+                    + _bounded_json(
+                        group_response_signatures(hits, max_groups=6, max_representatives=1),
+                        900,
+                        max_str=120,
+                        max_items=4,
+                    )
+                    if v7
+                    else ""
+                ),
                 (f"PRETRIAGE:{_bounded_json({'action': pre_triage.get('action'), 'reasons': pre_triage.get('reasons'), 'skipped': pre_triage.get('skipped_count')}, 300)}" if v7 and pre_triage else ""),
                 f"AVOID:{avoid_json}",
                 (f"USER_INSTRUCTION (follow/avoid): {str(context.get('user_instruction'))[:600]}" if context.get("user_instruction") else ""),
@@ -1812,6 +2637,7 @@ class Brain:
         last_error = ""
         text = ""
         raw: Any = None
+        validation: Dict[str, Any] = {}
         for parse_attempt in range(2):
             ask_prompt = prompt if parse_attempt == 0 else (
                 "Return ONLY the JSON object now; no prose, no markdown, no tools.\n" + prompt
@@ -1822,16 +2648,31 @@ class Brain:
                 model_override=model_override,
                 tier=tier,
             )
-            try:
-                raw = extract_json(text)
+            validation = validate_structured_json(text, ANALYZE_ROUND_SCHEMA, fallback=None)
+            if validation.get("ok") and isinstance(validation.get("value"), dict):
+                raw = validation["value"]
                 break
-            except Exception as exc:
-                last_error = f"failed to parse analysis JSON: {exc}; raw={text[:300]!r}"
-                raw = None
+            last_error = (
+                "structured analysis JSON rejected: "
+                + "; ".join(str(e) for e in (validation.get("errors") or [])[:4])
+            )
+            raw = None
         if raw is None:
-            raise BrainError(last_error or "failed to parse analysis JSON")
-        if not isinstance(raw, dict):
-            raw = {"summary": str(raw), "findings": [], "next_payloads": []}
+            # Deterministic safe fallback: never crash the round loop on a
+            # malformed model response, and never emit unsupported findings.
+            fallback_out: Dict[str, Any] = {
+                "summary": "",
+                "findings": [],
+                "next_payloads": [],
+                "rejected": True,
+                "reason": "invalid_structured_json",
+                "parse_error": (last_error or "failed to parse analysis JSON")[:300],
+            }
+            if pre_triage is not None:
+                fallback_out["pre_triage"] = pre_triage
+            if v7_budget is not None:
+                fallback_out["reasoning_budget"] = v7_budget
+            return fallback_out, text
         normalized = {
             "summary": str(raw.get("summary") or "")[:400],
             "findings": raw.get("findings") if isinstance(raw.get("findings"), list) else [],
@@ -1845,13 +2686,20 @@ class Brain:
             if next_count > 0
             else [],
         }
+        if validation.get("repaired"):
+            normalized["json_repaired"] = True
         if v7:
             if pre_triage is not None:
                 normalized["pre_triage"] = pre_triage
             if v7_budget is not None:
                 normalized["reasoning_budget"] = v7_budget
             if v7_cache_input is not None:
-                self.store_decision("analyze_round", v7_cache_input, normalized)
+                self.store_decision(
+                    "analyze_round",
+                    v7_cache_input,
+                    normalized,
+                    intent=context.get("intent") if isinstance(context.get("intent"), Mapping) else None,
+                )
         return normalized, text
 
     def analyze_authz(

@@ -55,11 +55,11 @@ A full-stack live graph web app starts automatically at run start on a free port
 :: Graph : live at http://0.0.0.0:<port>/graph.html
 ```
 
-Open that URL in a browser to watch real-time updates. On the same machine you can also use `http://127.0.0.1:<port>/graph.html`. The page is backed by live API endpoints and a Server-Sent Events stream (graph, findings, coverage, activity, node details) with tabs for **Graph**, **Findings**, **Coverage**, and **Activity**. No JSON file polling is needed while the server runs. A final snapshot is saved as `graph.html` and `graph.json` in the run folder for offline use.
+Open that URL in a browser to watch real-time updates. On the same machine you can also use `http://127.0.0.1:<port>/graph.html`. The new lightweight full-stack workspace (`zipia_web.py`, zero external/CDN dependencies, bundled into the single executable) uses a wide left-to-right layout with a navigation rail and six live views: **Overview**, **Graph**, **Findings & Leads**, **Coverage**, **Activity**, and **Evidence & State**. It supports dark/light themes, global search, keyboard shortcuts, live SSE updates with polling fallback, and works offline as a saved `graph.html` snapshot. No JSON file polling is needed while the server runs.
 
-The graph server listens on `0.0.0.0` (all interfaces) by default. Nodes are arranged left-to-right by layer (goal → intents → facts → findings) with force-relaxed spacing, collision resolution, pan/zoom/fit and draggable nodes. Clicking a node makes it glow, highlights its connected edges and neighbour nodes (other nodes fade), and lists connections in the details panel.
+The graph view provides a lightweight canvas graph with pan/zoom/fit, searchable node filters and counts, draggable nodes, node inspector with connected edges, related-neighborhood focus, minimap, and edge labels. **Findings & Leads** shows severity/confidence filters, evidence, affected endpoints, reproduction steps, PoC/request/response blocks, copy buttons and Markdown downloads. **Coverage** shows endpoint/parameter coverage, location breakdown, required test classes, completion checks and prioritized gap queue. **Evidence & State** surfaces v7 confidence levels, precision, testability decisions/deferred items, outcome/novelty caches and task checkpoints.
 
-The **Findings** tab renders expandable report cards with severity/category/confidence metadata, description, impact, reproduction steps, proof-of-concept/request/response/evidence blocks, remediation, copy buttons and per-finding or full-list Markdown downloads. Severity filter chips narrow the list. When no live finding exists yet, a neutral empty state is shown.
+Read-only backend API routes: `/api/graph`, `/api/overview`, `/api/findings`, `/api/coverage`, `/api/activity`, `/api/state`, `/api/search`, `/api/node/<id>`, `/api/artifact?name=...` (strict allowlist), `/api/events` (SSE), and `/api/health`. Responses are bounded, secret-redacted and never expose arbitrary filesystem paths.
 
 ## Evidence-gated findings, PoC and edge dedup
 
@@ -274,12 +274,22 @@ zipia fuzz -u 'http://target.local/' --goal "Blindly map and test the target"
 
 | Superpower | Automatic | What it does in plain English |
 | --- | --- | --- |
-| Smart AI brain | Yes | Saves tokens by skipping obvious rounds, sending only changes, caching decisions, and ranking the most useful context first. |
-| Test, skip, or defer | Yes | Gives every candidate a clear TEST, SKIP, or DEFER decision with a reason, a confidence score, and context you can audit. |
-| Live coverage ledger | Yes | Writes `coverage_ledger.json` so you can see what was found, tested, and verified, and turns gaps into new tasks. |
-| Deep discovery | Yes | Finds hidden routes in JavaScript, source maps, OpenAPI diffs, sibling paths, response links, and state changes, then checks scope and budget before testing. |
-| Smart scheduler and chaining | Yes | Explores broadly early, investigates evidence in the middle, and verifies gaps late. Chains only run from verified evidence and stay within depth and budget limits. |
-| Evidence and outcomes | Yes | Confirms findings only with solid evidence, checks for baseline drift, deduplicates by root cause, tracks reproduction history, and feeds outcomes back into prioritization. |
+| Smart AI brain | Yes | Skips obvious rounds deterministically, sends delta-only context, groups response signatures, validates/repairs structured JSON, summarizes context overflow, and persists intent/decision caches. |
+| Test, skip, or defer | Yes | Gives every candidate a clear TEST, SKIP, or DEFER decision with a reason, a confidence score, persistent skip reasons, historical feedback, and deferred re-evaluation. |
+| Live coverage ledger | Yes | `zipia_coverage.py` tracks endpoints/parameters across query, path, JSON, form, header and cookie locations, required test-class matrices, deduplicated gap tasks, recovery and completion conditions. |
+| Deep discovery | Yes | `zipia_mapping.py` / `zipia_wordlists.py` add subdomain inventory, historical URL collection and current-vs-historical diffs, JS lexer/AST route extraction, OpenAPI diffs, sibling/common/framework paths, response metadata, state-change remaps, and a safe metadata-only exposure inventory (config/source-control/deployment/backups/docs, no body retention). |
+| Smart scheduler and chaining | Yes | Phase-aware early breadth / middle depth / late verification, conditional novelty allocation, first-class chain provenance and deduplication, prerequisite bound-evidence validation, filter-behavior probes, bounded WAF/polyglot research metadata, and activity logs. |
+| Evidence and outcomes | Yes | `zipia_evidence.py` provides confirmed / likely / lead confidence levels, independent oracle corroboration, cheap anomaly retesting, baseline-drift protection, root-cause-aware dedupe with affected endpoints, reproduction history, findings/leads separation, precision tracking and outcome feedback. |
+
+Shared persistent state lives in `<output>/state/` (override with `ZIPIA_V7_STATE_DIR`) and is managed by `zipia_state.py` with atomic writes, legacy backfill and interrupted-task recovery:
+
+- `testability.json`
+- `coverage_ledger.json`
+- `outcome_ledger.json`
+- `novelty_cache.json`
+- `task_state.json`
+
+Optional passive-discovery inputs: `ZIPIA_V7_ROOT_DOMAIN` (override root domain) and `ZIPIA_V7_HISTORICAL_URLS_FILE` (local scope-filtered historical URL hints). Production mapping uses bounded safe exposure probes through the egress governor (metadata-only, body/prefix discarded and never retained); tune with `ZIPIA_V7_EXPOSURE_PROBES` (default `12`, `0` disables). Cheap bounded anomaly retesting is on by default for confirmed findings with bound evidence; opt out with `ZIPIA_V7_CHEAP_RETEST=0`.
 
 Advanced tuning for benchmark or legacy comparisons is available with environment variables only:
 
@@ -293,9 +303,10 @@ Scheduler limits: `ZIPIA_V7_MAX_CHAIN_DEPTH` (default 2), `ZIPIA_V7_MAX_CHAIN_TA
 New files your run can produce:
 
 - `coverage_ledger.json` - endpoints, parameters, headers, cookies, categories, auth contexts, and status
-- `testability_ledger.json` - TEST, SKIP, and DEFER decisions in task mode
-- `brain/decision_cache.json` - cached AI decisions for faster, cheaper reruns
-- `findings/outcome_feedback.json` - confirmed outcomes that guide future testing
+- `testability_ledger.json` - TEST, SKIP, and DEFER decisions in task mode (legacy compatibility path)
+- `brain/decision_cache.json` - cached AI decisions for faster, cheaper reruns (legacy compatibility path)
+- `findings/outcome_feedback.json` - confirmed outcomes that guide future testing (legacy compatibility path)
+- `state/testability.json`, `state/coverage_ledger.json`, `state/outcome_ledger.json`, `state/novelty_cache.json`, `state/task_state.json` - shared canonical v7 persistent state layer
 
 Every upgrade is deterministic first, evidence driven, and safe by default. Unsupported claims stay in `findings/leads.json` and are never counted as confirmed findings.
 

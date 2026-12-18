@@ -385,8 +385,11 @@ class Planner:
         # v7 #3/#5 optional hooks (attached by task runner / tests).
         self.coverage_ledger: Optional[Any] = None
         self.exploration_scheduler: Optional[Any] = None
+        self.testability_ledger: Optional[Any] = None
+        self.outcome_store: Optional[Any] = None
         self.v7_phase_state: Optional[Dict[str, Any]] = None
         self._v7_chain_scheduler: Optional[Any] = None
+        self._v7_activity: List[Dict[str, Any]] = []
         # Per-task todolist is persisted in the task's exploration graph; the
         # dictionary keeps the same structure when a planner instance is reused.
         self.todos_by_task: Dict[str, List[Dict[str, Any]]] = {
@@ -1051,13 +1054,17 @@ class Planner:
             intents = []
         for item in intents:
             if len(added) >= self.max_intents:
-                skipped.append({"summary": str(item.get("summary") if isinstance(item, dict) else item)[:120], "reason": "max_intents_reached"})
+                skipped.append({
+                    "summary": str(item.get("summary") if isinstance(item, dict) else item)[:120],
+                    "reason": "max_intents_reached",
+                    "dedupe_key": str(item.get("dedupe_key") or "") if isinstance(item, dict) else "",
+                })
                 continue
             if not isinstance(item, dict):
                 item = {"summary": str(item)}
             summary = str(item.get("summary") or item.get("direction") or "").strip()
             if not summary:
-                skipped.append({"reason": "missing_summary"})
+                skipped.append({"reason": "missing_summary", "dedupe_key": str(item.get("dedupe_key") or "")})
                 continue
             data = {k: copy.deepcopy(v) for k, v in item.items() if k not in ("summary", "parent_ids", "priority", "goal_id", "todo_index")}
             direction = str(data.get("direction") or "fuzz").lower().strip()
@@ -1065,7 +1072,7 @@ class Planner:
             data = self._sanitize_intent_workflow(data, summary)
             low_value_reason = self._intent_low_value_reason(data, direction)
             if low_value_reason:
-                skipped.append({"summary": summary[:120], "reason": low_value_reason})
+                skipped.append({"summary": summary[:120], "reason": low_value_reason, "dedupe_key": str(data.get("dedupe_key") or "")})
                 continue
             target = str(data.get("target") or data.get("url") or "").strip()
             if target:
@@ -1085,6 +1092,11 @@ class Planner:
             parent_ids = self._valid_parent_ids(item.get("parent_ids"), default_goal or "")
             if item.get("parent_ids") and not parent_ids and not isinstance(item.get("parent_ids"), list):
                 parent_ids = self._valid_parent_ids([item.get("parent_ids")], default_goal or "")
+            # Validate scope before chain scheduling/budget consumption.
+            if not self._intent_in_scope(data, summary):
+                skipped.append({"summary": summary[:120], "reason": "outside_seed_scope", "dedupe_key": str(data.get("dedupe_key") or "")})
+                continue
+            chain_sched_args: Optional[Dict[str, Any]] = None
             # Chain intents can only spawn from a verified finding via derived_from.
             if data.get("chain_stage") or data.get("chain_intent"):
                 chain_parent = None
@@ -1099,7 +1111,7 @@ class Planner:
                         chain_parent = pid
                         break
                 if not chain_parent:
-                    skipped.append({"summary": summary[:120], "reason": "chain_requires_verified_finding"})
+                    skipped.append({"summary": summary[:120], "reason": "chain_requires_verified_finding", "dedupe_key": str(data.get("dedupe_key") or "")})
                     continue
                 if zipia_v7 and zipia_v7.v7_enabled("scheduler"):
                     try:
@@ -1125,33 +1137,39 @@ class Planner:
                         except Exception:
                             depth = 1
                         candidate_target = str(data.get("target") or data.get("url") or "")
+                        candidate_obj = {"url": candidate_target, "method": str(data.get("method") or "GET"), "stage": str(data.get("chain_stage") or "")}
                         prereq = {
                             "finding_id": parent_data.get("finding_id"),
                             "verified": bool(parent_data.get("verified")),
                             "evidence_refs": parent_data.get("evidence_refs") or parent_data.get("evidence_ids") or [],
                             "poc": parent_data.get("poc"),
                         }
+                        # Pre-validate without consuming budget; provenance/budget
+                        # consumption happens only after the intent is accepted.
                         chk = self._v7_chain_scheduler.check(
                             prereq,
-                            {"url": candidate_target, "method": str(data.get("method") or "GET")},
+                            candidate_obj,
                             depth=depth,
                             scope_origins=self._v7_chain_scheduler.scope_origins,
                             ledger=self.coverage_ledger,
-                            consume=True,
+                            consume=False,
                         )
                         if not chk.get("allowed"):
-                            skipped.append({"summary": summary[:120], "reason": chk.get("reason") or "chain_scheduler_rejected"})
+                            skipped.append({"summary": summary[:120], "reason": chk.get("reason") or "chain_scheduler_rejected", "dedupe_key": str(data.get("dedupe_key") or "")})
                             continue
+                        chain_sched_args = {
+                            "prerequisite": prereq,
+                            "candidate": candidate_obj,
+                            "depth": depth,
+                        }
                         data["chain_depth"] = depth
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        skipped.append({"summary": summary[:120], "reason": f"chain_scheduler_error:{type(exc).__name__}", "dedupe_key": str(data.get("dedupe_key") or "")})
+                        continue
                 data.setdefault("chain_from_finding_id", str((self.graph.nodes[chain_parent].get("data") or {}).get("finding_id") or ""))
                 data["chain_intent"] = True
                 if not data.get("chain_stage"):
                     data["chain_stage"] = "chain:follow_up"
-            if not self._intent_in_scope(data, summary):
-                skipped.append({"summary": summary[:120], "reason": "outside_seed_scope"})
-                continue
             try:
                 intent_id, created = self.graph.add_intent(
                     summary,
@@ -1167,6 +1185,26 @@ class Planner:
                 continue
             if created:
                 added.append(intent_id)
+                if chain_sched_args is not None and self._v7_chain_scheduler is not None:
+                    try:
+                        consumed = self._v7_chain_scheduler.schedule_chain(
+                            chain_sched_args["prerequisite"],
+                            chain_sched_args["candidate"],
+                            depth=int(chain_sched_args["depth"]),
+                            scope_origins=self._v7_chain_scheduler.scope_origins,
+                            ledger=self.coverage_ledger,
+                        )
+                        if consumed.get("chain_id"):
+                            try:
+                                with self.graph._lock:
+                                    node = self.graph.nodes.get(intent_id)
+                                    if isinstance(node, dict):
+                                        node.setdefault("data", {})["chain_id"] = consumed["chain_id"]
+                                        node["data"]["chain_provenance"] = consumed.get("provenance") or {}
+                            except Exception:
+                                pass
+                    except Exception as exc:
+                        errors.append(f"chain provenance failed: {type(exc).__name__}: {exc}")
                 if self.asset_graph and data.get("asset_ids"):
                     anc = self.asset_graph.ensure_url_ancestry(
                         target, method=str(data.get("method") or "GET")
@@ -1181,6 +1219,7 @@ class Planner:
                 skip = {
                     "summary": summary[:120],
                     "reason": dup_info.get("reason") or "duplicate_active_intent",
+                    "dedupe_key": str(data.get("dedupe_key") or ""),
                 }
                 if dup_info.get("id"):
                     skip["duplicate_of"] = dup_info["id"]
@@ -1485,6 +1524,7 @@ class Planner:
             filtered_items.append((prio, item))
         filtered_items.sort(key=lambda pair: pair[0], reverse=True)
         out: List[Dict[str, Any]] = []
+        seen_param_points: set = set()
         for _prio, item in filtered_items:
             kind = str(item.get("kind") or "").lower()
             target = str(item.get("target") or "")
@@ -1574,14 +1614,40 @@ class Planner:
             elif kind == "parameter":
                 param = str(item.get("param") or "")
                 loc = str(item.get("location") or "query").lower()
+                if loc in ("body", "post", "form-data", "form_data"):
+                    loc = "form"
                 if not param:
                     continue
+                from urllib.parse import parse_qsl as _parse_qsl
                 from urllib.parse import quote as _quote
+                from urllib.parse import urlencode as _urlencode
+                from urllib.parse import urlunparse as _urlunparse
 
+                point_key = (method, urlparse(target).path or "/", param)
+                if point_key in seen_param_points:
+                    continue
+                seen_param_points.add(point_key)
                 url = target
                 if loc == "query":
-                    sep = "&" if "?" in url else "?"
-                    url = f"{url}{sep}{_quote(param)}=FUZZ"
+                    try:
+                        p = urlparse(url)
+                        pairs = _parse_qsl(p.query, keep_blank_values=True)
+                        replaced = False
+                        new_pairs = []
+                        for k, v in pairs:
+                            if k == param and not replaced:
+                                new_pairs.append((k, "FUZZ"))
+                                replaced = True
+                            elif k == param:
+                                continue
+                            else:
+                                new_pairs.append((k, v))
+                        if not replaced:
+                            new_pairs.append((param, "FUZZ"))
+                        url = _urlunparse((p.scheme, p.netloc, p.path or "/", "", _urlencode(new_pairs), ""))
+                    except Exception:
+                        sep = "&" if "?" in url else "?"
+                        url = f"{url}{sep}{_quote(param)}=FUZZ"
                 headers_spec = None
                 headers_dict = None
                 data_spec = None
@@ -1594,6 +1660,10 @@ class Planner:
                     data_spec = json.dumps({param: "FUZZ"}, separators=(",", ":"))
                     headers_spec = [["Content-Type", "application/json"]]
                     headers_dict = {"Content-Type": "application/json"}
+                elif loc == "form":
+                    data_spec = _urlencode({param: "FUZZ"})
+                    headers_spec = [["Content-Type", "application/x-www-form-urlencoded"]]
+                    headers_dict = {"Content-Type": "application/x-www-form-urlencoded"}
                 from .primitives import id_like_param as _id_like_param
                 param_direction = "authz" if (loc in ("query", "json", "form", "path") and _id_like_param(param) and self._secondary_available()) else "fuzz"
                 out.append(
@@ -2083,9 +2153,12 @@ class Planner:
         chain_intents = self._chain_intents(self.max_intents)
         curiosity_intents, curiosity_done = self._curiosity_intents(self.max_intents)
         coverage_intents: List[Dict[str, Any]] = []
+        testability_intents: List[Dict[str, Any]] = []
+        filter_intents: List[Dict[str, Any]] = []
         v7_coverage_on = bool(zipia_v7 and zipia_v7.v7_enabled("coverage"))
         v7_scheduler_on = bool(zipia_v7 and zipia_v7.v7_enabled("scheduler"))
-        if v7_coverage_on or v7_scheduler_on:
+        v7_testability_on = bool(zipia_v7 and zipia_v7.v7_enabled("testability"))
+        if v7_coverage_on or v7_scheduler_on or v7_testability_on:
             try:
                 verified_count = sum(
                     1
@@ -2128,15 +2201,112 @@ class Planner:
                         limit=self.max_intents,
                         phase=str(phase_state.get("phase") or "middle"),
                     )
+                # Automatic deferred testability re-evaluation when context changes.
+                if v7_testability_on and self.testability_ledger is not None and hasattr(self.testability_ledger, "revisit"):
+                    try:
+                        origin_scope: List[str] = []
+                        try:
+                            parsed_t = urlparse(str(self.target_url or ""))
+                            if parsed_t.scheme and parsed_t.netloc:
+                                origin_scope = [f"{parsed_t.scheme}://{parsed_t.netloc}"]
+                        except Exception:
+                            origin_scope = []
+                        auth_pub = self.auth_public if isinstance(self.auth_public, dict) else {}
+                        primary_auth = bool((auth_pub.get("primary") or {}).get("authenticated") or (auth_pub.get("primary") or {}).get("cookie_names"))
+                        phase_name_for_revisit = str(phase_state.get("phase") or "middle")
+                        updates = self.testability_ledger.revisit(
+                            {
+                                "auth_available": primary_auth,
+                                "phase": phase_name_for_revisit,
+                                "new_context": True,
+                            },
+                            scope_origins=origin_scope or None,
+                        )
+                        for upd in updates or []:
+                            if str(upd.get("decision") or "").upper() != "TEST":
+                                continue
+                            cand = upd.get("candidate") if isinstance(upd.get("candidate"), dict) else {}
+                            target = str(cand.get("url") or cand.get("target") or "")
+                            if not target:
+                                continue
+                            method = str(cand.get("method") or "GET").upper()
+                            param = str(cand.get("param") or "")
+                            loc = str(cand.get("location") or "query")
+                            cat = str(cand.get("category") or "generic")
+                            testability_intents.append(
+                                {
+                                    "summary": f"Deferred candidate now testable: {method} {target[:180]}"[:240],
+                                    "direction": "fuzz",
+                                    "target": target,
+                                    "method": method,
+                                    "param": param,
+                                    "location": loc,
+                                    "category": cat,
+                                    "focus": "re-evaluated deferred testability candidate",
+                                    "dedupe_key": f"testability_revisit:{method}:{target[:120]}:{param}:{cat}",
+                                    "source": "testability_revisit",
+                                    "target_spec": {
+                                        "url": target,
+                                        "method": method,
+                                        "param": param,
+                                        "location": loc,
+                                        "category": cat,
+                                        "source": "testability_revisit",
+                                    },
+                                }
+                            )
+                            if len(testability_intents) >= max(1, self.max_intents // 2):
+                                break
+                    except Exception:
+                        testability_intents = []
+                # Filter/WAF-behavior based investigation from recent observed facts.
+                if v7_scheduler_on and self.exploration_scheduler is not None:
+                    try:
+                        recent_filter: Dict[str, Any] = {}
+                        for n in reversed(list(self.graph.nodes.values())):
+                            if n.get("kind") not in ("fact", "finding", "observation"):
+                                continue
+                            nd = n.get("data") if isinstance(n.get("data"), dict) else {}
+                            st = nd.get("status")
+                            signals = [str(s).lower() for s in (nd.get("signals") or [])[:8]]
+                            behaviors = str(nd.get("filter_behavior") or "").lower()
+                            if st in (403, 406, 422, 451) or "waf" in " ".join(signals) or behaviors in ("rejected", "blocked"):
+                                recent_filter = dict(nd)
+                                if st is not None:
+                                    recent_filter["status"] = st
+                                if nd.get("body_snippet") and not recent_filter.get("body"):
+                                    recent_filter["body"] = nd.get("body_snippet")
+                                break
+                        if recent_filter:
+                            authorized_filter = bool(os.environ.get("ZIPIA_V7_AUTHORIZED_FILTER_PROBES", "1") not in ("0", "false", "no"))
+                            inv = self.exploration_scheduler.plan_filter_investigation(
+                                recent_filter,
+                                target_url=self.target_url,
+                                authorized=authorized_filter,
+                                limit=2,
+                            )
+                            for ft in (inv.get("tasks") or [])[:2]:
+                                if isinstance(ft, dict):
+                                    filter_intents.append(ft)
+                            self._v7_activity.append(
+                                {
+                                    "round": self.rounds,
+                                    "event": "filter_investigation",
+                                    "allowed": bool(inv.get("allowed")),
+                                    "tasks": len(filter_intents),
+                                }
+                            )
+                    except Exception:
+                        filter_intents = []
             except Exception:
                 coverage_intents = []
         phase_name = str((self.v7_phase_state or {}).get("phase") or "middle")
         if phase_name == "early":
-            injected = discovery_intents + coverage_intents + chain_intents + curiosity_intents
+            injected = discovery_intents + coverage_intents + testability_intents + filter_intents + chain_intents + curiosity_intents
         elif phase_name == "late":
-            injected = coverage_intents + chain_intents + curiosity_intents + discovery_intents
+            injected = coverage_intents + testability_intents + filter_intents + chain_intents + curiosity_intents + discovery_intents
         else:
-            injected = chain_intents + coverage_intents + curiosity_intents + discovery_intents
+            injected = chain_intents + coverage_intents + testability_intents + filter_intents + curiosity_intents + discovery_intents
         if injected:
             existing_intents = decision.get("intents")
             if isinstance(existing_intents, dict):
@@ -2145,6 +2315,21 @@ class Planner:
                 existing_intents = []
             decision["intents"] = injected + existing_intents
         result = self._apply_decision(decision)
+        # Release issued coverage-gap tasks the planner did not accept so they
+        # are not permanently orphaned (budget, duplicate, scope, testability).
+        if self.coverage_ledger is not None and hasattr(self.coverage_ledger, "release_gap_task"):
+            for sk in result.get("intents_skipped") or []:
+                if not isinstance(sk, dict):
+                    continue
+                dk = str(sk.get("dedupe_key") or "")
+                if dk.startswith("coverage:"):
+                    try:
+                        self.coverage_ledger.release_gap_task(
+                            dk,
+                            reason=str(sk.get("reason") or "planner_skipped"),
+                        )
+                    except Exception:
+                        pass
         usage_after = {}
         if self.brain is not None and hasattr(self.brain, "usage_summary"):
             try:
@@ -2171,8 +2356,11 @@ class Planner:
             "chain_intents": len(chain_intents),
             "discovery_intents": len(discovery_intents),
             "coverage_gap_intents": len(coverage_intents),
+            "testability_revisit_intents": len(testability_intents),
+            "filter_investigation_intents": len(filter_intents),
             "phase": phase_name,
             "phase_state": self.v7_phase_state,
+            "v7_activity": list(self._v7_activity[-20:]),
         }
         result["source"] = source
         result["round"] = self.rounds

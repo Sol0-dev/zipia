@@ -632,3 +632,286 @@ def request(method: str, url: str, **kwargs: Any) -> requests.Response:
 
 def get(url: str, **kwargs: Any) -> requests.Response:
     return request("GET", url, **kwargs)
+
+# ---------------------------------------------------------------------------
+# v7 safe bounded probe helper (metadata-only; response bodies are discarded)
+# ---------------------------------------------------------------------------
+_SAFE_PROBE_HEADER_NAMES = {
+    "content-type",
+    "content-length",
+    "content-range",
+    "accept-ranges",
+    "location",
+    "last-modified",
+    "etag",
+    "server",
+    "x-powered-by",
+}
+
+
+def _safe_probe_headers(headers: Any) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if not headers:
+        return out
+    try:
+        items = headers.items()
+    except Exception:
+        return out
+    for key, value in items:
+        name = str(key or "").strip().lower()
+        if name in _SAFE_PROBE_HEADER_NAMES:
+            out[name] = str(value or "")[:300]
+    return out
+
+
+def _response_status(resp: Any) -> Optional[int]:
+    status = getattr(resp, "status_code", None)
+    if status is None:
+        status = getattr(resp, "status", None)
+    try:
+        return int(status) if status is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _response_headers(resp: Any) -> Dict[str, str]:
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return {}
+    try:
+        return {str(k): str(v) for k, v in headers.items()}
+    except Exception:
+        return {}
+
+
+def _read_bounded_prefix(resp: Any, max_bytes: int) -> bytes:
+    """Read at most ``max_bytes`` from a streaming response, never more."""
+    if max_bytes <= 0:
+        return b""
+    chunks: List[bytes] = []
+    total = 0
+    iter_content = getattr(resp, "iter_content", None)
+    if callable(iter_content):
+        try:
+            try:
+                iterator = iter_content(chunk_size=min(512, max_bytes))
+            except TypeError:
+                iterator = iter_content()
+            for chunk in iterator:
+                if not chunk:
+                    continue
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8", "replace")
+                take = bytes(chunk[: max_bytes - total])
+                if take:
+                    chunks.append(take)
+                    total += len(take)
+                if total >= max_bytes:
+                    break
+            return b"".join(chunks)[:max_bytes]
+        except Exception:
+            return b"".join(chunks)[:max_bytes]
+    # Minimal fake response support: only take a bounded slice.
+    raw = getattr(resp, "prefix", None)
+    if raw is None:
+        raw = getattr(resp, "content", None)
+    if raw is None:
+        raw = getattr(resp, "text", None)
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", "replace")
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw[:max_bytes])
+    return b""
+
+
+def safe_probe(
+    url: str,
+    *,
+    method: str = "HEAD",
+    timeout: float = 5.0,
+    max_bytes: int = 2048,
+    headers: Optional[Dict[str, str]] = None,
+    verify: bool = True,
+    allow_range_get: bool = True,
+    session: Any = None,
+    matcher: Any = None,
+    allow_redirects: bool = False,
+) -> Dict[str, Any]:
+    """Bounded metadata-only HTTP probe for exposure classification.
+
+    Uses HEAD by default. When a signature matcher is supplied (or HEAD is
+    rejected with 405/501) and ``allow_range_get`` is true, it performs a
+    single GET with ``Range: bytes=0-<max_bytes-1>`` and reads at most
+    ``max_bytes`` from the stream. The body/prefix is handed only to the
+    optional ``matcher`` callback and is then discarded: it is never stored in
+    or returned by the result. Only safe classification headers are returned.
+    Requests go through the active egress governor (or the caller-provided
+    session).
+    """
+    parsed = urlparse(str(url or ""))
+    result: Dict[str, Any] = {
+        "url": str(url or "")[:2000],
+        "method": str(method or "HEAD").upper(),
+        "status": None,
+        "content_type": "",
+        "content_length": None,
+        "content_range": "",
+        "headers": {},
+        "get_used": False,
+        "range_used": False,
+        "bytes_read": 0,
+        "signature_matched": False,
+        "signature_label": "",
+        "body_retained": False,
+        "error": "",
+    }
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        result["error"] = "invalid_url"
+        return result
+    try:
+        timeout_f = max(0.5, min(30.0, float(timeout or 5.0)))
+    except (TypeError, ValueError):
+        timeout_f = 5.0
+    try:
+        max_bytes_i = max(1, min(8192, int(max_bytes or 2048)))
+    except (TypeError, ValueError):
+        max_bytes_i = 2048
+    base_headers = {str(k): str(v) for k, v in (headers or {}).items()}
+    preferred = str(method or "HEAD").upper()
+    if preferred not in ("HEAD", "GET"):
+        preferred = "HEAD"
+
+    def send(actual_method: str, extra_headers: Optional[Dict[str, str]] = None) -> Any:
+        req_headers = dict(base_headers)
+        if extra_headers:
+            req_headers.update(extra_headers)
+        stream = actual_method == "GET"
+        kwargs: Dict[str, Any] = {
+            "headers": req_headers,
+            "timeout": timeout_f,
+            "verify": bool(verify),
+            "allow_redirects": bool(allow_redirects),
+            "stream": stream,
+        }
+        if session is not None:
+            return session.request(actual_method, url, **kwargs)
+        return request(actual_method, url, **kwargs)
+
+    def close_resp(resp: Any) -> None:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+    def apply_headers(resp: Any) -> None:
+        hdrs = _response_headers(resp)
+        result["headers"] = _safe_probe_headers(hdrs)
+        result["content_type"] = str(
+            result["headers"].get("content-type") or hdrs.get("Content-Type") or ""
+        ).lower()[:200]
+        length_raw = result["headers"].get("content-length") or hdrs.get("Content-Length")
+        if length_raw is not None:
+            try:
+                result["content_length"] = int(str(length_raw).strip())
+            except (TypeError, ValueError):
+                result["content_length"] = None
+        result["content_range"] = str(
+            result["headers"].get("content-range") or hdrs.get("Content-Range") or ""
+        )[:120]
+
+    head_status: Optional[int] = None
+    try:
+        if preferred == "GET":
+            resp = send("GET", {"Range": f"bytes=0-{max_bytes_i - 1}", "Accept-Encoding": "identity"})
+            result["get_used"] = True
+            result["range_used"] = True
+            result["method"] = "GET"
+            try:
+                result["status"] = _response_status(resp)
+                apply_headers(resp)
+                if result["status"] is not None and 200 <= result["status"] < 300:
+                    prefix = _read_bounded_prefix(resp, max_bytes_i)
+                    result["bytes_read"] = len(prefix)
+                    if matcher is not None and prefix:
+                        try:
+                            try:
+                                match = matcher(prefix, result["content_type"])
+                            except TypeError:
+                                match = matcher(prefix)
+                            if match:
+                                result["signature_matched"] = True
+                                result["signature_label"] = (
+                                    str(match)[:120] if isinstance(match, str) else "signature_matched"
+                                )
+                        except Exception:
+                            pass
+                    del prefix
+            finally:
+                close_resp(resp)
+        else:
+            resp = send("HEAD")
+            try:
+                head_status = _response_status(resp)
+                result["status"] = head_status
+                apply_headers(resp)
+            finally:
+                close_resp(resp)
+            need_get = bool(
+                allow_range_get
+                and (
+                    head_status in (405, 501)
+                    or (matcher is not None and head_status is not None and 200 <= head_status < 300)
+                )
+            )
+            if need_get:
+                get_resp = send(
+                    "GET",
+                    {"Range": f"bytes=0-{max_bytes_i - 1}", "Accept-Encoding": "identity"},
+                )
+                result["get_used"] = True
+                result["range_used"] = True
+                result["method"] = "GET"
+                try:
+                    get_status = _response_status(get_resp)
+                    if get_status is not None:
+                        if head_status in (None, 405, 501) or 200 <= get_status < 300:
+                            result["status"] = get_status
+                            apply_headers(get_resp)
+                    if result["status"] is not None and 200 <= result["status"] < 300:
+                        prefix = _read_bounded_prefix(get_resp, max_bytes_i)
+                        result["bytes_read"] = len(prefix)
+                        if matcher is not None and prefix:
+                            try:
+                                try:
+                                    match = matcher(prefix, result["content_type"])
+                                except TypeError:
+                                    match = matcher(prefix)
+                                if match:
+                                    result["signature_matched"] = True
+                                    result["signature_label"] = (
+                                        str(match)[:120] if isinstance(match, str) else "signature_matched"
+                                    )
+                            except Exception:
+                                pass
+                        del prefix
+                finally:
+                    close_resp(get_resp)
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+    result["body_retained"] = False
+    return result
+
+
+bounded_probe = safe_probe
+probe_metadata = safe_probe
+
+__all__ = [
+    "MAX_JITTER", "MAX_SHARED_BODY", "EgressCancelled", "Profile", "PROFILES",
+    "OFF_PROFILE", "Governor", "GovernedAdapter", "profile_by_name",
+    "profile_from_env", "host_key", "sleep_seconds", "current", "current_profile",
+    "set_profile", "configure", "reset", "govern_session", "request", "get",
+    "safe_probe", "bounded_probe", "probe_metadata",
+]
+

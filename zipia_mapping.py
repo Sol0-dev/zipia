@@ -25,13 +25,22 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 try:
     import zipia_v7
 except Exception:  # pragma: no cover
     zipia_v7 = None  # type: ignore
+
+from zipia_wordlists import (
+    COMMON_ENDPOINT_PATHS,
+    SUBDOMAIN_WORDLIST,
+    collect_historical_urls,
+    common_endpoint_candidates,
+    inventory_subdomains,
+    normalize_hostname,
+)
 
 TEST = "TEST"
 SKIP = "SKIP"
@@ -55,7 +64,7 @@ DYNAMIC_SEGMENT_RE = re.compile(
 )
 CSRF_FIELD_RE = re.compile(r"^(?:csrf|csrf_token|csrfmiddlewaretoken|_token|authenticity_token|__requestverificationtoken)$", re.I)
 SKIP_FIELD_TYPES = {"submit", "button", "reset", "image", "file", "hidden"}
-SAFE_METHODS = {"GET", "POST", "PUT", "PATCH"}
+SAFE_METHODS = {"GET", "POST", "PUT", "PATCH", "HEAD", "OPTIONS"}
 DOC_PATHS = (
     "/openapi.json",
     "/swagger.json",
@@ -302,6 +311,8 @@ class TestabilityDecision:
     context: Dict[str, Any] = field(default_factory=dict)
     candidate: Dict[str, Any] = field(default_factory=dict)
     codes: List[str] = field(default_factory=list)
+    score: int = 0
+    reasons: List[str] = field(default_factory=list)
     decided_at: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
@@ -309,6 +320,8 @@ class TestabilityDecision:
             "decision": str(self.decision or TEST).upper(),
             "rationale": self.rationale[:400],
             "confidence": round(max(0.0, min(1.0, float(self.confidence))), 3),
+            "score": int(max(0, min(100, int(self.score or 0)))),
+            "reasons": list(self.reasons[:8]),
             "context": _clip_mapping_value(self.context),
             "candidate": _clip_mapping_value(self.candidate),
             "codes": list(self.codes[:8]),
@@ -328,6 +341,8 @@ class TestabilityDecision:
             context=dict(raw.get("context") or {}),
             candidate=dict(raw.get("candidate") or {}),
             codes=[str(c) for c in (raw.get("codes") or [])][:8],
+            score=int(raw.get("score") or round(float(raw.get("confidence") or 0.5) * 100)),
+            reasons=[str(c) for c in (raw.get("reasons") or raw.get("codes") or [])][:8],
             decided_at=str(raw.get("decided_at") or ""),
         )
 
@@ -394,6 +409,66 @@ def _consume_budget(budget: Any) -> None:
             budget["remaining"] = max(0, int(budget.get("remaining") or 0) - 1)
 
 
+def _derive_testability_risk(cand: Mapping[str, Any], url: str) -> int:
+    """Deterministic candidate risk score from explicit value or param/tags."""
+    try:
+        explicit = int(cand.get("risk_score"))
+        if explicit > 0:
+            return max(0, min(100, explicit))
+    except Exception:
+        pass
+    tags = [str(t).lower() for t in (cand.get("risk_tags") or cand.get("tags") or []) if t]
+    score = 18
+    high = ("bola-candidate", "object-id", "sqli-candidate", "ssrf-candidate", "lfi-candidate", "injection-candidate", "xss-candidate", "admin-surface", "auth-surface", "state-changing")
+    for tag in tags:
+        if tag in high or any(k in tag for k in ("bola", "inject", "ssrf", "lfi", "sqli", "xss", "admin", "auth")):
+            score += 14
+    name = str(cand.get("param") or cand.get("parameter") or "").lower()
+    if not name:
+        try:
+            qnames = [k.lower() for k, _ in parse_qsl(urlparse(url).query, keep_blank_values=True)]
+            name = qnames[0] if qnames else ""
+        except Exception:
+            name = ""
+    if name in ("id", "uid", "user_id", "userid", "account", "account_id", "item", "item_id", "file", "path", "url", "uri", "next", "redirect", "callback", "template", "cmd", "exec", "q", "query", "search", "filter", "sort", "debug"):
+        score += 18
+    elif any(tok in name for tok in ("id", "url", "file", "path", "cmd", "query", "redirect", "template", "admin", "token")):
+        score += 10
+    location = str(cand.get("location") or "").lower()
+    if location in ("query", "json", "form"):
+        score += 6
+    if any(tok in url.lower() for tok in ("/api/", "/admin", "/internal", "/upload", "/import", "/export")):
+        score += 8
+    return max(0, min(100, score))
+
+
+def _oracle_applicability(cand: Mapping[str, Any], url: str) -> List[str]:
+    """Return deterministic verification/oracle classes applicable to a candidate."""
+    text = " ".join(
+        [
+            str(cand.get("category") or ""),
+            str(cand.get("param") or ""),
+            str(cand.get("focus") or ""),
+            " ".join(str(t) for t in (cand.get("tags") or cand.get("risk_tags") or [])),
+            url,
+        ]
+    ).lower()
+    oracles: List[str] = ["response_differential"]
+    if any(tok in text for tok in ("sqli", "sql", "id=", "?id", "q=", "search", "error")):
+        oracles.extend(["sql_error_marker", "timing_oracle"])
+    if any(tok in text for tok in ("xss", "html", "template", "ssti", "reflection")):
+        oracles.extend(["reflection_marker", "dom_xss_oracle", "browser_xss_oracle"])
+    if any(tok in text for tok in ("lfi", "path", "file", "traversal")):
+        oracles.append("file_content_marker")
+    if any(tok in text for tok in ("ssrf", "url", "callback", "redirect", "uri")):
+        oracles.extend(["oast_callback", "location_marker"])
+    if any(tok in text for tok in ("authz", "bola", "idor", "admin", "role")):
+        oracles.append("differential_identity_oracle")
+    if any(tok in text for tok in ("cmdi", "command", "exec", "cmd")):
+        oracles.append("command_output_marker")
+    return sorted(set(oracles))
+
+
 def decide_testability(
     candidate: Any,
     *,
@@ -425,15 +500,31 @@ def decide_testability(
     allowed = scope_origins if scope_origins is not None else ctx.get("scope_origins") or ctx.get("allowed_origins")
     eff_budget = budget if budget is not None else ctx.get("request_budget", ctx.get("budget"))
     eff_phase = str(phase or ctx.get("phase") or "").lower()
+    risk_score = _derive_testability_risk(cand, url)
+    oracle_apps = _oracle_applicability(cand, url)
+    try:
+        historical_feedback = float(ctx.get("historical_feedback", cand.get("historical_feedback", 0.0)) or 0.0)
+    except Exception:
+        historical_feedback = 0.0
+    observable = cand.get("observable", ctx.get("observable", True))
     base_ctx = {
         "source": source,
         "phase": eff_phase,
         "scope_origins": list(allowed or [])[:8],
         "budget_remaining": _budget_remaining(eff_budget),
         "auth_available": bool(ctx.get("auth_available")),
+        "risk_score": risk_score,
+        "oracle_applicability": oracle_apps,
+        "observable": bool(observable),
+        "historical_feedback": round(historical_feedback, 3),
     }
 
     def decision(kind: str, rationale: str, confidence: float, codes: Sequence[str]) -> TestabilityDecision:
+        score = int(max(0, min(100, round(confidence * 55 + risk_score * 0.35 + historical_feedback * 4 + (10 if oracle_apps else 0)))))
+        if kind == SKIP:
+            score = min(score, 20)
+        elif kind == DEFER:
+            score = max(20, min(score, 55))
         return TestabilityDecision(
             decision=kind,
             rationale=rationale,
@@ -446,10 +537,15 @@ def decide_testability(
                     "path": path_val[:200],
                     "source": source[:80],
                     "status": cand.get("status"),
-                    "risk_score": cand.get("risk_score"),
+                    "risk_score": risk_score,
+                    "param": cand.get("param"),
+                    "location": cand.get("location"),
+                    "oracle_applicability": oracle_apps,
                 }
             ),
             codes=list(codes),
+            score=score,
+            reasons=list(codes) or [rationale[:160]],
             decided_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         )
 
@@ -476,14 +572,25 @@ def decide_testability(
         return decision(DEFER, "candidate needs additional context before testing", 0.72, ["needs_context"])
     if ctx.get("require_reachable") and cand.get("reachable") is None:
         return decision(DEFER, "reachability not yet confirmed; revisit after a reachability check", 0.72, ["needs_reachability"])
+    if observable is False or cand.get("observable") is False or ctx.get("observable") is False:
+        return decision(DEFER, "candidate is not observably verifiable yet; revisit when an oracle/signal is available", 0.72, ["not_observable"])
+    if not oracle_apps:
+        return decision(DEFER, "no applicable verification oracle for candidate", 0.68, ["no_applicable_oracle"])
+    if historical_feedback <= -2.5 and risk_score < 65:
+        return decision(DEFER, "historical test feedback indicates low precision for this candidate pattern", 0.7, ["historical_low_precision"])
     try:
-        risk = int(cand.get("risk_score") or 0)
+        risk = int(cand.get("risk_score") or risk_score or 0)
     except Exception:
-        risk = 0
+        risk = risk_score
     low_priority = bool(cand.get("low_priority")) or (source in ("sibling", "sourcemap", "js_route") and risk < 10)
     if eff_phase == "late" and low_priority:
         return decision(DEFER, "low-priority discovery candidate deferred during late verification phase", 0.7, ["late_phase_low_priority"])
-    return decision(TEST, "in-scope, reachable, safe and within budget: proceed with testing", 0.9, ["accepted"])
+    codes = ["accepted"]
+    if historical_feedback > 0:
+        codes.append("historical_positive_feedback")
+    if oracle_apps:
+        codes.append("oracle_applicable")
+    return decision(TEST, "in-scope, reachable, observable and within budget: proceed with testing", 0.9, codes)
 
 
 class TestabilityLedger:
@@ -900,42 +1007,717 @@ def extract_sourcemap_references(text: str, js_url: str) -> List[Dict[str, str]]
     return out
 
 
-def extract_js_routes(text: str, js_url: str) -> Dict[str, Any]:
-    """Extract routes, API calls and source-map refs from a JavaScript bundle."""
-    routes: List[str] = []
-    seen: set = set()
-    for url in extract_paths_from_text(text, js_url):
-        cleaned = _clean_url(url)
-        if cleaned not in seen:
-            seen.add(cleaned)
-            routes.append(cleaned)
-    for rx in _JS_ROUTE_RES:
-        for m in rx.finditer(text or ""):
-            raw = (m.group(1) or "").strip()
-            if not raw or raw.startswith(("data:", "javascript:", "mailto:")):
+# ---------------------------------------------------------------------------
+# v7 #4: lightweight JS lexer + AST-style route extraction (stdlib only)
+# ---------------------------------------------------------------------------
+_JS_REGEX_PRECEDERS = set("([{:;,=!?&|+-*%^~<>")
+_JS_REGEX_KEYWORDS = {
+    "return", "case", "throw", "typeof", "instanceof", "in", "of", "delete",
+    "void", "new", "yield", "await", "else", "do",
+}
+_JS_HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+_BASE_VAR_NAME_RE = re.compile(
+    r"^(?:api|base|root|origin|prefix)(?:_?(?:url|uri|path|host|base|root|origin|prefix))?$"
+    r"|^(?:server|host|service|backend|gateway)(?:url|uri|origin|host|base)$"
+    r"|^baseurl$|^apiurl$|^apiroot$|^apibase$|^basepath$|^prefixurl$",
+    re.I,
+)
+_BASE_PROP_NAMES = {
+    "baseurl", "base_url", "apiurl", "api_url", "api_base", "apibase",
+    "basepath", "base_path", "rooturl", "root_url",
+}
+_ROUTE_VAR_NAME_RE = re.compile(
+    r"(?:^|_)(?:route|routes|path|paths|url|uri|endpoint|href|link|action|"
+    r"redirect|next|target|page|location|pathname|api)(?:$|_)|"
+    r"(?:route|path|url|uri|endpoint|href|link|action|redirect|next|target|page|location|pathname)$",
+    re.I,
+)
+_ROUTE_PROP_NAMES = {
+    "path", "url", "uri", "route", "endpoint", "href", "action", "to",
+    "redirect", "next", "page", "pathname", "target", "location", "api",
+    "src", "navigate",
+}
+
+
+def _read_js_string(text: str, start: int) -> Tuple[str, int]:
+    quote = text[start]
+    i = start + 1
+    n = len(text)
+    out: List[str] = []
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 < n:
+                nxt = text[i + 1]
+                if nxt in ("\n", "\r"):
+                    if nxt == "\r" and i + 2 < n and text[i + 2] == "\n":
+                        i += 3
+                    else:
+                        i += 2
+                    continue
+                esc = {
+                    "n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v",
+                }.get(nxt)
+                out.append(esc if esc is not None else nxt)
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == quote:
+            return "".join(out), i + 1
+        if ch in ("\r", "\n"):
+            return "".join(out), i
+        out.append(ch)
+        i += 1
+    return "".join(out), i
+
+
+def _scan_js_balanced(text: str, start: int) -> int:
+    """Return index just after the balanced {...} block starting at ``start``."""
+    n = len(text)
+    i = start
+    depth = 0
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "'"):
+            _, i = _read_js_string(text, i)
+            continue
+        if ch == "`":
+            _, i = _read_js_template(text, i)
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def _read_js_template(text: str, start: int) -> Tuple[str, int]:
+    i = start + 1
+    n = len(text)
+    out: List[str] = []
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 < n:
+                nxt = text[i + 1]
+                if nxt == "`":
+                    out.append("`")
+                elif nxt == "\\":
+                    out.append("\\")
+                elif nxt == "$":
+                    out.append("$")
+                else:
+                    out.append("\\" + nxt)
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "`":
+            return "".join(out), i + 1
+        if ch == "$" and i + 1 < n and text[i + 1] == "{":
+            end = _scan_js_balanced(text, i + 1)
+            out.append(text[i:end])
+            i = end
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), i
+
+
+def _read_js_regex(text: str, start: int) -> Tuple[str, int]:
+    i = start + 1
+    n = len(text)
+    in_class = False
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch == "]":
+            in_class = False
+        elif ch == "/" and not in_class:
+            i += 1
+            while i < n and text[i].isalpha():
+                i += 1
+            return text[start:i], i
+        elif ch in ("\r", "\n"):
+            return text[start:i], i
+        i += 1
+    return text[start:i], i
+
+
+def _lex_js(text: str, max_tokens: int = 20000) -> List[Tuple[str, str]]:
+    """Tokenize JavaScript, dropping comments and preserving strings/templates."""
+    tokens: List[Tuple[str, str]] = []
+    i = 0
+    n = len(text or "")
+    prev: Optional[Tuple[str, str]] = None
+    while i < n and len(tokens) < max_tokens:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if ch in ('"', "'"):
+            val, j = _read_js_string(text, i)
+            prev = ("string", val)
+            tokens.append(prev)
+            i = j
+            continue
+        if ch == "`":
+            val, j = _read_js_template(text, i)
+            prev = ("template", val)
+            tokens.append(prev)
+            i = j
+            continue
+        if ch == "/" and (
+            prev is None
+            or (prev[0] == "punct" and prev[1] in _JS_REGEX_PRECEDERS)
+            or (prev[0] == "ident" and prev[1] in _JS_REGEX_KEYWORDS)
+        ):
+            val, j = _read_js_regex(text, i)
+            prev = ("regex", val)
+            tokens.append(prev)
+            i = j
+            continue
+        if ch.isalpha() or ch in "_$":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in "_$"):
+                j += 1
+            prev = ("ident", text[i:j])
+            tokens.append(prev)
+            i = j
+            continue
+        if ch.isdigit():
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in "._"):
+                j += 1
+            prev = ("number", text[i:j])
+            tokens.append(prev)
+            i = j
+            continue
+        prev = ("punct", ch)
+        tokens.append(prev)
+        i += 1
+    return tokens
+
+
+def _template_parts(raw: str) -> List[Tuple[str, str]]:
+    parts: List[Tuple[str, str]] = []
+    buf: List[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        if raw.startswith("${", i):
+            if buf:
+                parts.append(("text", "".join(buf)))
+                buf = []
+            end = _scan_js_balanced(raw, i + 1)
+            expr = raw[i + 2 : end - 1] if end <= n and end > i + 2 and raw[end - 1 : end] == "}" else raw[i + 2 : end]
+            parts.append(("expr", expr))
+            i = end
+            continue
+        buf.append(raw[i])
+        i += 1
+    if buf:
+        parts.append(("text", "".join(buf)))
+    return parts
+
+
+def _strip_parens(tokens: Sequence[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    ts = list(tokens)
+    while len(ts) >= 2 and ts[0] == ("punct", "(") and ts[-1] == ("punct", ")"):
+        depth = 0
+        balanced = True
+        for idx, tok in enumerate(ts):
+            if tok == ("punct", "("):
+                depth += 1
+            elif tok == ("punct", ")"):
+                depth -= 1
+                if depth == 0 and idx != len(ts) - 1:
+                    balanced = False
+                    break
+        if not balanced or depth != 0:
+            break
+        ts = ts[1:-1]
+    return ts
+
+
+def _eval_js_expr(tokens: Sequence[Tuple[str, str]], base_vars: Mapping[str, str]) -> Optional[str]:
+    ts = _strip_parens(tokens)
+    if not ts:
+        return None
+    parts: List[List[Tuple[str, str]]] = []
+    current: List[Tuple[str, str]] = []
+    depth = 0
+    for tok in ts:
+        if tok[0] == "punct" and tok[1] in "([{":
+            depth += 1
+        elif tok[0] == "punct" and tok[1] in ")]}":
+            depth -= 1
+        if tok == ("punct", "+") and depth == 0:
+            parts.append(current)
+            current = []
+            continue
+        current.append(tok)
+    parts.append(current)
+    values: List[str] = []
+    for part in parts:
+        atom = _strip_parens(part)
+        if not atom:
+            return None
+        if len(atom) == 1:
+            kind, val = atom[0]
+            if kind == "string":
+                values.append(val)
                 continue
-            raw = re.sub(r"\$\{[^}]*\}", "1", raw)
-            raw = re.sub(r"\{[A-Za-z0-9_\-]+\}", "1", raw)
-            raw = re.sub(r"/:([A-Za-z0-9_\-]+)", r"/1", raw).replace("\\/", "/")
-            resolved = urljoin(js_url or "", raw)
-            if js_url and not _same_origin(resolved, js_url):
+            if kind == "template":
+                values.append(_normalize_js_template(val, base_vars))
                 continue
-            cleaned = _clean_url(resolved)
-            if _is_static_asset(cleaned) or _is_dangerous_path(cleaned):
+            if kind == "ident" and val in base_vars:
+                values.append(base_vars[val])
                 continue
-            if cleaned in seen:
+            return None
+        # dotted base variable, e.g. window.API_BASE / config.apiBase
+        if all(t[0] == "ident" or t == ("punct", ".") for t in atom):
+            name = "".join(t[1] for t in atom)
+            if name in base_vars:
+                values.append(base_vars[name])
                 continue
-            seen.add(cleaned)
-            routes.append(cleaned)
-            if len(routes) >= 160:
+            tail = name.split(".")[-1]
+            if tail in base_vars:
+                values.append(base_vars[tail])
+                continue
+        # single string/template wrapped with parens already stripped
+        if len(atom) == 1 and atom[0][0] in ("string", "template"):
+            kind, val = atom[0]
+            values.append(val if kind == "string" else _normalize_js_template(val, base_vars))
+            continue
+        return None
+    return "".join(values)
+
+
+def _normalize_js_template(raw: str, base_vars: Mapping[str, str]) -> str:
+    out: List[str] = []
+    for kind, val in _template_parts(raw):
+        if kind == "text":
+            out.append(val)
+        else:
+            expr_tokens = _lex_js(val, max_tokens=64)
+            evaluated = _eval_js_expr(expr_tokens, base_vars)
+            out.append(evaluated if evaluated is not None else "1")
+    return "".join(out)
+
+
+def _expr_end(tokens: Sequence[Tuple[str, str]], start: int, max_len: int = 24) -> int:
+    depth = 0
+    i = start
+    limit = min(len(tokens), start + max_len)
+    stop_idents = {
+        "const", "let", "var", "function", "class", "return", "if", "for",
+        "while", "export", "import", "async", "await", "new",
+    }
+    while i < limit:
+        kind, val = tokens[i]
+        if kind == "punct":
+            if val in "([{":
+                depth += 1
+            elif val in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and val in (";", ","):
                 break
+        elif depth == 0 and i > start and kind == "ident" and val in stop_idents:
+            break
+        i += 1
+    return i
+
+
+def _expr_span(tokens: Sequence[Tuple[str, str]], start: int) -> int:
+    """Return expression end, avoiding swallowing JSX ``/>`` after a literal."""
+    if start < len(tokens) and tokens[start][0] in ("string", "template"):
+        if start + 1 >= len(tokens) or tokens[start + 1] != ("punct", "+"):
+            return start + 1
+    return _expr_end(tokens, start)
+
+
+def _call_args(tokens: Sequence[Tuple[str, str]], lparen_idx: int) -> List[List[Tuple[str, str]]]:
+    args: List[List[Tuple[str, str]]] = []
+    current: List[Tuple[str, str]] = []
+    stack: List[str] = []
+    i = lparen_idx + 1
+    pairs = {")": "(", "]": "[", "}": "{"}
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok[0] == "punct":
+            ch = tok[1]
+            if ch in "([{":
+                stack.append(ch)
+            elif ch in ")]}":
+                if not stack:
+                    if ch == ")":
+                        if current:
+                            args.append(current)
+                        return args
+                    break
+                if stack and stack[-1] == pairs.get(ch):
+                    stack.pop()
+                else:
+                    break
+            elif ch == "," and not stack:
+                args.append(current)
+                current = []
+                i += 1
+                continue
+        current.append(tok)
+        i += 1
+    if current:
+        args.append(current)
+    return args
+
+
+def _callee_before(
+    tokens: Sequence[Tuple[str, str]], lparen_idx: int
+) -> Optional[Tuple[List[str], bool]]:
+    j = lparen_idx - 1
+    if j < 0 or tokens[j][0] != "ident":
+        return None
+    parts = [tokens[j][1]]
+    j -= 1
+    while j >= 1 and tokens[j] == ("punct", ".") and tokens[j - 1][0] == "ident":
+        parts.insert(0, tokens[j - 1][1])
+        j -= 2
+    is_new = bool(j >= 0 and tokens[j][0] == "ident" and tokens[j][1] == "new")
+    return parts, is_new
+
+
+def extract_js_routes(text: str, js_url: str) -> Dict[str, Any]:
+    """AST-style, lexer-backed route extraction from a JavaScript bundle.
+
+    Backward compatible: returns ``routes``, ``source_maps`` and
+    ``route_count``. Comments and ordinary string/regex literals are not
+    treated as route sources; only recognised call/property/assignment
+    contexts are parsed. Template literals, concatenated ``baseURL`` values,
+    fetch/axios/XMLHttpRequest/URL/navigation/router calls and dynamic route
+    segments are normalized deterministically.
+    """
+    raw_text = text or ""
+    tokens = _lex_js(raw_text)
+    source_maps = extract_sourcemap_references(raw_text, js_url)
+    base_vars: Dict[str, str] = {}
+    base_urls: List[Dict[str, str]] = []
+    base_seen: set = set()
+    axios_base = ""
+    axios_instance_bases: Dict[str, str] = {}
+
+    def valid_base(value: Optional[str]) -> str:
+        if not value:
+            return ""
+        val = str(value).strip()
+        if not val or len(val) > 320 or any(ch.isspace() for ch in val):
+            return ""
+        if val.endswith(".map") or val.startswith(("data:", "javascript:")):
+            return ""
+        if not (val.startswith("/") or val.startswith(("http://", "https://"))):
+            return ""
+        return val.rstrip("/") if val != "/" else val
+
+    def record_base(name: str, value: str, kind: str) -> None:
+        nonlocal axios_base
+        if not value:
+            return
+        if name:
+            base_vars[name] = value
+        key = (kind, name, value)
+        if key not in base_seen:
+            base_seen.add(key)
+            base_urls.append({"name": name[:80], "value": value[:200], "kind": kind})
+        if kind == "baseURL" and not axios_base:
+            axios_base = value
+
+    # Pass 1: collect base URL variables / axios.create baseURL declarations.
+    for _ in range(2):
+        for i, tok in enumerate(tokens):
+            if tok[0] != "ident":
+                continue
+            name = tok[1]
+            low = name.lower()
+            if i + 2 < len(tokens) and tokens[i + 1] == ("punct", "=") and tokens[i + 2] != ("punct", "="):
+                if _BASE_VAR_NAME_RE.match(low):
+                    end = _expr_span(tokens, i + 2)
+                    val = valid_base(_eval_js_expr(tokens[i + 2 : end], base_vars))
+                    if val:
+                        record_base(name, val, "assignment")
+            elif i + 2 < len(tokens) and tokens[i + 1] == ("punct", ":") and low in _BASE_PROP_NAMES:
+                prev = tokens[i - 1] if i > 0 else None
+                if prev is not None and prev == ("punct", "?"):
+                    continue
+                end = _expr_span(tokens, i + 2)
+                val = valid_base(_eval_js_expr(tokens[i + 2 : end], base_vars))
+                if val:
+                    record_base(name, val, "baseURL")
+
+    # Detect `const api = axios.create({ baseURL: '/api' })` instance bases.
+    for i, tok in enumerate(tokens):
+        if tok[0] != "ident":
+            continue
+        if i + 4 >= len(tokens):
+            continue
+        if tokens[i + 1] != ("punct", "="):
+            continue
+        rhs = tokens[i + 2 : _expr_span(tokens, i + 2)]
+        # RHS is an axios.create call: look ahead through its arguments for baseURL.
+        j = i + 2
+        if j + 2 < len(tokens) and tokens[j][0] == "ident" and tokens[j][1].lower() in (
+            "axios", "http", "client", "api"
+        ) and tokens[j + 1] == ("punct", ".") and tokens[j + 2][0] == "ident" and tokens[j + 2][1].lower() == "create":
+            k = j + 3
+            if k < len(tokens) and tokens[k] == ("punct", "("):
+                limit = min(len(tokens), k + 60)
+                found_base = ""
+                while k < limit:
+                    if tokens[k][0] == "ident" and tokens[k][1].lower() in _BASE_PROP_NAMES and k + 2 < limit and tokens[k + 1] == ("punct", ":"):
+                        end = _expr_span(tokens, k + 2)
+                        found_base = valid_base(_eval_js_expr(tokens[k + 2 : end], base_vars))
+                        break
+                    k += 1
+                if found_base:
+                    axios_instance_bases[tok[1]] = found_base
+            del rhs
+
+    routes: List[str] = []
+    route_details: List[Dict[str, Any]] = []
+    seen_routes: set = set()
+
+    def add_route(
+        raw: Optional[str],
+        *,
+        kind: str,
+        method: str = "GET",
+        raw_source: str = "",
+        allow_base_axios: bool = False,
+        base_prefix: str = "",
+    ) -> None:
+        if not raw or len(routes) >= 160:
+            return
+        value = str(raw).strip()
+        if not value:
+            return
+        prefix = base_prefix or (axios_base if allow_base_axios else "")
+        if prefix and value.startswith("/") and not value.startswith(prefix.rstrip("/") + "/"):
+            value = prefix.rstrip("/") + value
+        dynamic = bool(
+            re.search(r"\$\{|\{[A-Za-z0-9_\-]+\}|/:[A-Za-z0-9_\-]+", value)
+            or re.search(r"\$\{|/:[A-Za-z0-9_\-]+", raw_source or "")
+        )
+        value = re.sub(r"\$\{[^}]*\}", "1", value)
+        value = re.sub(r"\{[A-Za-z0-9_\-]+\}", "1", value)
+        value = re.sub(r"/:([A-Za-z0-9_\-]+)", r"/1", value)
+        value = value.replace("\\/", "/")
+        if not value or value.startswith(("data:", "javascript:", "mailto:", "tel:")):
+            return
+        if value.endswith(".map"):
+            return
+        low_val = value.lower()
+        leading_abs = value.startswith(("http://", "https://"))
+        leading_path = value.startswith(("/", "./", "../"))
+        if not leading_abs and not leading_path:
+            if "/" not in value or " " in value:
+                return
+            if re.match(r"^[a-z][a-z0-9.+-]*/[a-z0-9.+-]+$", low_val):
+                return
+        resolved = urljoin(js_url or "", value)
+        if js_url and not _same_origin(resolved, js_url):
+            return
+        if _is_static_asset(resolved) or _is_dangerous_path(resolved):
+            return
+        cleaned = _clean_url(resolved)
+        if len(cleaned) > 500:
+            return
+        if cleaned in seen_routes:
+            return
+        seen_routes.add(cleaned)
+        routes.append(cleaned)
+        route_details.append(
+            {
+                "url": cleaned,
+                "raw": (raw_source or str(raw))[:240],
+                "kind": kind[:60],
+                "method": str(method or "GET").upper()[:10],
+                "dynamic": dynamic,
+                "base_url": (base_vars.get("baseURL") or axios_base or "")[:200],
+            }
+        )
+
+    def route_var_name(name: str) -> bool:
+        low = str(name or "").lower()
+        if _BASE_VAR_NAME_RE.match(low):
+            return False
+        return bool(_ROUTE_VAR_NAME_RE.search(low))
+
+    for i, tok in enumerate(tokens):
+        # Property/object keys: { path: '/x', url: `...`, href: "/x" }
+        if tok[0] == "ident":
+            low = tok[1].lower()
+            if i + 1 < len(tokens) and tokens[i + 1] == ("punct", ":"):
+                prev = tokens[i - 1] if i > 0 else None
+                valid_prop_pos = prev is None or prev in (
+                    ("punct", "{"), ("punct", ","), ("punct", "("), ("punct", "="),
+                )
+                if valid_prop_pos and low in _ROUTE_PROP_NAMES and low not in _BASE_PROP_NAMES:
+                    end = _expr_span(tokens, i + 2)
+                    val = _eval_js_expr(tokens[i + 2 : end], base_vars)
+                    if val:
+                        add_route(val, kind=f"property:{tok[1]}", method="GET")
+                    continue
+            # JSX/HTML-ish attribute or direct assignment: href="/x", url = '/x'
+            if i + 2 < len(tokens) and tokens[i + 1] == ("punct", "=") and tokens[i + 2] != ("punct", "="):
+                end = _expr_span(tokens, i + 2)
+                if low in ("href", "pathname", "action", "path", "url", "route", "endpoint") or (
+                    low == "location" and i > 0 and tokens[i - 1] == ("punct", ".")
+                ):
+                    val = _eval_js_expr(tokens[i + 2 : end], base_vars)
+                    if val:
+                        add_route(val, kind=f"assignment:{tok[1]}", method="GET")
+                        continue
+                if route_var_name(tok[1]):
+                    val = _eval_js_expr(tokens[i + 2 : end], base_vars)
+                    if val:
+                        add_route(val, kind=f"assignment:{tok[1]}", method="GET")
+                        continue
+
+        # Function/method calls.
+        if tok == ("punct", "("):
+            callee = _callee_before(tokens, i)
+            if callee is None:
+                continue
+            parts, is_new = callee
+            if not parts:
+                continue
+            chain_low = [p.lower() for p in parts]
+            last = chain_low[-1]
+            first = chain_low[0]
+            full = ".".join(chain_low)
+            args = _call_args(tokens, i)
+            if not args:
+                continue
+            url_idx: Optional[int] = None
+            method = "GET"
+            kind = ""
+            base_prefix = ""
+
+            if last == "fetch":
+                url_idx, method, kind = 0, "GET", "fetch"
+                if len(args) > 1:
+                    opt_tokens = args[1]
+                    for k in range(len(opt_tokens) - 2):
+                        if (
+                            opt_tokens[k][0] == "ident"
+                            and opt_tokens[k][1].lower() == "method"
+                            and opt_tokens[k + 1] == ("punct", ":")
+                        ):
+                            method_val = _eval_js_expr([opt_tokens[k + 2]], base_vars)
+                            if method_val and method_val.upper() in _JS_HTTP_METHODS:
+                                method = method_val.upper()
+                            break
+            elif first == "axios" and last in (
+                "get", "post", "put", "patch", "delete", "head", "options", "request"
+            ):
+                url_idx = 0
+                method = "GET" if last == "request" else last.upper()
+                kind = f"axios:{last}"
+            elif first == "axios" and len(parts) == 1:
+                url_idx, method, kind = 0, "GET", "axios"
+            elif first in axios_instance_bases and last in (
+                "get", "post", "put", "patch", "delete", "head", "options", "request"
+            ):
+                url_idx = 0
+                method = "GET" if last == "request" else last.upper()
+                kind = f"axios:{last}"
+                base_prefix = axios_instance_bases.get(first, "")
+            elif last in ("open",) and len(args) >= 2:
+                method_val = _eval_js_expr(args[0], base_vars)
+                if method_val and method_val.upper() in _JS_HTTP_METHODS:
+                    url_idx, method, kind = 1, method_val.upper(), "xhr:open"
+                elif first in ("window", "location") and len(args) == 1:
+                    url_idx, method, kind = 0, "GET", "navigation:open"
+            elif last in ("pushstate", "replacestate") and (
+                first in ("history", "window") or "history" in parts
+            ):
+                url_idx, method, kind = 2, "GET", f"navigation:{last}"
+            elif is_new and last == "url":
+                url_idx, method, kind = 0, "GET", "url-constructor"
+            elif last in ("push", "replace", "navigate", "redirect", "assign", "route") and any(
+                key in full
+                for key in ("router", "nav", "location", "history", "redirect", "route")
+            ):
+                url_idx, method, kind = 0, "GET", f"navigation:{last}"
+                if last == "route" and first in ("app", "router", "server"):
+                    url_idx, method, kind = 0, "GET", "router:route"
+            elif last in (
+                "get", "post", "put", "patch", "delete", "all", "use", "head", "options"
+            ) and first in ("app", "router", "server", "api", "routes", "express", "fastify"):
+                url_idx = 0
+                method = last.upper() if last.upper() in _JS_HTTP_METHODS else "GET"
+                kind = f"router:{last}"
+
+            if url_idx is not None and url_idx < len(args):
+                val = _eval_js_expr(args[url_idx], base_vars)
+                if val:
+                    add_route(
+                        val,
+                        kind=kind,
+                        method=method,
+                        raw_source=_tokens_text(args[url_idx]),
+                        base_prefix=base_prefix,
+                    )
+
     return {
         "routes": routes[:160],
-        "source_maps": extract_sourcemap_references(text or "", js_url),
+        "source_maps": source_maps,
         "route_count": len(routes[:160]),
+        "route_details": route_details[:160],
+        "base_urls": base_urls[:20],
+        "dynamic_routes": [d["url"] for d in route_details if d.get("dynamic")][:80],
+        "parser": "js-lexer-ast-v7",
     }
 
 
+def _tokens_text(tokens: Sequence[Tuple[str, str]]) -> str:
+    out: List[str] = []
+    for kind, val in tokens[:40]:
+        if kind in ("string", "template"):
+            out.append(repr(val))
+        else:
+            out.append(str(val))
+    return " ".join(out)[:240]
+
+
+def extract_js_routes_ast(text: str, js_url: str) -> Dict[str, Any]:
+    """Explicit alias for the v7 lexer-backed route extractor."""
+    return extract_js_routes(text, js_url)
 def parse_sourcemap_routes(text: str, map_url: str, limit: int = 40) -> Dict[str, Any]:
     """Extract route-like paths and sources from a source map (bounded)."""
     sources: List[str] = []
@@ -1009,6 +1791,16 @@ def compare_openapi_observed(
                 url = str(item.get("url") or item.get("path") or "")
                 if not url:
                     continue
+                if item.get("reachable") is False:
+                    continue
+                raw_status = item.get("status")
+                if raw_status is not None and str(raw_status).strip() != "":
+                    try:
+                        st = int(raw_status)
+                    except Exception:
+                        st = None
+                    if st is not None and (st in (0, 404, 410) or st >= 500):
+                        continue
                 key = _normalize_route_key(method, url)
                 out.setdefault(key, {"method": method, "path": urlparse(url).path if url.startswith("http") else url.split("?", 1)[0], "url": url})
             elif isinstance(item, (list, tuple)) and len(item) >= 2:
@@ -1036,6 +1828,1227 @@ def compare_openapi_observed(
         },
     }
 
+
+
+# ---------------------------------------------------------------------------
+# v7 #1/#2/#3: historical URL comparison, framework fingerprints and safe
+# sensitive-file exposure inventory
+# ---------------------------------------------------------------------------
+def _iter_endpoint_records(obj: Any, origin: str = "") -> Iterator[Dict[str, Any]]:
+    if obj is None:
+        return
+    if isinstance(obj, Mapping):
+        if any(k in obj for k in ("endpoints", "urls", "observations", "items", "results")):
+            local_origin = str(obj.get("origin") or origin or "")
+            if "endpoints" in obj:
+                yield from _iter_endpoint_records(obj.get("endpoints"), local_origin)
+            if "observations" in obj:
+                yield from _iter_endpoint_records(obj.get("observations"), local_origin)
+            if "items" in obj and not isinstance(obj.get("items"), (str, bytes)):
+                yield from _iter_endpoint_records(obj.get("items"), local_origin)
+            if "results" in obj and isinstance(obj.get("results"), (list, tuple)):
+                yield from _iter_endpoint_records(obj.get("results"), local_origin)
+            if "urls" in obj:
+                urls_val = obj.get("urls")
+                if isinstance(urls_val, Mapping):
+                    yield from _iter_endpoint_records(list(urls_val.values()), local_origin)
+                elif isinstance(urls_val, (list, tuple, set)):
+                    yield from _iter_endpoint_records(urls_val, local_origin)
+            return
+        url = obj.get("url") or obj.get("path") or obj.get("endpoint") or obj.get("target")
+        if url:
+            method = str(obj.get("method") or "GET").upper()
+            if not str(url).startswith(("http://", "https://")) and origin:
+                url = urljoin(origin.rstrip("/") + "/", str(url))
+            yield {
+                "method": method,
+                "url": str(url),
+                "path": urlparse(str(url)).path or str(url).split("?", 1)[0],
+                "sources": list(obj.get("sources") or [])[:8],
+                "status": obj.get("status"),
+            }
+        return
+    if isinstance(obj, str):
+        url = obj if obj.startswith(("http://", "https://")) or not origin else urljoin(origin.rstrip("/") + "/", obj)
+        yield {"method": "GET", "url": url, "path": urlparse(url).path or url.split("?", 1)[0], "sources": [], "status": None}
+        return
+    if isinstance(obj, (list, tuple, set)):
+        for item in obj:
+            yield from _iter_endpoint_records(item, origin)
+
+
+def _collect_compare_records(obj: Any, default_origin: str = "") -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for rec in _iter_endpoint_records(obj, default_origin):
+        url = str(rec.get("url") or "")
+        if not url:
+            continue
+        method = str(rec.get("method") or "GET").upper()
+        key = _normalize_route_key(method, url)
+        path = rec.get("path") or (urlparse(url).path if url.startswith(("http://", "https://")) else url.split("?", 1)[0])
+        clean_url = _clean_url(url if url.startswith(("http://", "https://")) else (default_origin.rstrip("/") + "/" + url.lstrip("/") if default_origin else url))
+        existing = out.get(key)
+        if existing is None:
+            out[key] = {
+                "key": key,
+                "method": method,
+                "url": clean_url,
+                "path": path or "/",
+                "sources": list(rec.get("sources") or [])[:8],
+                "status": rec.get("status"),
+            }
+        else:
+            for src in rec.get("sources") or []:
+                if src not in existing["sources"]:
+                    existing["sources"].append(str(src)[:60])
+            if existing.get("status") is None and rec.get("status") is not None:
+                existing["status"] = rec.get("status")
+    return out
+
+
+def compare_current_historical_endpoints(
+    current: Any,
+    historical: Any,
+    *,
+    origin: str = "",
+    limit: int = 200,
+) -> Dict[str, Any]:
+    """Compare currently mapped/observed endpoints with historical URL hints.
+
+    Buckets are deterministic and normalized with the same dynamic/method route
+    key as OpenAPI diffing: ``new`` (historical-only, not currently
+    reachable/mapped), ``removed``/``current_only`` (current-only), and
+    ``matched``/``changed`` (present in both). Bodies are never involved.
+    """
+    try:
+        max_items = max(1, min(1000, int(limit or 200)))
+    except (TypeError, ValueError):
+        max_items = 200
+    default_origin = _origin(origin) if origin else ""
+    if not default_origin and isinstance(current, Mapping):
+        default_origin = _origin(str(current.get("origin") or ""))
+    if not default_origin and isinstance(historical, Mapping):
+        default_origin = _origin(str(historical.get("origin") or historical.get("host") or ""))
+    cur = _collect_compare_records(current, default_origin)
+    hist = _collect_compare_records(historical, default_origin)
+    cur_keys = set(cur)
+    hist_keys = set(hist)
+    matched_keys = sorted(cur_keys & hist_keys)
+    new_keys = sorted(hist_keys - cur_keys)
+    removed_keys = sorted(cur_keys - hist_keys)
+
+    new_items = [hist[k] for k in new_keys]
+    removed_items = [cur[k] for k in removed_keys]
+    matched: List[Dict[str, Any]] = []
+    changed: List[Dict[str, Any]] = []
+    for key in matched_keys:
+        c = cur[key]
+        h = hist[key]
+        entry = {
+            "key": key,
+            "method": c["method"],
+            "path": c["path"],
+            "url": c["url"],
+            "current_url": c["url"],
+            "historical_url": h["url"],
+            "current_path": c["path"],
+            "historical_path": h["path"],
+            "sources": sorted(set(c.get("sources") or []) | set(h.get("sources") or []))[:8],
+            "changed": c["url"] != h["url"],
+        }
+        matched.append(entry)
+        if entry["changed"]:
+            changed.append(entry)
+
+    # Same path but different method sets is also a deterministic change signal.
+    def path_methods(records: Mapping[str, Dict[str, Any]]) -> Dict[str, set]:
+        out: Dict[str, set] = {}
+        for rec in records.values():
+            path = str(rec.get("path") or "/").lower()
+            out.setdefault(path, set()).add(str(rec.get("method") or "GET").upper())
+        return out
+
+    cur_paths = path_methods(cur)
+    hist_paths = path_methods(hist)
+    changed_paths: List[Dict[str, Any]] = []
+    for path in sorted(set(cur_paths) & set(hist_paths)):
+        if cur_paths[path] != hist_paths[path]:
+            changed_paths.append(
+                {
+                    "path": path,
+                    "current_methods": sorted(cur_paths[path]),
+                    "historical_methods": sorted(hist_paths[path]),
+                    "reason": "method_set_changed",
+                }
+            )
+    if changed_paths and len(changed) < max_items:
+        changed.extend(changed_paths[: max(0, max_items - len(changed))])
+
+    return {
+        "current_count": len(cur),
+        "historical_count": len(hist),
+        "new": new_items[:max_items],
+        "historical_only": new_items[:max_items],
+        "removed": removed_items[:max_items],
+        "current_only": removed_items[:max_items],
+        "matched": matched[:max_items],
+        "changed": changed[:max_items],
+        "summary": {
+            "current": len(cur),
+            "historical": len(hist),
+            "new": len(new_items),
+            "historical_only": len(new_items),
+            "removed": len(removed_items),
+            "current_only": len(removed_items),
+            "matched": len(matched),
+            "changed": len(changed),
+            "unchanged": len(matched) - sum(1 for m in matched if m.get("changed")),
+            "truncated": len(new_items) > max_items or len(removed_items) > max_items or len(matched) > max_items,
+        },
+    }
+
+
+compare_endpoint_snapshots = compare_current_historical_endpoints
+compare_current_vs_historical = compare_current_historical_endpoints
+
+
+FRAMEWORK_DISPLAY_NAMES: Dict[str, str] = {
+    "nextjs": "Next.js",
+    "react": "React",
+    "spa": "SPA",
+    "vue": "Vue",
+    "angular": "Angular",
+    "express": "Express",
+    "django": "Django",
+    "flask": "Flask",
+    "fastapi": "FastAPI",
+    "spring": "Spring",
+    "laravel": "Laravel",
+    "rails": "Rails",
+    "wordpress": "WordPress",
+    "graphql": "GraphQL",
+    "aspnet": "ASP.NET",
+    "php": "PHP",
+    "drupal": "Drupal",
+}
+FRAMEWORK_PROBE_PATHS: Dict[str, List[str]] = {
+    "nextjs": [
+        "/_next/data",
+        "/_next/static/development/_buildManifest.js",
+        "/_next/static/_buildManifest.js",
+        "/api",
+    ],
+    "react": ["/manifest.json", "/asset-manifest.json", "/static/js/", "/api"],
+    "spa": ["/manifest.json", "/asset-manifest.json", "/api"],
+    "vue": ["/manifest.json", "/static/js/", "/api"],
+    "angular": ["/runtime.js", "/main.js", "/3rdpartylicenses.txt"],
+    "express": ["/api", "/api-docs", "/swagger.json"],
+    "django": ["/admin/", "/admin/login/", "/static/admin/css/base.css", "/__debug__/"],
+    "flask": ["/static/", "/console", "/api"],
+    "fastapi": ["/docs", "/redoc", "/openapi.json"],
+    "spring": ["/actuator", "/actuator/health", "/actuator/info", "/v3/api-docs", "/swagger-ui.html"],
+    "laravel": ["/telescope", "/horizon", "/api", "/storage/"],
+    "rails": ["/rails/info", "/rails/info/routes", "/assets/", "/api"],
+    "wordpress": ["/wp-json", "/wp-json/wp/v2", "/wp-login.php", "/xmlrpc.php", "/wp-admin/", "/readme.html"],
+    "graphql": ["/graphql", "/graphiql", "/api/graphql"],
+    "aspnet": ["/swagger", "/swagger/index.html", "/api", "/health"],
+    "php": ["/index.php", "/api"],
+    "drupal": ["/core/", "/user/login", "/node/1"],
+}
+
+
+def _headers_map(headers: Any) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if not headers:
+        return out
+    items: Iterable[Tuple[Any, Any]] = []
+    if isinstance(headers, Mapping):
+        items = headers.items()
+    elif isinstance(headers, (list, tuple)):
+        for part in headers:
+            if isinstance(part, Mapping):
+                items = list(items) + list(part.items())
+            elif isinstance(part, (list, tuple)) and len(part) >= 2:
+                items = list(items) + [(part[0], part[1])]
+    for key, value in items:
+        name = str(key or "").strip().lower()
+        if name and name not in ("cookie", "set-cookie"):
+            out[name] = str(value or "")
+    return out
+
+
+def _extract_cookie_names(headers: Any, cookies: Any = None) -> List[str]:
+    names: set = set()
+    if isinstance(cookies, Mapping):
+        names.update(str(k).lower() for k in cookies.keys())
+    elif isinstance(cookies, (list, tuple, set)):
+        for item in cookies:
+            names.add(str(item).split("=", 1)[0].strip().lower())
+    elif isinstance(cookies, str):
+        for part in re.split(r"[;,]", cookies):
+            if "=" in part:
+                names.add(part.split("=", 1)[0].strip().lower())
+    header_items: List[Tuple[str, str]] = []
+    if isinstance(headers, Mapping):
+        header_items = [(str(k), str(v)) for k, v in headers.items()]
+    elif isinstance(headers, (list, tuple)):
+        for part in headers:
+            if isinstance(part, Mapping):
+                header_items.extend((str(k), str(v)) for k, v in part.items())
+            elif isinstance(part, (list, tuple)) and len(part) >= 2:
+                header_items.append((str(part[0]), str(part[1])))
+    for key, value in header_items:
+        low = key.lower()
+        if low == "cookie":
+            for part in value.split(";"):
+                if "=" in part:
+                    names.add(part.split("=", 1)[0].strip().lower())
+        elif low == "set-cookie":
+            first = value.split(";", 1)[0]
+            if "=" in first:
+                names.add(first.split("=", 1)[0].strip().lower())
+    return sorted(n for n in names if n)
+
+
+def detect_frameworks(
+    *,
+    headers: Any = None,
+    html: str = "",
+    js: str = "",
+    api_paths: Any = None,
+    urls: Any = None,
+    cookies: Any = None,
+    origin: str = "",
+    limit: int = 32,
+) -> Dict[str, Any]:
+    """Passive framework-specific surface identification.
+
+    Fingerprints headers, HTML, JavaScript, cookie names and observed API
+    paths, returning deterministic framework ids, confidence, evidence and
+    framework-specific probe paths (including same-origin probe candidates).
+    No network requests are made here.
+    """
+    hdr = _headers_map(headers)
+    h_blob = " ".join(f"{k}: {v}" for k, v in sorted(hdr.items())).lower()
+    html_l = str(html or "")[:300000].lower()
+    js_l = str(js or "")[:300000].lower()
+    path_values: List[str] = []
+    if isinstance(api_paths, str):
+        path_values.append(api_paths)
+    elif api_paths:
+        try:
+            path_values.extend(str(p) for p in api_paths)
+        except TypeError:
+            pass
+    if isinstance(urls, str):
+        path_values.append(urls)
+    elif urls:
+        try:
+            path_values.extend(str(u) for u in urls)
+        except TypeError:
+            pass
+    api_l = " ".join(path_values).lower()
+    cookie_names = _extract_cookie_names(headers, cookies)
+    cookies_l = " ".join(cookie_names)
+    all_l = " ".join((h_blob, html_l, js_l, api_l, cookies_l))
+
+    scores: Dict[str, float] = {}
+    evidence: Dict[str, List[str]] = {}
+
+    def sig(framework: str, weight: float, ev: str) -> None:
+        old = scores.get(framework, 0.0)
+        scores[framework] = 1.0 - (1.0 - old) * (1.0 - max(0.0, min(0.99, weight)))
+        bucket = evidence.setdefault(framework, [])
+        if ev not in bucket and len(bucket) < 8:
+            bucket.append(ev[:160])
+
+    # Next.js
+    if "x-powered-by" in hdr and "next.js" in hdr["x-powered-by"].lower():
+        sig("nextjs", 0.9, "header:x-powered-by Next.js")
+    if any(k.startswith("x-nextjs") for k in hdr):
+        sig("nextjs", 0.75, "header:x-nextjs-*")
+    if any(tok in html_l for tok in ("__next_data__", 'id="__next"', "/_next/static/")):
+        sig("nextjs", 0.8, "html:_next/__NEXT_DATA__")
+    if any(tok in api_l for tok in ("/_next/", "/_next/data")):
+        sig("nextjs", 0.65, "path:_next")
+    if "__next" in js_l and ("next" in js_l):
+        sig("nextjs", 0.35, "js:__next")
+
+    # React / SPA
+    if any(tok in all_l for tok in ("data-reactroot", "data-reactid", "__react_fiber", "reactdom", "react.production", "react.development", "react.createelement", "createroot(")):
+        sig("react", 0.82, "react signature")
+    if re.search(r"<script[^>]+(?:react|react-dom|app\.[a-z0-9]+\.js)", html_l):
+        sig("react", 0.45, "script:react/bundle")
+    if "data-react" in html_l or "react" in js_l and any(tok in js_l for tok in ("createelement", "usestate", "react")):
+        sig("react", 0.3, "react runtime hint")
+    if any(tok in html_l for tok in ('id="root"', "id='root'", 'id="app"', "id='app'")):
+        if "<script" in html_l:
+            sig("spa", 0.4, "html:root mount + script")
+        if any(tok in all_l for tok in ("react", "vue", "angular", "svelte", "webpack", "vite")):
+            sig("spa", 0.25, "frontend bundle hint")
+
+    # Vue / Angular
+    if any(tok in all_l for tok in ("data-v-", "__vue__", "vue.runtime", "vue.min.js", "vue.global")):
+        sig("vue", 0.75, "vue marker")
+    if "createapp(" in js_l and "vue" in js_l:
+        sig("vue", 0.45, "js:createApp")
+    if "ng-version" in html_l:
+        sig("angular", 0.9, "html:ng-version")
+    if "ng-app" in html_l or "ng-controller" in html_l:
+        sig("angular", 0.72, "html:ng-app")
+    if "zone.js" in js_l or "angular" in js_l:
+        sig("angular", 0.5, "js:angular/zone.js")
+    if any(tok in api_l for tok in ("/runtime.js", "/main.js", "/3rdpartylicenses.txt")):
+        sig("angular", 0.3, "path:angular bundles")
+
+    # Express
+    if "x-powered-by" in hdr and "express" in hdr["x-powered-by"].lower():
+        sig("express", 0.92, "header:x-powered-by Express")
+    if "connect.sid" in cookies_l:
+        sig("express", 0.75, "cookie:connect.sid")
+    if any(tok in (html_l + " " + js_l) for tok in ("cannot get /", "cannot post /")):
+        sig("express", 0.55, "body:express 404")
+
+    # Django / Flask / FastAPI
+    if "csrftoken" in cookies_l:
+        sig("django", 0.72, "cookie:csrftoken")
+    if any(tok in all_l for tok in ("csrfmiddlewaretoken", "disallowedhost", "csrf verification failed", "django")):
+        sig("django", 0.72, "django marker")
+    if "gunicorn" in h_blob and ("django" in all_l or "csrftoken" in cookies_l):
+        sig("django", 0.3, "header:gunicorn + django")
+    if "werkzeug" in h_blob:
+        sig("flask", 0.9, "header:Werkzeug")
+    if "the debugger is active" in all_l or "werkzeug debugger" in all_l:
+        sig("flask", 0.8, "body:Werkzeug debugger")
+    if "flask" in all_l:
+        sig("flask", 0.55, "flask marker")
+    if "fastapi" in html_l or ("swagger ui" in html_l and ("openapi.json" in html_l or "fastapi" in html_l)):
+        sig("fastapi", 0.88, "html:FastAPI Swagger UI")
+    if "fastapi" in all_l:
+        sig("fastapi", 0.5, "fastapi marker")
+    if "uvicorn" in h_blob:
+        sig("fastapi", 0.3, "header:uvicorn")
+    if "/docs" in api_l and ("/openapi.json" in api_l or "/redoc" in api_l):
+        sig("fastapi", 0.55, "path:/docs+/openapi.json")
+
+    # Spring
+    if "x-application-context" in hdr or "x-spring" in h_blob:
+        sig("spring", 0.92, "header:x-application-context")
+    if any(tok in all_l for tok in ("whitelabel error page", "springframework", "spring boot", "org.springframework")):
+        sig("spring", 0.8, "body:Spring marker")
+    if "jsessionid" in cookies_l:
+        sig("spring", 0.55, "cookie:JSESSIONID")
+    if any(tok in api_l for tok in ("/actuator", "/v3/api-docs", "/swagger-ui.html")):
+        sig("spring", 0.6, "path:Spring probe path")
+
+    # Laravel / Rails
+    if "laravel_session" in cookies_l:
+        sig("laravel", 0.95, "cookie:laravel_session")
+    if "laravel" in all_l:
+        sig("laravel", 0.62, "laravel marker")
+    if "xsrf-token" in cookies_l and "laravel" in all_l:
+        sig("laravel", 0.2, "cookie:XSRF-TOKEN")
+    if "_rails_session" in cookies_l or "rails_session" in cookies_l:
+        sig("rails", 0.9, "cookie:rails session")
+    if "_session_id" in cookies_l:
+        sig("rails", 0.45, "cookie:_session_id")
+    if "x-runtime" in hdr and "x-request-id" in hdr:
+        sig("rails", 0.55, "header:x-runtime+x-request-id")
+    if any(tok in all_l for tok in ("csrf-param", "authenticity_token", "rails")):
+        sig("rails", 0.5, "rails marker")
+    if any(tok in api_l for tok in ("/rails/info", "/rails/info/routes")):
+        sig("rails", 0.4, "path:rails info")
+
+    # WordPress / Drupal / ASP.NET / PHP
+    if any(tok in all_l for tok in ("wp-content", "wp-includes", "wp-json", "wordpress")):
+        sig("wordpress", 0.92, "wordpress marker")
+    if "wp-settings" in cookies_l or "wordpress_" in cookies_l:
+        sig("wordpress", 0.9, "cookie:wordpress")
+    if "/wp-json" in api_l or "/xmlrpc.php" in api_l:
+        sig("wordpress", 0.75, "path:wp-json/xmlrpc")
+    if "x-generator" in hdr and "drupal" in hdr["x-generator"].lower():
+        sig("drupal", 0.9, "header:x-generator Drupal")
+    if "drupal" in all_l or "sites/default/files" in all_l:
+        sig("drupal", 0.68, "drupal marker")
+    if "x-aspnet-version" in hdr or "asp.net" in hdr.get("x-powered-by", "").lower():
+        sig("aspnet", 0.94, "header:ASP.NET")
+    if "asp.net_sessionid" in cookies_l or "aspsessionid" in cookies_l:
+        sig("aspnet", 0.88, "cookie:ASP.NET session")
+    if "__viewstate" in html_l:
+        sig("aspnet", 0.85, "html:__VIEWSTATE")
+    if "x-powered-by" in hdr and "php" in hdr["x-powered-by"].lower():
+        sig("php", 0.85, "header:x-powered-by PHP")
+    if "phpsessid" in cookies_l:
+        sig("php", 0.55, "cookie:PHPSESSID")
+
+    # GraphQL
+    if any(tok in api_l for tok in ("/graphql", "/graphiql", "/graphql/schema")):
+        sig("graphql", 0.82, "path:/graphql")
+    if "graphiql" in all_l or "__schema" in all_l:
+        sig("graphql", 0.75, "graphql schema/graphiql marker")
+    if "application/graphql" in h_blob:
+        sig("graphql", 0.8, "header:application/graphql")
+
+    selected: List[Dict[str, Any]] = []
+    for fw, score in scores.items():
+        confidence = round(min(0.99, max(0.0, score)), 2)
+        if confidence < 0.3:
+            continue
+        probes = list(FRAMEWORK_PROBE_PATHS.get(fw) or [])
+        selected.append(
+            {
+                "id": fw,
+                "name": FRAMEWORK_DISPLAY_NAMES.get(fw, fw),
+                "confidence": confidence,
+                "evidence": evidence.get(fw, [])[:8],
+                "probe_paths": probes,
+            }
+        )
+    selected.sort(key=lambda item: (-float(item["confidence"]), str(item["id"])))
+    norm_origin = _origin(origin) if origin else ""
+    try:
+        max_probes = max(1, min(100, int(limit or 32)))
+    except (TypeError, ValueError):
+        max_probes = 32
+    probe_candidates: List[Dict[str, Any]] = []
+    seen_probe: set = set()
+    for fw in selected:
+        for path in fw.get("probe_paths") or []:
+            if len(probe_candidates) >= max_probes:
+                break
+            key = str(path)
+            if key in seen_probe:
+                continue
+            seen_probe.add(key)
+            cancelled = _is_dangerous_path(key)
+            if cancelled:
+                continue
+            entry = {
+                "path": key,
+                "framework": fw["id"],
+                "source": f"framework:{fw['id']}",
+                "confidence": fw["confidence"],
+            }
+            if norm_origin:
+                entry["url"] = _clean_url(norm_origin.rstrip("/") + key)
+            probe_candidates.append(entry)
+        if len(probe_candidates) >= max_probes:
+            break
+    return {
+        "frameworks": selected,
+        "ids": [fw["id"] for fw in selected],
+        "count": len(selected),
+        "summary": {fw["id"]: fw["confidence"] for fw in selected},
+        "probe_candidates": probe_candidates,
+        "safety": "passive fingerprinting only; probe candidates are same-origin GET paths",
+    }
+
+
+def _exp_candidate(path: str, kind: str, expected_types: Sequence[str], description: str = "") -> Dict[str, Any]:
+    return {
+        "path": path,
+        "kind": kind,
+        "expected_types": tuple(t.lower() for t in expected_types),
+        "description": description,
+    }
+
+
+SENSITIVE_FILE_CANDIDATES: Tuple[Dict[str, Any], ...] = (
+    # Configuration artifacts
+    _exp_candidate("/.env", "config", ("text/plain", "application/octet-stream"), "dotenv config"),
+    _exp_candidate("/.env.local", "config", ("text/plain", "application/octet-stream"), "local dotenv config"),
+    _exp_candidate("/.env.production", "config", ("text/plain", "application/octet-stream"), "production dotenv"),
+    _exp_candidate("/.env.development", "config", ("text/plain", "application/octet-stream"), "development dotenv"),
+    _exp_candidate("/config.json", "config", ("application/json", "text/plain"), "JSON config"),
+    _exp_candidate("/config.yml", "config", ("application/yaml", "text/yaml", "text/plain"), "YAML config"),
+    _exp_candidate("/config.yaml", "config", ("application/yaml", "text/yaml", "text/plain"), "YAML config"),
+    _exp_candidate("/config.php", "config", ("text/plain", "text/x-php", "application/x-httpd-php"), "PHP config"),
+    _exp_candidate("/settings.py", "config", ("text/plain", "text/x-python"), "Python settings"),
+    _exp_candidate("/web.config", "config", ("application/xml", "text/xml", "text/plain"), "ASP.NET config"),
+    _exp_candidate("/appsettings.json", "config", ("application/json", "text/plain"), "ASP.NET settings"),
+    _exp_candidate("/application.properties", "config", ("text/plain",), "Spring properties"),
+    _exp_candidate("/application.yml", "config", ("application/yaml", "text/yaml", "text/plain"), "Spring YAML"),
+    _exp_candidate("/.npmrc", "config", ("text/plain",), "npm config"),
+    _exp_candidate("/.yarnrc", "config", ("text/plain",), "yarn config"),
+    # Source-control metadata
+    _exp_candidate("/.git/HEAD", "source-control", ("text/plain", "application/octet-stream"), "git HEAD"),
+    _exp_candidate("/.git/config", "source-control", ("text/plain", "application/octet-stream"), "git config"),
+    _exp_candidate("/.git/index", "source-control", ("application/octet-stream", "application/x-git-index"), "git index"),
+    _exp_candidate("/.git/logs/HEAD", "source-control", ("text/plain", "application/octet-stream"), "git reflog"),
+    _exp_candidate("/.svn/entries", "source-control", ("text/plain",), "Subversion entries"),
+    _exp_candidate("/.svn/wc.db", "source-control", ("application/octet-stream", "application/x-sqlite3"), "Subversion db"),
+    _exp_candidate("/.hg/requires", "source-control", ("text/plain",), "Mercurial requires"),
+    _exp_candidate("/.bzr/README", "source-control", ("text/plain",), "Bazaar metadata"),
+    _exp_candidate("/.DS_Store", "source-control", ("application/octet-stream",), "macOS metadata"),
+    # Deployment/build artifacts
+    _exp_candidate("/package.json", "deployment", ("application/json", "text/plain"), "Node manifest"),
+    _exp_candidate("/package-lock.json", "deployment", ("application/json", "text/plain"), "npm lockfile"),
+    _exp_candidate("/yarn.lock", "deployment", ("text/plain",), "yarn lockfile"),
+    _exp_candidate("/composer.json", "deployment", ("application/json", "text/plain"), "Composer manifest"),
+    _exp_candidate("/composer.lock", "deployment", ("application/json", "text/plain"), "Composer lock"),
+    _exp_candidate("/Gemfile", "deployment", ("text/plain",), "Ruby Gemfile"),
+    _exp_candidate("/Gemfile.lock", "deployment", ("text/plain",), "Ruby lockfile"),
+    _exp_candidate("/requirements.txt", "deployment", ("text/plain",), "Python requirements"),
+    _exp_candidate("/Dockerfile", "deployment", ("text/plain",), "Docker build file"),
+    _exp_candidate("/docker-compose.yml", "deployment", ("application/yaml", "text/yaml", "text/plain"), "Compose file"),
+    _exp_candidate("/docker-compose.yaml", "deployment", ("application/yaml", "text/yaml", "text/plain"), "Compose file"),
+    _exp_candidate("/Procfile", "deployment", ("text/plain",), "Procfile"),
+    _exp_candidate("/procfile", "deployment", ("text/plain",), "Procfile"),
+    _exp_candidate("/Makefile", "deployment", ("text/plain",), "Makefile"),
+    _exp_candidate("/build.gradle", "deployment", ("text/plain",), "Gradle build"),
+    _exp_candidate("/pom.xml", "deployment", ("application/xml", "text/xml", "text/plain"), "Maven POM"),
+    _exp_candidate("/webpack.config.js", "deployment", ("application/javascript", "text/javascript", "text/plain"), "webpack config"),
+    _exp_candidate("/vite.config.js", "deployment", ("application/javascript", "text/javascript", "text/plain"), "Vite config"),
+    _exp_candidate("/tsconfig.json", "deployment", ("application/json", "text/plain"), "TypeScript config"),
+    # Backups / archives / database dumps
+    _exp_candidate("/backup.zip", "backup", ("application/zip", "application/x-zip-compressed", "application/octet-stream"), "backup archive"),
+    _exp_candidate("/site.zip", "backup", ("application/zip", "application/x-zip-compressed", "application/octet-stream"), "site archive"),
+    _exp_candidate("/www.zip", "backup", ("application/zip", "application/x-zip-compressed", "application/octet-stream"), "www archive"),
+    _exp_candidate("/app.zip", "backup", ("application/zip", "application/x-zip-compressed", "application/octet-stream"), "app archive"),
+    _exp_candidate("/backup.tar.gz", "backup", ("application/gzip", "application/x-gzip", "application/octet-stream"), "compressed archive"),
+    _exp_candidate("/backup.tar", "backup", ("application/x-tar", "application/octet-stream"), "tar archive"),
+    _exp_candidate("/backup.rar", "backup", ("application/vnd.rar", "application/x-rar-compressed", "application/octet-stream"), "rar archive"),
+    _exp_candidate("/backup.sql", "backup", ("text/plain", "application/sql"), "SQL dump"),
+    _exp_candidate("/dump.sql", "backup", ("text/plain", "application/sql"), "SQL dump"),
+    _exp_candidate("/database.sql", "backup", ("text/plain", "application/sql"), "SQL dump"),
+    _exp_candidate("/db.sql", "backup", ("text/plain", "application/sql"), "SQL dump"),
+    _exp_candidate("/app.bak", "backup", ("text/plain", "application/octet-stream"), "backup file"),
+    _exp_candidate("/index.php.bak", "backup", ("text/plain", "application/octet-stream"), "PHP backup"),
+    _exp_candidate("/config.php.bak", "backup", ("text/plain", "application/octet-stream"), "PHP config backup"),
+    _exp_candidate("/config.yml.bak", "backup", ("text/plain", "application/octet-stream"), "config backup"),
+    _exp_candidate("/.env.bak", "backup", ("text/plain", "application/octet-stream"), "dotenv backup"),
+    _exp_candidate("/wp-config.php.bak", "backup", ("text/plain", "application/octet-stream"), "WP config backup"),
+    # Accidentally published documents
+    _exp_candidate("/README.md", "document", ("text/markdown", "text/plain"), "README"),
+    _exp_candidate("/readme.md", "document", ("text/markdown", "text/plain"), "README"),
+    _exp_candidate("/CHANGELOG.md", "document", ("text/markdown", "text/plain"), "changelog"),
+    _exp_candidate("/changelog.md", "document", ("text/markdown", "text/plain"), "changelog"),
+    _exp_candidate("/LICENSE", "document", ("text/plain",), "license"),
+    _exp_candidate("/internal.pdf", "document", ("application/pdf",), "internal PDF"),
+    _exp_candidate("/confidential.pdf", "document", ("application/pdf",), "confidential PDF"),
+    _exp_candidate("/private.pdf", "document", ("application/pdf",), "private PDF"),
+    _exp_candidate("/report.pdf", "document", ("application/pdf",), "report PDF"),
+    _exp_candidate("/financial-report.pdf", "document", ("application/pdf",), "financial PDF"),
+    _exp_candidate("/export.csv", "document", ("text/csv", "application/csv", "text/plain"), "CSV export"),
+    _exp_candidate("/users.csv", "document", ("text/csv", "application/csv", "text/plain"), "user CSV export"),
+    _exp_candidate("/contacts.csv", "document", ("text/csv", "application/csv", "text/plain"), "contacts CSV"),
+    _exp_candidate("/draft.docx", "document", ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/zip", "application/octet-stream"), "draft document"),
+    _exp_candidate("/meeting-notes.docx", "document", ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/zip", "application/octet-stream"), "meeting notes"),
+    _exp_candidate("/contacts.xlsx", "document", ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/zip", "application/octet-stream"), "contacts spreadsheet"),
+    _exp_candidate("/docs/", "document", ("text/html", "application/json"), "docs directory"),
+    # API specs / docs
+    _exp_candidate("/swagger.json", "api-spec", ("application/json", "text/plain"), "OpenAPI spec"),
+    _exp_candidate("/openapi.json", "api-spec", ("application/json", "text/plain"), "OpenAPI spec"),
+    _exp_candidate("/swagger.yaml", "api-spec", ("application/yaml", "text/yaml", "text/plain"), "OpenAPI YAML"),
+    _exp_candidate("/openapi.yaml", "api-spec", ("application/yaml", "text/yaml", "text/plain"), "OpenAPI YAML"),
+    _exp_candidate("/api-docs", "api-spec", ("application/json", "text/html", "text/plain"), "API docs"),
+    _exp_candidate("/v2/api-docs", "api-spec", ("application/json", "text/plain"), "Swagger 2 docs"),
+    _exp_candidate("/v3/api-docs", "api-spec", ("application/json", "text/plain"), "OpenAPI 3 docs"),
+    _exp_candidate("/swagger-ui.html", "api-spec", ("text/html",), "Swagger UI"),
+)
+
+
+def _exposure_json_obj(text: str) -> Optional[Any]:
+    raw = (text or "").strip()
+    if not raw.startswith(("{", "[")):
+        return None
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+def _exposure_signature_match(desc: Mapping[str, Any], prefix: bytes, content_type: str = "") -> str:
+    """Return a benign signature label or '' for an exposure candidate prefix.
+
+    The prefix is used only for this classification and is never retained.
+    """
+    if not prefix:
+        return ""
+    ctype = str(content_type or "").lower()
+    path = str(desc.get("path") or "").lower()
+    kind = str(desc.get("kind") or "").lower()
+    text = prefix[:4096].decode("utf-8", "ignore")
+    low_text = text.lower()
+    if path.startswith("/.env") or "/.env." in path:
+        if re.search(r"(?m)^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_.]*\s*=\s*\S+", text):
+            return "dotenv_assignment"
+    if path.endswith("/.git/head"):
+        if re.search(r"(?m)^(?:ref:\s+\S+|[0-9a-f]{40})\s*$", text):
+            return "git_head_ref"
+    if path.endswith("/.git/config"):
+        if re.search(r"(?m)^\s*\[(?:core|remote|branch|user)\b", text):
+            return "git_config_section"
+    if path.endswith("/.git/index"):
+        if prefix[:4] == b"DIRC":
+            return "git_index_magic"
+    if path.endswith("/.git/logs/head"):
+        if re.search(r"(?m)^[0-9a-f]{40}\s", text):
+            return "git_reflog_entry"
+    if path.endswith("/.svn/wc.db") or path.endswith("/.hg/requires") or path.endswith("/.bzr/readme"):
+        if prefix.startswith(b"SQLite format 3") or "revlog" in low_text or "bazaar" in low_text or "bzr" in low_text:
+            return "scm_metadata"
+    if path.endswith("/.svn/entries"):
+        if text.strip() and ("dir" in low_text or re.match(r"^\s*\d+", text)):
+            return "svn_entries"
+    if path.endswith("/.ds_store"):
+        if len(prefix) >= 8 and prefix[:4] == b"\x00\x00\x00\x01":
+            return "ds_store_magic"
+    if path.endswith(("package.json", "package-lock.json", "composer.json", "composer.lock", "appsettings.json", "tsconfig.json", "config.json")):
+        obj = _exposure_json_obj(text)
+        if isinstance(obj, dict):
+            if path.endswith("package.json") and any(k in obj for k in ("name", "version", "scripts", "dependencies")):
+                return "package_json"
+            if path.endswith("composer.json") and any(k in obj for k in ("name", "require", "autoload")):
+                return "composer_json"
+            if "lockfileversion" in low_text or path.endswith("package-lock.json"):
+                return "json_lockfile"
+            if path.endswith("tsconfig.json") and "compileroptions" in low_text:
+                return "tsconfig_json"
+            if obj:
+                return "json_object"
+    if path.endswith("yarn.lock"):
+        if "yarn lockfile" in low_text or re.search(r"(?m)^[^\s#]+@[^:]+:\s*$", text):
+            return "yarn_lockfile"
+    if path.endswith("gemfile"):
+        if "rubygems" in low_text or re.search(r"(?m)^\s*(?:gem|source)\s+['\"]", text):
+            return "gemfile"
+    if path.endswith("gemfile.lock"):
+        if "gem" in low_text and "dependencies" in low_text or "GEM" in text:
+            return "gemfile_lock"
+    if path.endswith("requirements.txt"):
+        if re.search(r"(?m)^\s*[A-Za-z0-9_.-]+(?:\[[^\]]+\])?(?:[=<>~!]=?[^\s]+)?\s*$", text):
+            return "requirements_txt"
+    if path.endswith("dockerfile"):
+        if re.search(r"(?im)^\s*FROM\s+[^\s#]+", text):
+            return "dockerfile_from"
+        if re.search(r"(?m)^\s*(?:RUN|CMD|ENTRYPOINT|COPY|WORKDIR)\s+", text):
+            return "dockerfile_instruction"
+    if path.endswith(("docker-compose.yml", "docker-compose.yaml")):
+        if re.search(r"(?im)^\s*services\s*:", text):
+            return "compose_services"
+        if re.search(r"(?im)^\s*version\s*:", text) and "services" in low_text:
+            return "compose_file"
+    if path.endswith(("procfile",)):
+        if re.search(r"(?m)^[A-Za-z0-9_-]+:\s*\S+", text):
+            return "procfile_process"
+    if path.endswith("makefile"):
+        if re.search(r"(?m)^[A-Za-z0-9_.-]+\s*:\s*(?:$|[A-Za-z])", text):
+            return "makefile_target"
+    if path.endswith("build.gradle"):
+        if re.search(r"(?m)^\s*(?:plugins|dependencies|repositories)\s*\{", text):
+            return "gradle_build"
+    if path.endswith("pom.xml"):
+        if "<project" in text and "<modelVersion" in text or "<artifactId" in text:
+            return "maven_pom"
+    if path.endswith(("webpack.config.js", "vite.config.js")):
+        if any(tok in low_text for tok in ("defineconfig", "module.exports", "export default", "plugins")):
+            return "bundler_config"
+    if path.endswith("config.json") or path.endswith(("config.yml", "config.yaml")):
+        if isinstance(_exposure_json_obj(text), dict):
+            return "json_object"
+        if re.search(r"(?im)^\s*[A-Za-z0-9_.-]+\s*:\s*\S+", text):
+            return "yaml_config"
+    if path.endswith(("config.php", "settings.py")):
+        if "<?php" in low_text or re.search(r"(?m)^\s*\$[A-Za-z_][A-Za-z0-9_]*\s*=", text):
+            return "php_config"
+        if re.search(r"(?m)^\s*(?:DEBUG|SECRET_KEY|INSTALLED_APPS|DATABASES|ALLOWED_HOSTS)\s*=", text):
+            return "python_settings"
+    if path.endswith("web.config"):
+        if "<configuration" in low_text or "<system.web" in low_text:
+            return "web_config_xml"
+    if path.endswith("application.properties") or path.endswith(".npmrc") or path.endswith(".yarnrc"):
+        if re.search(r"(?m)^\s*[A-Za-z0-9_.-]+\s*=\s*\S+", text) or re.search(r"(?m)^\s*registry\s*=", text):
+            return "key_value_config"
+    if path.endswith("application.yml") or path.endswith(".env.bak") or path.endswith("config.yml.bak"):
+        if re.search(r"(?m)^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_.-]*\s*[:=]\s*\S+", text):
+            return "key_value_config"
+    if path.endswith((".zip", ".docx", ".xlsx")):
+        if prefix[:4] == b"PK\x03\x04":
+            return "zip_magic"
+    if path.endswith((".tar.gz", ".tgz", ".gz")):
+        if prefix[:2] == b"\x1f\x8b":
+            return "gzip_magic"
+    if path.endswith(".tar"):
+        if len(prefix) > 262 and prefix[257:262] == b"ustar":
+            return "tar_magic"
+    if path.endswith(".rar"):
+        if prefix.startswith(b"Rar!\x1a\x07"):
+            return "rar_magic"
+    if path.endswith(".sql"):
+        if re.search(r"(?i)(?:CREATE\s+TABLE|INSERT\s+INTO|DROP\s+TABLE|--\s+(?:MySQL|PostgreSQL)\s+dump|SQLite\s+format)", text):
+            return "sql_dump"
+    if path.endswith(".bak"):
+        if prefix[:4] == b"PK\x03\x04":
+            return "zip_magic"
+        if "<?php" in low_text or re.search(r"(?m)^\s*[A-Za-z_][A-Za-z0-9_.]*\s*=", text) or re.search(r"(?m)^\s*\[[A-Za-z_]+\]", text):
+            return "config_or_code_backup"
+    if path.endswith(".pdf"):
+        if prefix[:5] == b"%PDF-":
+            return "pdf_magic"
+    if path.endswith(".csv"):
+        lines = [ln for ln in text.splitlines()[:4] if ln.strip()]
+        if len(lines) >= 2 and ("," in lines[0] or ";" in lines[0] or "\t" in lines[0]):
+            return "csv_rows"
+        if "text/csv" in ctype or "application/csv" in ctype:
+            return "csv_content_type"
+    if path.endswith(("readme.md", "changelog.md")):
+        if text.lstrip().startswith("#") or re.search(r"(?im)^#+\s+\S+", text):
+            return "markdown_document"
+    if path.endswith("/license"):
+        if "license" in low_text or "permission is hereby granted" in low_text:
+            return "license_text"
+    if path.endswith("/docs/"):
+        if "index of /" in low_text or "<title>index of" in low_text or "<title>docs" in low_text:
+            return "directory_index"
+    if path.endswith(("swagger.json", "openapi.json", "api-docs", "v2/api-docs", "v3/api-docs")):
+        obj = _exposure_json_obj(text)
+        if isinstance(obj, dict) and any(k in obj for k in ("openapi", "swagger", "paths")):
+            return "openapi_json"
+        if any(tok in low_text for tok in ("swagger-ui", "swagger ui", "openapi")):
+            return "api_docs_marker"
+    if path.endswith(("swagger.yaml", "openapi.yaml")):
+        if re.search(r"(?im)^\s*(?:openapi|swagger)\s*:\s*\S+", text) or re.search(r"(?im)^\s*paths\s*:", text):
+            return "openapi_yaml"
+    if path.endswith("swagger-ui.html"):
+        if "swagger-ui" in low_text or "swagger ui" in low_text:
+            return "swagger_ui"
+    if kind == "document" and text and not _is_html_response(ctype, text):
+        if len(text) > 20:
+            return "non_html_document"
+    return ""
+
+
+def _bounded_probe_prefix(obj: Any, max_bytes: int = 2048) -> Optional[bytes]:
+    if obj is None:
+        return None
+    if isinstance(obj, (bytes, bytearray)):
+        return bytes(obj[:max_bytes])
+    if isinstance(obj, str):
+        return obj[:max_bytes].encode("utf-8", "replace")
+    raw = getattr(obj, "prefix", None)
+    if isinstance(raw, (bytes, bytearray, str)):
+        return _bounded_probe_prefix(raw, max_bytes=max_bytes)
+    iter_content = getattr(obj, "iter_content", None)
+    if callable(iter_content):
+        chunks: List[bytes] = []
+        total = 0
+        try:
+            try:
+                it = iter_content(chunk_size=min(512, max_bytes))
+            except TypeError:
+                it = iter_content()
+            for chunk in it:
+                if not chunk:
+                    continue
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8", "replace")
+                take = bytes(chunk[: max_bytes - total])
+                chunks.append(take)
+                total += len(take)
+                if total >= max_bytes:
+                    break
+        except Exception:
+            pass
+        return b"".join(chunks)[:max_bytes]
+    for attr in ("content", "text"):
+        raw = getattr(obj, attr, None)
+        if isinstance(raw, (bytes, bytearray, str)):
+            return _bounded_probe_prefix(raw, max_bytes=max_bytes)
+    return None
+
+
+def _invoke_exposure_probe(cb: Any, url: str, method: str, timeout: float, headers: Optional[Mapping[str, str]] = None) -> Any:
+    import inspect as _inspect
+
+    try:
+        sig = _inspect.signature(cb)
+    except (TypeError, ValueError):
+        return cb(url)
+    kwargs: Dict[str, Any] = {}
+    for name, param in sig.parameters.items():
+        if name == "method":
+            kwargs["method"] = method
+        elif name == "timeout":
+            kwargs["timeout"] = timeout
+        elif name in ("headers", "request_headers"):
+            kwargs["headers"] = dict(headers or {})
+    positional = 0
+    for param in sig.parameters.values():
+        if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD):
+            positional += 1
+        elif param.kind == param.VAR_POSITIONAL:
+            positional += 1
+    if positional == 0:
+        return cb()
+    return cb(url, **kwargs)
+
+
+def _parse_exposure_probe_result(result: Any, method: str, max_bytes: int = 2048) -> Dict[str, Any]:
+    meta: Dict[str, Any] = {
+        "status": None,
+        "headers": {},
+        "content_type": "",
+        "content_length": None,
+        "prefix": None,
+        "method": str(method or "HEAD").upper(),
+        "error": "",
+    }
+    if result is None:
+        meta["error"] = "empty_probe_result"
+        return meta
+    if isinstance(result, bool):
+        meta["status"] = 200 if result else 0
+        return meta
+    if isinstance(result, int):
+        meta["status"] = result
+        return meta
+    if isinstance(result, Mapping):
+        status = result.get("status", result.get("status_code", result.get("http_status")))
+        try:
+            meta["status"] = int(status) if status is not None else None
+        except (TypeError, ValueError):
+            meta["status"] = None
+        hdrs = result.get("headers") or {}
+        if isinstance(hdrs, Mapping):
+            meta["headers"] = {str(k).lower(): str(v) for k, v in hdrs.items() if str(k).lower() in (
+                "content-type", "content-length", "content-range", "location", "server",
+                "x-powered-by", "last-modified", "etag",
+            )}
+        meta["content_type"] = str(
+            result.get("content_type") or meta["headers"].get("content-type") or ""
+        ).lower()[:200]
+        clen = result.get("content_length", meta["headers"].get("content-length"))
+        if clen is not None:
+            try:
+                meta["content_length"] = int(clen)
+            except (TypeError, ValueError):
+                meta["content_length"] = None
+        for key in ("prefix", "body", "text", "content"):
+            if key in result and result.get(key) is not None:
+                val = result.get(key)
+                if isinstance(val, str):
+                    meta["prefix"] = val[:max_bytes].encode("utf-8", "replace")
+                elif isinstance(val, (bytes, bytearray)):
+                    meta["prefix"] = bytes(val[:max_bytes])
+                break
+        if result.get("method"):
+            meta["method"] = str(result.get("method")).upper()[:10]
+        if result.get("error"):
+            meta["error"] = str(result.get("error"))[:120]
+        return meta
+    status = getattr(result, "status_code", None)
+    if status is None:
+        status = getattr(result, "status", None)
+    try:
+        meta["status"] = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        meta["status"] = None
+    hdrs = getattr(result, "headers", None)
+    if isinstance(hdrs, Mapping):
+        meta["headers"] = {str(k).lower(): str(v) for k, v in hdrs.items() if str(k).lower() in (
+            "content-type", "content-length", "content-range", "location", "server",
+            "x-powered-by", "last-modified", "etag",
+        )}
+    meta["content_type"] = str(
+        getattr(result, "content_type", "") or meta["headers"].get("content-type") or ""
+    ).lower()[:200]
+    clen = getattr(result, "content_length", None)
+    if clen is None:
+        clen = meta["headers"].get("content-length")
+    if clen is not None:
+        try:
+            meta["content_length"] = int(clen)
+        except (TypeError, ValueError):
+            meta["content_length"] = None
+    meta["prefix"] = _bounded_probe_prefix(result, max_bytes=max_bytes)
+    return meta
+
+
+def _normalize_exposure_descriptor(item: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(item, str):
+        path = item if item.startswith("/") else "/" + item
+        kind = "document" if re.search(r"\.(?:pdf|docx?|xlsx?|csv|md|txt)$", path, re.I) else "candidate"
+        return _exp_candidate(path, kind, ("text/plain", "application/octet-stream"), "custom candidate")
+    if isinstance(item, Mapping):
+        path = str(item.get("path") or item.get("candidate") or item.get("url") or "").strip()
+        if not path:
+            return None
+        if path.startswith(("http://", "https://")):
+            path = urlparse(path).path or "/"
+        if not path.startswith("/"):
+            path = "/" + path
+        base = _exp_candidate(
+            path,
+            str(item.get("kind") or "candidate"),
+            tuple(str(t) for t in (item.get("expected_types") or ("text/plain", "application/octet-stream"))),
+            str(item.get("description") or ""),
+        )
+        if item.get("required_headers"):
+            base["required_headers"] = {
+                str(k).lower(): str(v) for k, v in dict(item.get("required_headers")).items()
+            }
+        return base
+    return None
+
+
+def _classify_exposure(
+    desc: Mapping[str, Any],
+    meta: Mapping[str, Any],
+    prefix: Optional[bytes],
+    signature_hit: str = "",
+) -> Dict[str, Any]:
+    status = meta.get("status")
+    ctype = str(meta.get("content_type") or "").lower()
+    clen = meta.get("content_length")
+    headers = meta.get("headers") or {}
+    reason = ""
+    verified = False
+    required_headers = desc.get("required_headers") or {}
+    for hname, hval in required_headers.items():
+        if str(headers.get(hname, "")).lower() != str(hval).lower():
+            return {"verified": False, "reason": f"required_header_missing:{hname}", "status": status}
+    if status is None:
+        return {"verified": False, "reason": "probe_error", "status": status}
+    try:
+        status_i = int(status)
+    except (TypeError, ValueError):
+        status_i = 0
+    if status_i in (401, 403):
+        return {"verified": False, "reason": "access_restricted", "status": status_i}
+    if status_i in (404, 410, 400, 0):
+        return {"verified": False, "reason": "not_found", "status": status_i}
+    if 300 <= status_i < 400:
+        return {"verified": False, "reason": "redirect_not_verified", "status": status_i}
+    if not (200 <= status_i < 300):
+        return {"verified": False, "reason": f"http_{status_i}", "status": status_i}
+    if signature_hit:
+        return {"verified": True, "reason": f"signature:{signature_hit}", "status": status_i}
+    is_html = "html" in ctype
+    expected = tuple(desc.get("expected_types") or ())
+    kind = str(desc.get("kind") or "").lower()
+    # Generic SPA/HTML pages are common soft-404 responses; HTML exposure
+    # candidates require a positive benign signature, never just content-type.
+    if is_html and kind in ("document", "api-spec", "candidate") and not signature_hit:
+        return {"verified": False, "reason": "soft_404_html", "status": status_i}
+    if is_html and "text/html" not in expected:
+        return {"verified": False, "reason": "soft_404_html", "status": status_i}
+    if prefix is not None:
+        if not prefix:
+            if clen == 0:
+                return {"verified": False, "reason": "empty_response", "status": status_i}
+            return {"verified": False, "reason": "empty_prefix", "status": status_i}
+        # Prefix was inspected and did not match a benign signature.
+        return {"verified": False, "reason": "signature_mismatch", "status": status_i}
+    if clen == 0:
+        return {"verified": False, "reason": "empty_response", "status": status_i}
+    if is_html:
+        return {"verified": False, "reason": "soft_404_html", "status": status_i}
+    base_type = ctype.split(";", 1)[0].strip()
+    if base_type and base_type in expected:
+        return {"verified": True, "reason": f"content_type_metadata:{base_type}", "status": status_i}
+    if not base_type and clen is not None and clen > 0 and desc.get("kind") in ("document", "backup"):
+        return {"verified": True, "reason": "content_length_metadata", "status": status_i}
+    return {"verified": False, "reason": "insufficient_verification_metadata", "status": status_i}
+
+
+def inventory_exposure_candidates(
+    origin: str,
+    *,
+    candidates: Optional[Iterable[Any]] = None,
+    probe: Optional[Callable[..., Any]] = None,
+    request_callback: Optional[Callable[..., Any]] = None,
+    session: Any = None,
+    method: str = "HEAD",
+    allow_range_get: bool = True,
+    max_candidates: int = 100,
+    max_probes: int = 40,
+    limit: Optional[int] = None,
+    timeout: float = 5.0,
+    verify_tls: bool = True,
+    scope_origins: Optional[Sequence[str]] = None,
+    max_bytes: int = 2048,
+) -> Dict[str, Any]:
+    """Bounded, safe sensitive-file exposure inventory.
+
+    Candidates cover configuration files, source-control metadata, deployment
+    artifacts, backups and accidentally published documents. Verification uses
+    only a caller-provided probe/request callback or a session via
+    ``zipia_egress.safe_probe`` (HEAD, or a bounded Range GET for signature
+    matching). Response bodies/prefixes are never retained or returned: each
+    result contains only classification metadata (candidate, kind, verified,
+    status, reason, safety note).
+    """
+    norm_origin = _origin(origin) if origin else ""
+    if limit is not None and max_candidates == 100:
+        max_candidates = limit
+    try:
+        max_candidates_i = max(1, min(500, int(max_candidates or 100)))
+    except (TypeError, ValueError):
+        max_candidates_i = 100
+    try:
+        max_probes_i = max(0, min(500, int(max_probes if max_probes is not None else 40)))
+    except (TypeError, ValueError):
+        max_probes_i = 40
+    try:
+        max_bytes_i = max(1, min(8192, int(max_bytes or 2048)))
+    except (TypeError, ValueError):
+        max_bytes_i = 2048
+    base_result: Dict[str, Any] = {
+        "schema_version": 1,
+        "kind": "zipia_exposure_inventory",
+        "origin": norm_origin,
+        "candidates": [],
+        "verified": [],
+        "summary": {
+            "candidates": 0,
+            "probed": 0,
+            "verified": 0,
+            "unverified": 0,
+            "truncated": False,
+            "max_probes": max_probes_i,
+            "probe_used": False,
+            "by_kind": {},
+        },
+        "safety": (
+            "Safe metadata-only verification: HEAD or Range-bounded GET; "
+            "response bodies/prefixes are discarded and never retained or returned."
+        ),
+    }
+    if not norm_origin:
+        base_result["error"] = "invalid_origin"
+        return base_result
+    raw_candidates = list(SENSITIVE_FILE_CANDIDATES) if candidates is None else list(candidates)
+    descriptors: List[Dict[str, Any]] = []
+    seen_paths: set = set()
+    for item in raw_candidates:
+        desc = _normalize_exposure_descriptor(item)
+        if not desc:
+            continue
+        path = desc["path"]
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
+        descriptors.append(desc)
+        if len(descriptors) >= max_candidates_i:
+            break
+    truncated = len(raw_candidates) > max_candidates_i
+    callback = probe or request_callback
+    use_egress = callback is None and session is not None
+    probe_used = bool(callback is not None or use_egress)
+    scope_list = list(scope_origins or [])
+    authorized = [norm_origin]
+    if scope_list:
+        authorized = sorted({o for o in (_origin(str(s)) for s in scope_list) if o})
+
+    out_entries: List[Dict[str, Any]] = []
+    probed = 0
+    for desc in descriptors:
+        path = str(desc["path"])
+        url = _clean_url(norm_origin.rstrip("/") + path)
+        entry: Dict[str, Any] = {
+            "candidate": path,
+            "url": url,
+            "kind": str(desc.get("kind") or "candidate"),
+            "verified": False,
+            "status": None,
+            "reason": "not_probed",
+            "safety": "metadata only; response body discarded and never retained",
+            "probed": False,
+            "method": str(method or "HEAD").upper(),
+        }
+        if not _origin_in_scope(url, authorized):
+            entry["reason"] = "out_of_scope"
+        elif not probe_used:
+            entry["reason"] = "not_probed"
+        elif probed >= max_probes_i:
+            entry["reason"] = "probe_budget_exhausted"
+        else:
+            probed += 1
+            entry["probed"] = True
+            try:
+                if use_egress:
+                    import zipia_egress
+
+                    def matcher(prefix: bytes, content_type: str = "") -> str:
+                        return _exposure_signature_match(desc, prefix, content_type)
+
+                    res = zipia_egress.safe_probe(
+                        url,
+                        method=str(method or "HEAD"),
+                        timeout=timeout,
+                        max_bytes=max_bytes_i,
+                        verify=verify_tls,
+                        allow_range_get=allow_range_get,
+                        session=session,
+                        matcher=matcher,
+                    )
+                    meta = {
+                        "status": res.get("status"),
+                        "headers": res.get("headers") or {},
+                        "content_type": res.get("content_type") or "",
+                        "content_length": res.get("content_length"),
+                        "prefix": None,
+                        "method": res.get("method") or method,
+                        "error": res.get("error") or "",
+                    }
+                    sig_hit = str(res.get("signature_label") or "") if res.get("signature_matched") else ""
+                    decision = _classify_exposure(desc, meta, None, signature_hit=sig_hit)
+                    entry["method"] = str(res.get("method") or entry["method"]).upper()
+                    entry["get_used"] = bool(res.get("get_used"))
+                    entry["bytes_read"] = int(res.get("bytes_read") or 0)
+                else:
+                    result = _invoke_exposure_probe(callback, url, str(method or "HEAD"), timeout)
+                    meta = _parse_exposure_probe_result(result, str(method or "HEAD"), max_bytes=max_bytes_i)
+                    prefix = meta.get("prefix")
+                    sig_hit = ""
+                    if prefix is not None and len(prefix) > 0:
+                        sig_hit = _exposure_signature_match(desc, prefix, str(meta.get("content_type") or ""))
+                    decision = _classify_exposure(desc, meta, prefix, signature_hit=sig_hit)
+                    entry["method"] = str(meta.get("method") or entry["method"]).upper()
+                    if meta.get("content_type"):
+                        entry["content_type"] = str(meta.get("content_type"))[:120]
+                    if meta.get("content_length") is not None:
+                        entry["content_length"] = meta.get("content_length")
+                    prefix = None
+                    meta = None
+                entry["verified"] = bool(decision.get("verified"))
+                entry["status"] = decision.get("status")
+                entry["reason"] = str(decision.get("reason") or "")[:160]
+                if isinstance(meta, dict):
+                    if meta.get("content_type"):
+                        entry["content_type"] = str(meta.get("content_type"))[:120]
+                    if meta.get("content_length") is not None:
+                        entry["content_length"] = meta.get("content_length")
+            except Exception as exc:
+                entry["verified"] = False
+                entry["reason"] = f"probe_error:{type(exc).__name__}"
+        out_entries.append(entry)
+
+    by_kind: Dict[str, int] = {}
+    for entry in out_entries:
+        k = entry["kind"]
+        by_kind[k] = by_kind.get(k, 0) + 1
+    verified_entries = [e for e in out_entries if e.get("verified")]
+    base_result["candidates"] = out_entries
+    base_result["verified"] = verified_entries
+    base_result["summary"] = {
+        "candidates": len(out_entries),
+        "probed": probed,
+        "verified": len(verified_entries),
+        "unverified": len(out_entries) - len(verified_entries),
+        "truncated": truncated,
+        "max_probes": max_probes_i,
+        "probe_used": probe_used,
+        "by_kind": dict(sorted(by_kind.items())),
+    }
+    return base_result
+
+
+# Compatibility aliases for integration phases.
+discover_common_endpoints = common_endpoint_candidates
+sensitive_file_inventory = inventory_exposure_candidates
+extract_exposure_inventory = inventory_exposure_candidates
 
 def extract_response_discovery_candidates(
     url: str,
@@ -1228,6 +3241,12 @@ class DiscoveryCandidateGate:
         # Reachability: explicit flag, status, or optional probe callback.
         reachable = cand.get("reachable")
         status = cand.get("status")
+        # Probe consumes one request and admission reserves one more; never
+        # exceed the configured request budget.
+        needed = 2 if (self.probe is not None and reachable is None) else 1
+        if self.budget.get("max") is not None and int(self.budget.get("remaining", 0)) < needed:
+            self._reject(cand, "request_budget_exhausted")
+            return None
         if self.probe is not None and reachable is None:
             if self.budget.get("max") is not None:
                 self.budget["used"] = int(self.budget.get("used") or 0) + 1
@@ -1649,6 +3668,10 @@ class _MappedEndpoint:
             "request_headers": list(self.request_headers[:20]),
             "response_headers": list(self.response_headers[:30]),
             "has_body": bool(self.form_kind),
+            "form_kind": self.form_kind,
+            "form_fields": copy.deepcopy(self.form_fields[:30]) if self.form_fields else [],
+            "json_body": copy.deepcopy(self.json_body) if isinstance(self.json_body, dict) else None,
+            "extra_headers": copy.deepcopy(self.extra_headers),
             "tags": tags,
             "risk_score": self.risk_score(),
         }
@@ -2446,6 +4469,26 @@ def _extract_forms_from_seed_data(data: str, ctype: str, keyword: str) -> Tuple[
     return "", None, []
 
 
+_MULTI_LABEL_SUFFIXES = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au",
+    "co.jp", "ne.jp", "or.jp", "com.br", "com.cn", "com.tr", "co.in",
+    "co.za", "com.sg", "com.hk", "com.mx", "co.kr", "com.ar", "com.pl",
+}
+
+
+def _root_domain_for_host(host: str) -> str:
+    """Best-effort eTLD+1 root domain without external public-suffix deps."""
+    norm = normalize_hostname(host)
+    if not norm or re.match(r"^\d+(?:\.\d+){3}$", norm):
+        return norm
+    labels = [p for p in norm.split(".") if p]
+    if len(labels) <= 2:
+        return norm
+    if len(labels) >= 3 and ".".join(labels[-2:]) in _MULTI_LABEL_SUFFIXES:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
 def map_target_surface(
     seed_template: Dict[str, Any],
     request_headers: Optional[Mapping[str, str]] = None,
@@ -2463,6 +4506,14 @@ def map_target_surface(
     request_budget: Optional[int] = None,
     discovery_v7: Optional[bool] = None,
     testability_v7: Optional[bool] = None,
+    exposure_probe: Optional[Any] = None,
+    max_exposure_probes: Optional[int] = None,
+    root_domain: Optional[str] = None,
+    historical_urls: Optional[Any] = None,
+    historical_providers: Optional[Any] = None,
+    subdomain_limit: int = 50,
+    outcome_feedback: Optional[Any] = None,
+    exposure_session: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Map same-origin endpoints/parameters and build FUZZ target specs.
 
@@ -2486,6 +4537,7 @@ def map_target_surface(
     errors: List[str] = []
     pages_fetched = 0
     js_assets_fetched = 0
+    map_fetch_errors = 0
     store = _EndpointStore(max_endpoints=max_endpoints)
     header_inventory: Dict[str, Dict[str, Any]] = {}
     use_discovery_v7 = (
@@ -2507,6 +4559,13 @@ def map_target_surface(
         "response_metadata": [],
         "openapi_diff": {},
         "state_change_remaps": [],
+        "common_paths": [],
+        "framework_probes": [],
+        "frameworks": {},
+        "exposure": {},
+        "subdomains": {},
+        "historical": {},
+        "historical_diff": {},
     }
     discovery_gate: Optional[DiscoveryCandidateGate] = None
     if use_discovery_v7:
@@ -2515,6 +4574,33 @@ def map_target_surface(
             scope_origins=scope_origins,
             request_budget=request_budget if request_budget is not None else max(12, max_pages * 2),
         )
+
+    # v7 #2: root-domain -> subdomain inventory and subdomain -> historical URLs.
+    # Both are passive/bounded by default; no network calls happen unless
+    # callbacks are explicitly supplied by the caller.
+    if use_discovery_v7:
+        origin_host = normalize_hostname(urlparse(origin).hostname or "")
+        try:
+            root_dom = normalize_hostname(root_domain) if root_domain else _root_domain_for_host(origin_host)
+        except Exception:
+            root_dom = origin_host
+        try:
+            discovery_report["subdomains"] = inventory_subdomains(
+                root_dom,
+                limit=max(1, min(int(subdomain_limit or 50), 200)),
+            )
+        except Exception:
+            discovery_report["subdomains"] = {"root": root_dom, "hosts": [], "candidates": [], "counts": {}}
+        try:
+            discovery_report["historical"] = collect_historical_urls(
+                origin or origin_host,
+                providers=historical_providers,
+                wordlist=historical_urls,
+                scope_origins=list(scope_origins or ([origin] if origin else [])),
+                limit=200,
+            )
+        except Exception:
+            discovery_report["historical"] = {"urls": [], "items": [], "counts": {}}
 
     def admit_discovery_candidate(cand: Any, source: str = "") -> Optional[Dict[str, Any]]:
         if not use_discovery_v7 or discovery_gate is None:
@@ -2712,6 +4798,19 @@ def map_target_surface(
     js_assets: List[str] = []
     js_seen: set = set()
     unverified_candidates: List[Tuple[str, str, int]] = []
+    discovery_priority_unverified: List[Tuple[str, str, int]] = []
+    discovery_response_headers: List[Dict[str, str]] = []
+    discovery_html_samples: List[str] = []
+    discovery_js_samples: List[str] = []
+    discovery_cookie_names: set = set()
+    detected_frameworks: Dict[str, Any] = {
+        "frameworks": [],
+        "ids": [],
+        "count": 0,
+        "summary": {},
+        "probe_candidates": [],
+        "safety": "passive fingerprinting only; no network requests performed",
+    }
 
     def enqueue_get(url: str, depth: int) -> None:
         if not url or not _same_origin(url, origin):
@@ -2741,6 +4840,16 @@ def map_target_surface(
         source: str,
         response_headers: Optional[Mapping[str, str]] = None,
     ) -> Optional[_MappedEndpoint]:
+        if use_discovery_v7 and response_headers:
+            try:
+                sampled = {str(k): str(v) for k, v in dict(response_headers).items()}
+                if sampled and len(discovery_response_headers) < 12:
+                    discovery_response_headers.append(sampled)
+                discovery_cookie_names.update(_extract_cookie_names(sampled))
+            except Exception:
+                pass
+        if use_discovery_v7 and body and len(discovery_html_samples) < 6 and _is_html_response(content_type, body):
+            discovery_html_samples.append(body[:120000])
         ep = store.ensure("GET", url, source, status=status, content_type=content_type, priority=5 if source != "seed" else 20)
         if ep is None:
             return None
@@ -2865,6 +4974,7 @@ def map_target_surface(
             resp = session.get(url, timeout=max(1.0, float(timeout)), allow_redirects=True, verify=verify_tls)
             pages_fetched += 1
         except Exception as exc:
+            map_fetch_errors += 1
             warnings.append(f"map fetch failed for {url}: {str(exc)[:120]}")
             continue
         body = _decode_text(resp)
@@ -2899,6 +5009,35 @@ def map_target_surface(
                         enqueue_get(target, depth + 1)
             elif "json" in (ctype or "").lower() or (body or "").lstrip().startswith(("{", "[")):
                 register_spec(body, final_url)
+
+    # Fail fast on connection-reset / unreachable targets: never emit a
+    # synthetic common/sibling sweep when every actual fetch failed.
+    if pages_fetched == 0 and map_fetch_errors > 0:
+        try:
+            if seed_ep is not None:
+                seed_ep.status = None
+        except Exception:
+            pass
+        return {
+            "enabled": True,
+            "status": "failed",
+            "error": "target unreachable during mapping (connection reset/request failures)",
+            "seed_url": seed_url_original,
+            "origin": origin,
+            "endpoints": [],
+            "targets": [],
+            "summary": {
+                "urls": 0,
+                "endpoints": 0,
+                "url_parameters": 0,
+                "parameters": 0,
+                "targets": 0,
+            },
+            "warnings": warnings[:20],
+            "errors": warnings[:5] or ["target unreachable during mapping"],
+            "discovery": discovery_report,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+        }
 
     # robots.txt / sitemap.xml and standard API documentation probes.
     if pages_fetched < max(1, int(max_pages)):
@@ -2941,6 +5080,12 @@ def map_target_surface(
         except Exception as exc:
             warnings.append(f"JS asset fetch failed for {js_url}: {str(exc)[:100]}")
             continue
+        if use_discovery_v7 and len(discovery_js_samples) < 6:
+            discovery_js_samples.append(text[:200000])
+            try:
+                discovery_cookie_names.update(_extract_cookie_names(resp.headers))
+            except Exception:
+                pass
         if use_discovery_v7:
             route_info = extract_js_routes(text, js_url)
             route_urls = list(route_info.get("routes") or [])
@@ -2986,6 +5131,73 @@ def map_target_surface(
             if len(store.items) >= max_endpoints:
                 break
 
+    if use_discovery_v7 and discovery_gate is not None:
+        api_path_values = sorted({getattr(ep, "path", "") for ep in store.items if getattr(ep, "path", "")} | set(visited_pages))
+        try:
+            detected_frameworks = detect_frameworks(
+                headers=discovery_response_headers,
+                html="\n".join(discovery_html_samples),
+                js="\n".join(discovery_js_samples),
+                api_paths=api_path_values,
+                urls=sorted(visited_pages),
+                cookies=sorted(discovery_cookie_names),
+                origin=origin,
+            )
+        except Exception:
+            detected_frameworks = {
+                "frameworks": [],
+                "ids": [],
+                "count": 0,
+                "summary": {},
+                "probe_candidates": [],
+                "safety": "passive fingerprinting only; no network requests performed",
+            }
+        discovery_report["frameworks"] = detected_frameworks
+        discovery_report["framework_ids"] = list(detected_frameworks.get("ids") or [])
+        # Bounded deterministic common-endpoint + framework-specific surfaces.
+        batch: List[Dict[str, Any]] = []
+        for path in COMMON_ENDPOINT_PATHS[:12]:
+            batch.append({"url": origin.rstrip("/") + path, "path": path, "source": "common", "method": "GET"})
+        for fc in (detected_frameworks.get("probe_candidates") or [])[:12]:
+            if not fc.get("url") or not fc.get("path"):
+                continue
+            batch.append({
+                "url": str(fc.get("url")),
+                "path": str(fc.get("path")),
+                "source": str(fc.get("source") or "framework"),
+                "method": "GET",
+            })
+        for cand in batch:
+            if len(store.items) >= max_endpoints:
+                break
+            try:
+                cand_url = _clean_url(str(cand.get("url") or ""))
+            except Exception:
+                continue
+            if not cand_url or _is_static_asset(cand_url) or _is_dangerous_path(cand_url):
+                continue
+            if any(_clean_url(item.url) == cand_url for item in store.items):
+                continue
+            admitted = admit_discovery_candidate(cand, source=str(cand.get("source") or "common"))
+            if not admitted:
+                continue
+            admitted_url = str(admitted.get("url") or cand_url)
+            if any(_clean_url(item.url) == admitted_url for item in store.items):
+                continue
+            src = str(cand.get("source") or "common")
+            ep = store.ensure("GET", admitted_url, src, priority=4)
+            if ep is None:
+                continue
+            if src == "common":
+                if admitted_url not in discovery_report["common_paths"]:
+                    discovery_report["common_paths"].append(admitted_url)
+            else:
+                existing_probe = discovery_report["framework_probes"]
+                if len(existing_probe) < 24:
+                    existing_probe.append({"url": admitted_url, "source": src})
+            if ep.status is None:
+                discovery_priority_unverified.append((ep.url, ep.id, ep.order))
+
     if use_discovery_v7 and discovery_gate is not None and len(store.items) < max_endpoints:
         # Sibling route candidates derived from already-observed mapped paths.
         observed_paths = [ep.url for ep in store.items if ep.path and ep.path != "/"]
@@ -3002,9 +5214,38 @@ def map_target_surface(
             if ep is not None and ep.status is None:
                 unverified_candidates.append((ep.url, ep.id, ep.order))
 
+    # Historical URLs (bounded, scope-filtered) are admitted through the same
+    # discovery gate so they compete fairly for reachability verification budget.
+    if use_discovery_v7 and discovery_gate is not None and len(store.items) < max_endpoints:
+        hist_items = list((discovery_report.get("historical") or {}).get("items") or [])
+        for hist_item in hist_items[:24]:
+            if len(store.items) >= max_endpoints:
+                break
+            hist_url = str((hist_item or {}).get("url") or "")
+            if not hist_url or _is_static_asset(hist_url) or _is_dangerous_path(hist_url):
+                continue
+            if any(_clean_url(item.url) == _clean_url(hist_url) for item in store.items):
+                continue
+            admitted_hist = admit_discovery_candidate(
+                {"url": hist_url, "source": "historical", "method": "GET"}, source="historical"
+            )
+            if not admitted_hist:
+                continue
+            hist_url = str(admitted_hist.get("url") or hist_url)
+            ep = store.ensure("GET", hist_url, "historical", priority=3)
+            if ep is not None and ep.status is None:
+                unverified_candidates.append((ep.url, ep.id, ep.order))
+
     # Verify a bounded set of GET candidates discovered from JS/sitemaps/specs.
+    verification_queue: List[Tuple[str, str, int]] = []
+    seen_verify_ids: set = set()
+    for item in discovery_priority_unverified + unverified_candidates:
+        if item[1] in seen_verify_ids:
+            continue
+        seen_verify_ids.add(item[1])
+        verification_queue.append(item)
     probed_ids: set = set()
-    for cand_url, ep_id, _order in unverified_candidates[: max(5, min(20, max_endpoints))]:
+    for cand_url, ep_id, _order in verification_queue[: max(5, min(24, max(5, max_endpoints)))]:
         if ep_id in probed_ids or pages_fetched >= max_pages + 20:
             break
         if _is_dangerous_path(cand_url) or _is_static_asset(cand_url):
@@ -3019,7 +5260,18 @@ def map_target_surface(
         except Exception:
             continue
 
-    # Build balanced targets across endpoints and parameters.
+    # Build balanced targets across endpoints and parameters, excluding
+    # synthetic unverified common/sibling candidates and unreachable 404/410s.
+    synthetic_sources = {"common", "sibling", "framework", "historical"}
+    def _targetable(ep: Any) -> bool:
+        st = getattr(ep, "status", None)
+        if st in (404, 410, 0):
+            return False
+        srcs = set(getattr(ep, "sources", []) or [])
+        if st is None and srcs and srcs.issubset(synthetic_sources):
+            return False
+        return True
+    targetable_endpoints = [ep for ep in store.items if _targetable(ep)]
     config = {
         "url": seed_url_original,
         "method": seed_method,
@@ -3029,22 +5281,30 @@ def map_target_surface(
         "endpoint_id": seed_ep.id if seed_ep is not None else "",
     }
     targets = build_mapped_targets(
-        store.items,
+        targetable_endpoints,
         config,
         max_targets=max(1, int(max_targets)),
         max_params_per_endpoint=max(1, int(max_params_per_endpoint)),
     )
     pairwise_plan = build_pairwise_plan(
-        store.items,
+        targetable_endpoints,
         config,
         max_pairs=max(0, int(pairwise_max)),
     )
     endpoints_public = store.serialize()
     relationships = build_relationships(endpoints_public)
     if use_discovery_v7:
-        observed_for_diff = list(endpoints_public) + [
-            {"method": "GET", "url": u} for u in visited_pages
-        ]
+        observed_for_diff = []
+        for ep in endpoints_public:
+            st = ep.get("status")
+            if st is not None and str(st).strip() != "":
+                try:
+                    st_i = int(st)
+                except Exception:
+                    st_i = -1
+                if st_i in (0, 404, 410) or st_i >= 500 or st_i < 0:
+                    continue
+            observed_for_diff.append(ep)
         discovery_report["openapi_diff"] = compare_openapi_observed(spec_endpoints, observed_for_diff)
         state_inputs = list(seed_template.get("state_changes") or []) + [
             ep for ep in endpoints_public if str(ep.get("method") or "GET").upper() in _STATE_CHANGE_METHODS
@@ -3061,6 +5321,20 @@ def map_target_surface(
             discovery_report["state_change_remaps"] = raw_remaps
         if discovery_gate is not None:
             discovery_report["gate"] = discovery_gate.summary()
+        # Current vs historical endpoint inventory (deterministic; never bodies).
+        try:
+            discovery_report["historical_diff"] = compare_current_historical_endpoints(
+                {
+                    "origin": origin,
+                    "endpoints": endpoints_public,
+                    "urls": [{"method": "GET", "url": u} for u in sorted(visited_pages)],
+                },
+                discovery_report.get("historical") or {},
+                origin=origin,
+                limit=200,
+            )
+        except Exception:
+            discovery_report["historical_diff"] = {}
         discovery_report["summary"] = {
             "js_routes": len(discovery_report.get("js_routes") or []),
             "source_maps": len(discovery_report.get("source_maps") or []),
@@ -3071,6 +5345,10 @@ def map_target_surface(
             "state_change_remaps": len(discovery_report.get("state_change_remaps") or []),
             "gate_admitted": (discovery_gate.summary().get("admitted") if discovery_gate else 0),
             "gate_rejected": (discovery_gate.summary().get("rejected") if discovery_gate else 0),
+            "subdomains": len((discovery_report.get("subdomains") or {}).get("hosts") or []),
+            "historical_urls": len((discovery_report.get("historical") or {}).get("urls") or []),
+            "historical_only": ((discovery_report.get("historical_diff") or {}).get("summary") or {}).get("new", 0),
+            "current_only_endpoints": ((discovery_report.get("historical_diff") or {}).get("summary") or {}).get("removed", 0),
         }
 
     # Explicit inventories: URLs, URL parameters, parameters and custom headers.
@@ -3205,6 +5483,17 @@ def map_target_surface(
         if t_budget is not None:
             t_budget["remaining"] = max(0, int(request_budget))
         for ep in endpoints_public:
+            ep_ctx = dict(t_context)
+            if outcome_feedback is not None and hasattr(outcome_feedback, "priority_adjustment"):
+                try:
+                    ep_ctx["historical_feedback"] = outcome_feedback.priority_adjustment(
+                        {
+                            "endpoint": str(ep.get("url") or ep.get("path") or ""),
+                            "category": (ep.get("tags") or [""])[0],
+                        }
+                    )
+                except Exception:
+                    pass
             ep_dec = decide_testability(
                 {
                     "url": ep.get("url"),
@@ -3213,10 +5502,11 @@ def map_target_surface(
                     "source": (ep.get("sources") or [""])[0],
                     "status": ep.get("status"),
                     "risk_score": ep.get("risk_score"),
+                    "tags": ep.get("tags") or [],
                 },
                 scope_origins=scope_allowed,
                 budget=None,
-                context=t_context,
+                context=ep_ctx,
             )
             ep["testability"] = ep_dec.decision
             t_ledger.record(ep_dec, candidate={"type": "endpoint", "id": ep.get("id"), "url": ep.get("url"), "method": ep.get("method")})
@@ -3230,13 +5520,23 @@ def map_target_surface(
                 "source": t.get("source"),
                 "status": t.get("status"),
                 "risk_score": t.get("risk_score"),
+                "param": t.get("param"),
+                "location": t.get("location"),
+                "category": t.get("category"),
+                "tags": t.get("tags") or t.get("risk_tags") or [],
                 "low_priority": int(t.get("risk_score") or 0) < 10 and str(t.get("source") or "") in ("sibling", "sourcemap", "javascript"),
             }
+            target_ctx = dict(t_context)
+            if outcome_feedback is not None and hasattr(outcome_feedback, "priority_adjustment"):
+                try:
+                    target_ctx["historical_feedback"] = outcome_feedback.priority_adjustment(t_cand)
+                except Exception:
+                    pass
             t_dec = decide_testability(
                 t_cand,
                 scope_origins=scope_allowed,
                 budget=t_budget,
-                context=t_context,
+                context=target_ctx,
             )
             audit_payload = dict(t_cand)
             audit_payload["type"] = "target"
@@ -3308,6 +5608,45 @@ def map_target_surface(
         "pages_fetched": pages_fetched,
         "js_assets_fetched": js_assets_fetched,
     }
+    exposure_report: Dict[str, Any] = {}
+    if use_discovery_v7:
+        exposure_probe_limit = (
+            int(max_exposure_probes)
+            if max_exposure_probes is not None
+            else (16 if exposure_probe is not None else (12 if exposure_session is not None else 0))
+        )
+        try:
+            exposure_report = inventory_exposure_candidates(
+                origin,
+                probe=exposure_probe,
+                session=exposure_session if exposure_probe is None else None,
+                max_candidates=80,
+                max_probes=exposure_probe_limit,
+                timeout=timeout,
+                verify_tls=verify_tls,
+                scope_origins=list(scope_origins or [origin]),
+            )
+        except Exception:
+            exposure_report = {
+                "schema_version": 1,
+                "kind": "zipia_exposure_inventory",
+                "origin": origin,
+                "candidates": [],
+                "verified": [],
+                "summary": {"candidates": 0, "probed": 0, "verified": 0, "unverified": 0},
+                "safety": "metadata only; response body discarded and never retained",
+            }
+        discovery_report["exposure"] = exposure_report
+        if isinstance(discovery_report.get("summary"), dict):
+            discovery_report["summary"].update(
+                {
+                    "frameworks": len(detected_frameworks.get("ids") or []),
+                    "common_paths": len(discovery_report.get("common_paths") or []),
+                    "framework_probes": len(discovery_report.get("framework_probes") or []),
+                    "exposure_candidates": (exposure_report.get("summary") or {}).get("candidates", 0),
+                    "exposure_verified": (exposure_report.get("summary") or {}).get("verified", 0),
+                }
+            )
     return {
         "schema_version": 1,
         "kind": "zipia_surface_map",
@@ -3330,7 +5669,37 @@ def map_target_surface(
         },
         "summary": summary,
         **({"testability": testability_audit} if use_testability_v7 else {}),
-        **({"discovery": discovery_report} if use_discovery_v7 else {}),
+        **(
+            {
+                "discovery": discovery_report,
+                "frameworks": detected_frameworks,
+                "exposure": exposure_report,
+            }
+            if use_discovery_v7
+            else {}
+        ),
         "warnings": warnings[:12],
         "errors": errors,
     }
+
+
+__all__ = [
+    "TEST", "SKIP", "DEFER", "TESTABILITY_DECISIONS", "STATIC_EXT_RE",
+    "DANGEROUS_PATH_RE", "DYNAMIC_SEGMENT_RE", "CSRF_FIELD_RE", "SKIP_FIELD_TYPES",
+    "SAFE_METHODS", "DOC_PATHS", "STANDARD_REQUEST_HEADERS", "STANDARD_RESPONSE_HEADERS",
+    "SENSITIVE_HEADER_RE", "RISK_WEIGHTS", "classify_param_tags", "classify_endpoint_tags",
+    "risk_score_for_tags", "TestabilityDecision", "decide_testability", "TestabilityLedger",
+    "apply_testability_gate", "analyze_html_page", "extract_paths_from_text",
+    "extract_sourcemap_references", "extract_js_routes", "extract_js_routes_ast",
+    "parse_sourcemap_routes", "compare_openapi_observed", "compare_current_historical_endpoints",
+    "compare_endpoint_snapshots", "compare_current_vs_historical",
+    "detect_frameworks", "FRAMEWORK_DISPLAY_NAMES", "FRAMEWORK_PROBE_PATHS",
+    "SENSITIVE_FILE_CANDIDATES", "inventory_exposure_candidates", "sensitive_file_inventory",
+    "extract_exposure_inventory", "extract_response_discovery_candidates",
+    "sibling_route_candidates", "DiscoveryCandidateGate", "plan_state_change_remap",
+    "parse_openapi_document", "build_mapped_targets", "build_pairwise_plan",
+    "build_relationships", "map_target_surface", "inventory_subdomains",
+    "collect_historical_urls", "common_endpoint_candidates", "discover_common_endpoints",
+    "normalize_hostname", "SUBDOMAIN_WORDLIST", "COMMON_ENDPOINT_PATHS",
+    "_root_domain_for_host",
+]

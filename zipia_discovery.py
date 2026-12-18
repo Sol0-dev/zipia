@@ -1575,6 +1575,16 @@ class CoverageLedger:
                 source=str((ep_raw.get("sources") or [""])[0]),
                 risk_score=int(ep_raw.get("risk_score") or 0),
             )
+            if "status" in ep_raw:
+                ep["status"] = ep_raw.get("status")
+                st_val = ep_raw.get("status")
+                ep["reachable"] = bool(st_val not in (None, 0, 404, 410))
+            if "reachable" in ep_raw:
+                ep["reachable"] = bool(ep_raw.get("reachable"))
+            if isinstance(ep_raw.get("form_fields"), list):
+                ep["form_fields"] = copy.deepcopy(ep_raw.get("form_fields"))
+            if isinstance(ep_raw.get("extra_headers"), dict):
+                ep["extra_headers"] = copy.deepcopy(ep_raw.get("extra_headers"))
             for p in ep_raw.get("params") or []:
                 if not isinstance(p, Mapping) or not p.get("name"):
                     continue
@@ -1596,7 +1606,7 @@ class CoverageLedger:
         for h in sm.get("custom_headers") or []:
             if isinstance(h, Mapping) and h.get("name"):
                 self._ensure_header(str(h.get("name")), direction=str(h.get("direction") or "request"))
-        self.record_auth_context("anonymous", authenticated=False, required=True)
+        self.record_auth_context("anonymous", authenticated=False, required=False)
         for ident in auth_contexts or []:
             if isinstance(ident, Mapping):
                 name = str(ident.get("name") or "primary")
@@ -2034,14 +2044,30 @@ class CoverageLedger:
                 direction = "authz"
             elif gtype in ("endpoint_unexecuted", "header_untested", "cookie_untested") and not param:
                 direction = "map" if gtype == "endpoint_unexecuted" else "probe"
+            elif gtype in ("endpoint_unexecuted", "header_untested", "cookie_untested") and not param:
+                direction = "probe"
             else:
                 direction = "fuzz"
             target = url
-            if target and "FUZZ" not in target:
+            headers_spec = None
+            data_spec = None
+            if target and (not param or "FUZZ" not in target):
                 if param and location == "query":
                     try:
-                        sep = "&" if urlparse(target).query else "?"
-                        target = f"{target}{sep}{param}=FUZZ"
+                        from urllib.parse import parse_qsl as _pqs, urlencode as _ue, urlunparse as _uu
+                        p = urlparse(target)
+                        pairs = _pqs(p.query, keep_blank_values=True)
+                        out_pairs = []
+                        replaced = False
+                        for k, v in pairs:
+                            if k == param and not replaced:
+                                out_pairs.append((k, "FUZZ"))
+                                replaced = True
+                            elif k != param:
+                                out_pairs.append((k, v))
+                        if not replaced:
+                            out_pairs.append((param, "FUZZ"))
+                        target = _uu((p.scheme, p.netloc, p.path or "/", "", _ue(out_pairs), ""))
                     except Exception:
                         target = url
                 elif param and location == "path":
@@ -2053,9 +2079,32 @@ class CoverageLedger:
                         target = p._replace(path="/".join(segs)).geturl()
                     except Exception:
                         target = url
+            if param and location == "form":
+                form_fields = g.get("form_fields") if isinstance(g.get("form_fields"), list) else g.get("fields") if isinstance(g.get("fields"), list) else []
+                pairs = []
+                for fld in form_fields or []:
+                    if isinstance(fld, Mapping) and fld.get("name"):
+                        pairs.append((str(fld.get("name")), "FUZZ" if str(fld.get("name")) == str(param) else str(fld.get("value") if fld.get("value") not in (None, "") else "test")))
+                if not pairs:
+                    pairs = [(str(param), "FUZZ")]
+                if not any(k == str(param) for k, _ in pairs):
+                    pairs.append((str(param), "FUZZ"))
+                from urllib.parse import urlencode as _ue
+                data_spec = _ue(pairs)
+                headers_spec = [["Content-Type", "application/x-www-form-urlencoded"]]
+            elif param and location == "json":
+                data_spec = json.dumps({str(param): "FUZZ"})
+                headers_spec = [["Content-Type", "application/json"]]
+            elif param and location == "header":
+                headers_spec = [[str(param), "FUZZ"]]
+            if gtype == "endpoint_unexecuted" and g.get("url"):
+                target = str(g.get("url"))
             target_spec = {
                 "url": target or url,
                 "method": str(g.get("method") or "GET"),
+                "headers": headers_spec,
+                "data": data_spec,
+                "keyword": "FUZZ",
                 "param": param,
                 "location": location,
                 "category": category,
@@ -2152,6 +2201,20 @@ class CoverageLedger:
             return
 
 
+# v7 canonical coverage ledger (new zipia_coverage.py is the source of truth;
+# the in-file implementation above remains for backwards compatibility and is
+# rebound here so all runtime callers use the canonical work-queue API).
+from zipia_coverage import (  # noqa: E402
+    CoverageLedger as _CanonicalCoverageLedger,
+    LOCATIONS as COVERAGE_LOCATIONS,
+    TEST_CLASS_MATRIX as COVERAGE_TEST_CLASS_MATRIX,
+    normalize_location as normalize_coverage_location,
+    required_categories_for,
+)
+
+CoverageLedger = _CanonicalCoverageLedger
+
+
 def _count_by(items: Iterable[Dict[str, Any]], key: str) -> Dict[str, int]:
     out: Dict[str, int] = {}
     for item in items or []:
@@ -2211,6 +2274,38 @@ def _evidence_count(evidence: Any) -> int:
     return 0
 
 
+def _compute_novelty_allocation(
+    phase: str,
+    progress: float,
+    evidence_count: int,
+    gap_count: int,
+    coverage_pct: float,
+) -> Dict[str, Any]:
+    """Conditional novelty share driven by evidence, gaps, progress and coverage."""
+    base = {"early": 0.14, "middle": 0.09, "late": 0.05}.get(phase, 0.09)
+    reasons = [f"base_{phase}"]
+    novelty = base
+    if gap_count > 0:
+        bump = min(0.08, 0.04 + 0.01 * min(4, gap_count - 1))
+        novelty += bump
+        reasons.append(f"pending_gaps:{gap_count}")
+    if evidence_count > 0:
+        trim = min(0.06, 0.015 * min(4, evidence_count))
+        novelty -= trim
+        reasons.append(f"evidence_present:{evidence_count}")
+    if evidence_count == 0 and gap_count == 0:
+        novelty += 0.03
+        reasons.append("no_evidence_no_gaps")
+    if phase == "late" and gap_count == 0:
+        novelty = min(novelty, 0.02)
+        reasons.append("late_no_open_gaps")
+    if phase == "early" and coverage_pct < 0.25 and evidence_count == 0:
+        novelty += 0.03
+        reasons.append("low_coverage_early")
+    novelty = max(0.0, min(0.25, round(novelty, 3)))
+    return {"novelty": novelty, "reasons": reasons}
+
+
 def select_exploration_phase(
     iteration: int = 0,
     total: Optional[int] = None,
@@ -2225,6 +2320,9 @@ def select_exploration_phase(
     * early  = discovery + broad coverage
     * middle = evidence-backed investigation
     * late   = verification + remaining coverage gaps
+
+    Allocations include a conditional ``novelty`` share derived from evidence,
+    pending gaps, progress and coverage instead of a fixed percentage.
     """
     prog = _phase_progress(iteration, total, progress)
     ev_count = _evidence_count(evidence)
@@ -2245,11 +2343,16 @@ def select_exploration_phase(
         phase = "late"
     else:
         phase = "middle"
-    allocations = {
+    base_allocations = {
         "early": {"discovery": 0.45, "coverage": 0.35, "investigation": 0.10, "verification": 0.10},
         "middle": {"discovery": 0.15, "coverage": 0.25, "investigation": 0.45, "verification": 0.15},
         "late": {"discovery": 0.05, "coverage": 0.20, "investigation": 0.15, "verification": 0.60},
     }[phase]
+    novelty_state = _compute_novelty_allocation(phase, prog, ev_count, gap_count, cov_pct)
+    novelty = float(novelty_state["novelty"])
+    scale = max(0.0, 1.0 - novelty)
+    allocations = {k: round(float(v) * scale, 3) for k, v in base_allocations.items()}
+    allocations["novelty"] = round(novelty, 3)
     focuses = {
         "early": "discovery_and_broad_coverage",
         "middle": "evidence_backed_investigation",
@@ -2260,6 +2363,7 @@ def select_exploration_phase(
         "middle": f"progress {prog:.2f}: investigate evidence-backed leads and remaining coverage",
         "late": f"progress {prog:.2f}: verify observed findings and close remaining gaps",
     }[phase]
+    rationale += f"; novelty allocation {allocations['novelty']:.3f} ({', '.join(novelty_state['reasons'])})"
     return {
         "phase": phase,
         "progress": round(prog, 3),
@@ -2268,6 +2372,8 @@ def select_exploration_phase(
         "evidence_count": ev_count,
         "pending_gaps": gap_count,
         "coverage_pct": round(cov_pct, 3),
+        "novelty_allocation": allocations["novelty"],
+        "novelty_reasons": novelty_state["reasons"],
         "rationale": rationale,
     }
 
@@ -2296,11 +2402,214 @@ def _url_in_scope(url: str, scope_origins: Optional[Sequence[str]]) -> bool:
     return any(("://" not in item and item == host) for item in allowed)
 
 
+# ---------------------------------------------------------------------------
+# Filter-behavior trigger mapping + bounded research metadata (no sends)
+# ---------------------------------------------------------------------------
+WAF_LIKE_STATUSES = (403, 406, 422, 451)
+_FILTER_EXTRA_MARKERS = (
+    "waf",
+    "filter",
+    "request rejected",
+    "request blocked",
+    "not acceptable",
+    "malformed",
+    "invalid input",
+    "security policy",
+    "blocked",
+)
+
+
+def _truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on", "enabled", "authorized")
+    return False
+
+
+def _authorized_context_flag(authorized: Any = None, context: Any = None) -> bool:
+    if _truthy_flag(authorized):
+        return True
+    if isinstance(authorized, Mapping):
+        for key in ("authorized", "authorized_test_environment", "allow_filter_probes", "authorized_probes", "filter_probe_authorized"):
+            if _truthy_flag(authorized.get(key)):
+                return True
+    if isinstance(context, Mapping):
+        for key in ("authorized", "authorized_test_environment", "allow_filter_probes", "authorized_probes", "filter_probe_authorized"):
+            if _truthy_flag(context.get(key)):
+                return True
+    return False
+
+
+def detect_filter_behavior(response: Any = None) -> Dict[str, Any]:
+    """Deterministically detect WAF/filter-like response behavior."""
+    if not isinstance(response, Mapping):
+        return {"triggered": False, "status": None, "markers": [], "reasons": []}
+    status_raw = response.get("status")
+    if status_raw is None:
+        status_raw = response.get("status_code")
+    try:
+        status = int(status_raw) if status_raw is not None else None
+    except Exception:
+        status = None
+    body = ""
+    for key in ("body", "body_snippet", "snippet", "content", "text"):
+        val = response.get(key)
+        if isinstance(val, (bytes, bytearray)):
+            val = val.decode("utf-8", "replace")
+        if isinstance(val, str) and val:
+            body = val
+            break
+    low = body.lower()
+    markers = []
+    for marker in tuple(FILTER_BODY_MARKERS) + _FILTER_EXTRA_MARKERS:
+        if marker and marker in low and marker not in markers:
+            markers.append(marker)
+        if len(markers) >= 6:
+            break
+    signals = response.get("signals") if isinstance(response.get("signals"), (list, tuple)) else []
+    for sig in signals[:8]:
+        low_sig = str(sig).lower()
+        if any(tok in low_sig for tok in ("waf", "filter", "blocked", "rejected", "forbidden")):
+            if str(sig)[:60] not in markers:
+                markers.append(str(sig)[:60])
+    reasons: List[str] = []
+    if status in WAF_LIKE_STATUSES:
+        reasons.append(f"status_{status}")
+    if markers:
+        reasons.append("body_or_signal_marker")
+    if bool(response.get("waf_like") or response.get("filter_behavior_enforced")):
+        reasons.append("explicit_filter_flag")
+    return {
+        "triggered": bool(reasons),
+        "status": status,
+        "markers": markers[:6],
+        "reasons": reasons,
+        "baseline_like": bool(response.get("baseline_like")),
+    }
+
+
+def _compact_bound_ref(entry: Any) -> Optional[Dict[str, Any]]:
+    """Return a compact bound request/response evidence record, else None."""
+    if not isinstance(entry, Mapping):
+        return None
+    req = entry.get("request") if entry.get("request") is not None else (
+        entry.get("http_request") if entry.get("http_request") is not None else entry.get("request_snapshot")
+    )
+    resp = entry.get("response") if entry.get("response") is not None else (
+        entry.get("http_response") if entry.get("http_response") is not None else entry.get("response_snapshot")
+    )
+    if req and resp:
+        req_m = req if isinstance(req, Mapping) else {}
+        resp_m = resp if isinstance(resp, Mapping) else {}
+        body = ""
+        for key in ("body", "body_snippet", "snippet", "content"):
+            val = resp_m.get(key)
+            if isinstance(val, (bytes, bytearray)):
+                val = val.decode("utf-8", "replace")
+            if isinstance(val, str) and val:
+                body = val
+                break
+        return {
+            "purpose": str(entry.get("purpose") or "")[:40],
+            "request": {
+                "method": str(req_m.get("method") or "")[:12],
+                "url": str(req_m.get("url") or req_m.get("path") or "")[:300],
+            },
+            "response": {
+                "status": resp_m.get("status") if resp_m.get("status") is not None else resp_m.get("status_code"),
+                "length": resp_m.get("length") if resp_m.get("length") is not None else (len(body) if body else None),
+                "body_hash": hashlib.sha256(body.encode("utf-8", "replace")).hexdigest()[:16] if body else "",
+            },
+        }
+    # Nested data/evidence mapping.
+    for key in ("data", "evidence", "detail"):
+        nested = entry.get(key)
+        if isinstance(nested, Mapping):
+            got = _compact_bound_ref(nested)
+            if got:
+                return got
+    # Flat request/response evidence fields.
+    req_url = entry.get("request_url") or entry.get("url")
+    status = entry.get("response_status") if entry.get("response_status") is not None else entry.get("status")
+    if req_url and status is not None and (
+        entry.get("method") or entry.get("response_body") is not None or entry.get("body") is not None or entry.get("length") is not None
+    ):
+        body = entry.get("response_body") or entry.get("body") or ""
+        if isinstance(body, (bytes, bytearray)):
+            body = body.decode("utf-8", "replace")
+        return {
+            "purpose": str(entry.get("purpose") or "")[:40],
+            "request": {"method": str(entry.get("method") or "GET")[:12], "url": str(req_url)[:300]},
+            "response": {
+                "status": status,
+                "length": entry.get("length") if entry.get("length") is not None else (len(str(body)) if body else None),
+                "body_hash": hashlib.sha256(str(body).encode("utf-8", "replace")).hexdigest()[:16] if body else "",
+            },
+        }
+    return None
+
+
+def _extract_bound_evidence(obj: Any) -> List[Dict[str, Any]]:
+    if not isinstance(obj, Mapping):
+        return []
+    found: List[Dict[str, Any]] = []
+    containers = [obj]
+    data = obj.get("data")
+    if isinstance(data, Mapping):
+        containers.append(data)
+    for holder in containers:
+        for key in ("evidence_refs", "evidence_entries", "traffic", "evidence"):
+            val = holder.get(key)
+            if isinstance(val, (list, tuple)):
+                for item in val:
+                    got = _compact_bound_ref(item)
+                    if got:
+                        found.append(got)
+            elif isinstance(val, Mapping):
+                got = _compact_bound_ref(val)
+                if got:
+                    found.append(got)
+            if len(found) >= 4:
+                return found[:4]
+    poc = obj.get("poc") if isinstance(obj.get("poc"), Mapping) else {}
+    if poc:
+        got = _compact_bound_ref(poc)
+        if got:
+            found.append(got)
+        elif poc.get("request") and (poc.get("response") or poc.get("status") is not None):
+            got = _compact_bound_ref({"request": poc.get("request"), "response": poc.get("response") or {"status": poc.get("status")}, "purpose": "poc"})
+            if got:
+                found.append(got)
+    return found[:4]
+
+
+def _compact_transition_evidence(candidate: Any) -> Dict[str, Any]:
+    if not isinstance(candidate, Mapping):
+        return {"candidate": str(candidate or "")[:200], "bound_evidence": []}
+    bound = _extract_bound_evidence(candidate)
+    out: Dict[str, Any] = {
+        "bound_evidence": bound[:2],
+        "method": str(candidate.get("method") or "GET")[:12],
+        "url": str(candidate.get("url") or candidate.get("target") or "")[:300],
+        "stage": str(candidate.get("stage") or candidate.get("chain_stage") or "")[:80],
+        "payload": str(candidate.get("payload") or "")[:160],
+        "signals": [str(s)[:80] for s in (candidate.get("signals") or [])[:6]] if isinstance(candidate.get("signals"), (list, tuple)) else [],
+    }
+    if candidate.get("observation"):
+        out["observation"] = str(candidate.get("observation"))[:200]
+    return out
+
+
 class ChainScheduler:
     """Bounded, evidence-gated chaining scheduler.
 
-    A chain may only proceed from a verified prerequisite with bound evidence,
-    to an in-scope candidate, within max depth and resource budgets.
+    A chain may only proceed from a verified prerequisite with bound
+    request/response evidence, to an in-scope candidate, within max depth and
+    resource budgets. Chains are deduplicated and carry provenance records plus
+    a bounded, serializable activity log.
     """
 
     def __init__(
@@ -2322,48 +2631,205 @@ class ChainScheduler:
         }
         self.used = {"tasks": 0, "requests": 0}
         self.decisions: List[Dict[str, Any]] = []
+        self.max_activity_entries = max(1, int(rb.get("max_activity_entries", 500) or 500))
+        self.activity_log: List[Dict[str, Any]] = []
+        self.provenance: List[Dict[str, Any]] = []
+        self._scheduled_keys: set = set()
+        self._chain_counter = 0
+
+    @property
+    def chains(self) -> List[Dict[str, Any]]:
+        return self.provenance
+
+    def activity(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        entries = self.activity_log
+        if limit is not None:
+            try:
+                entries = self.activity_log[-max(0, int(limit)):]
+            except Exception:
+                entries = self.activity_log
+        return [dict(e) for e in entries]
+
+    def activity_log_entries(self) -> List[Dict[str, Any]]:
+        return self.activity()
+
+    def provenance_records(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        entries = self.provenance
+        if limit is not None:
+            try:
+                entries = self.provenance[-max(0, int(limit)):]
+            except Exception:
+                entries = self.provenance
+        return [dict(e) for e in entries]
+
+    def _log_activity(self, event: str, **fields: Any) -> Dict[str, Any]:
+        entry: Dict[str, Any] = {"at": _utcnow_iso(), "event": str(event)[:60]}
+        for key, val in fields.items():
+            if isinstance(val, (dict, list, tuple)):
+                try:
+                    entry[key] = json.loads(json.dumps(val, ensure_ascii=False, default=str))
+                except Exception:
+                    entry[key] = str(val)[:200]
+            elif isinstance(val, str):
+                entry[key] = val[:300]
+            else:
+                entry[key] = val
+        self.activity_log.append(entry)
+        if len(self.activity_log) > self.max_activity_entries:
+            self.activity_log = self.activity_log[-self.max_activity_entries:]
+        return entry
+
+    def snapshot(self) -> Dict[str, Any]:
+        """Serializable scheduler state (bounded logs/provenance/decisions)."""
+        return {
+            "limits": dict(self.limits),
+            "used": dict(self.used),
+            "max_depth": self.max_depth,
+            "scope_origins": list(self.scope_origins),
+            "decisions": list(self.decisions[-self.max_activity_entries:]),
+            "provenance": [dict(p) for p in self.provenance],
+            "activity_log": self.activity(),
+        }
+
+    def _prerequisite_id(self, prerequisite: Any) -> str:
+        if not isinstance(prerequisite, Mapping):
+            return ""
+        return str(prerequisite.get("finding_id") or prerequisite.get("id") or prerequisite.get("key") or "")
 
     def verify_prerequisite(self, prerequisite: Any, ledger: Optional[CoverageLedger] = None) -> Dict[str, Any]:
         if not isinstance(prerequisite, Mapping):
-            return {"ok": False, "reason": "prerequisite_missing", "prerequisite_id": ""}
-        pid = str(prerequisite.get("finding_id") or prerequisite.get("id") or prerequisite.get("key") or "")
+            out = {"ok": False, "reason": "prerequisite_missing", "prerequisite_id": "", "bound_evidence": []}
+            self._log_activity("prerequisite_check", ok=False, reason=out["reason"])
+            return out
+        pid = self._prerequisite_id(prerequisite)
         verified = bool(prerequisite.get("verified") or prerequisite.get("confirmed") or prerequisite.get("promotion_tier") in ("confirmed", "corroborated"))
         if not verified:
-            return {"ok": False, "reason": "prerequisite_not_verified", "prerequisite_id": pid}
-        evidence_present = False
-        for key in ("evidence_refs", "evidence_ids", "traffic", "evidence_entries"):
-            val = prerequisite.get(key)
-            if isinstance(val, (list, tuple)) and len(val) > 0:
-                evidence_present = True
-                break
-        if not evidence_present:
-            data = prerequisite.get("data") if isinstance(prerequisite.get("data"), Mapping) else {}
-            for key in ("evidence_refs", "evidence_ids", "evidence"):
-                val = data.get(key)
-                if isinstance(val, (list, tuple)) and val:
-                    evidence_present = True
-                    break
-                if isinstance(val, str) and val.strip():
-                    evidence_present = True
-                    break
-        poc = prerequisite.get("poc") if isinstance(prerequisite.get("poc"), Mapping) else {}
-        if poc.get("ready") or poc.get("request"):
-            evidence_present = True
-        if not evidence_present and ledger is not None:
+            out = {"ok": False, "reason": "prerequisite_not_verified", "prerequisite_id": pid, "bound_evidence": []}
+            self._log_activity("prerequisite_check", ok=False, reason=out["reason"], prerequisite_id=pid)
+            return out
+        bound = _extract_bound_evidence(prerequisite)
+        source = "finding_evidence"
+        if not bound and ledger is not None:
             url = _finding_request_url(prerequisite)
             cat = str(prerequisite.get("category") or "").lower()
             for ep in (ledger.data.get("endpoints") or {}).values():
                 if url and ep.get("url") and urlparse(url).path == urlparse(ep.get("url") or "").path and ep.get("verification_status") == "verified":
-                    evidence_present = True
+                    bound = [{
+                        "purpose": "ledger_endpoint_verification",
+                        "request": {"method": str(ep.get("method") or "GET"), "url": str(ep.get("url") or "")[:300]},
+                        "response": {"status": ep.get("last_status"), "length": ep.get("last_length"), "body_hash": str(ep.get("last_body_hash") or "")[:16]},
+                    }]
+                    source = "ledger"
                     break
-            if not evidence_present:
+            if not bound:
                 for p in (ledger.data.get("parameters") or {}).values():
                     if cat and cat in (p.get("categories") or {}) and (p.get("categories") or {}).get(cat, {}).get("status") == "verified":
-                        evidence_present = True
+                        bound = [{
+                            "purpose": "ledger_parameter_verification",
+                            "request": {"method": str(p.get("method") or "GET"), "url": str(p.get("url") or "")[:300]},
+                            "response": {"status": (p.get("categories") or {}).get(cat, {}).get("last_status")},
+                        }]
+                        source = "ledger"
                         break
-        if not evidence_present:
-            return {"ok": False, "reason": "prerequisite_missing_bound_evidence", "prerequisite_id": pid}
-        return {"ok": True, "reason": "verified_prerequisite", "prerequisite_id": pid}
+        if not bound:
+            # Evidence ids or unbound strings are not bound request/response evidence.
+            out = {
+                "ok": False,
+                "reason": "prerequisite_missing_bound_evidence",
+                "prerequisite_id": pid,
+                "bound_evidence": [],
+                "evidence_source": "",
+            }
+            self._log_activity("prerequisite_check", ok=False, reason=out["reason"], prerequisite_id=pid)
+            return out
+        out = {
+            "ok": True,
+            "reason": "verified_prerequisite",
+            "prerequisite_id": pid,
+            "bound_evidence": bound[:3],
+            "bound_evidence_count": len(bound),
+            "evidence_source": source,
+        }
+        self._log_activity(
+            "prerequisite_check", ok=True, reason=out["reason"], prerequisite_id=pid,
+            evidence_count=len(bound), evidence_source=source,
+        )
+        return out
+
+    @staticmethod
+    def chain_dedup_key(prerequisite: Any, candidate: Any, *, stage: str = "") -> str:
+        if isinstance(prerequisite, Mapping):
+            pid = str(prerequisite.get("finding_id") or prerequisite.get("id") or prerequisite.get("key") or "")
+        else:
+            pid = str(prerequisite or "")
+        if isinstance(candidate, Mapping):
+            target = str(candidate.get("url") or candidate.get("target") or "")
+            cand_stage = str(candidate.get("stage") or candidate.get("chain_stage") or candidate.get("category") or "")
+        else:
+            target = str(candidate or "")
+            cand_stage = ""
+        stage_val = str(stage or cand_stage or "default").strip().lower()
+        target_val = target.strip().rstrip("/")
+        raw = f"{pid}|{target_val}|{stage_val}"
+        return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:24]
+
+    def _build_provenance(
+        self,
+        chain_id: str,
+        prerequisite: Any,
+        prereq_info: Mapping[str, Any],
+        candidate: Any,
+        depth: int,
+        stage: str,
+        dedup_key: str,
+        req_cost: int,
+    ) -> Dict[str, Any]:
+        now = _utcnow_iso()
+        pid = str(prereq_info.get("prerequisite_id") or self._prerequisite_id(prerequisite) or "")
+        cand_url = str(candidate.get("url") or candidate.get("target") or "") if isinstance(candidate, Mapping) else str(candidate or "")
+        root = ""
+        if isinstance(candidate, Mapping):
+            root = str(candidate.get("root_finding") or candidate.get("root_finding_id") or "")
+        if not root and isinstance(prerequisite, Mapping):
+            root = str(prerequisite.get("root_finding") or prerequisite.get("root_finding_id") or "")
+        if not root:
+            root = pid
+        parent_ids: List[str] = []
+        for holder in (candidate, prerequisite):
+            if not isinstance(holder, Mapping):
+                continue
+            for key in ("parent_chain_ids", "parent_chain_id", "chain_ids", "chain_id"):
+                val = holder.get(key)
+                if isinstance(val, (list, tuple)):
+                    for item in val:
+                        if str(item) and str(item) not in parent_ids:
+                            parent_ids.append(str(item)[:80])
+                elif isinstance(val, str) and val and val not in parent_ids:
+                    parent_ids.append(val[:80])
+        if isinstance(candidate, Mapping) and candidate.get("parent_ids"):
+            for item in candidate.get("parent_ids") or []:
+                if str(item) and str(item) not in parent_ids:
+                    parent_ids.append(str(item)[:80])
+        record = {
+            "chain_id": chain_id,
+            "root_finding": root[:160],
+            "prerequisite_id": pid[:160],
+            "parent_chain_ids": parent_ids[:8],
+            "parent_chain_id": parent_ids[0] if parent_ids else "",
+            "depth": int(depth),
+            "target": cand_url[:300],
+            "stage": str(stage or "default")[:80],
+            "transition_evidence": {
+                "prerequisite": list(prereq_info.get("bound_evidence") or [])[:3],
+                "candidate": _compact_transition_evidence(candidate),
+            },
+            "timestamps": {"created_at": now, "scheduled_at": now},
+            "timestamp": now,
+            "dedup_key": dedup_key,
+            "request_cost": int(req_cost),
+            "status": "scheduled",
+        }
+        return record
 
     def check(
         self,
@@ -2379,6 +2845,7 @@ class ChainScheduler:
         if not prereq["ok"]:
             out = {"allowed": False, "reason": prereq["reason"], "prerequisite": prereq, "depth": depth}
             self.decisions.append(self._decision_record(out, prerequisite, candidate))
+            self._log_activity("chain_denied", reason=out["reason"], depth=depth, candidate=str(candidate.get("url") if isinstance(candidate, Mapping) else candidate or "")[:300])
             return out
         try:
             depth_i = int(depth or 1)
@@ -2387,10 +2854,12 @@ class ChainScheduler:
         if depth_i < 1:
             out = {"allowed": False, "reason": "invalid_chain_depth", "depth": depth_i}
             self.decisions.append(self._decision_record(out, prerequisite, candidate))
+            self._log_activity("chain_denied", reason=out["reason"], depth=depth_i)
             return out
         if depth_i > self.max_depth:
             out = {"allowed": False, "reason": "chain_depth_exceeded", "depth": depth_i, "max_depth": self.max_depth}
             self.decisions.append(self._decision_record(out, prerequisite, candidate))
+            self._log_activity("chain_denied", reason=out["reason"], depth=depth_i, max_depth=self.max_depth)
             return out
         cand_url = ""
         if isinstance(candidate, Mapping):
@@ -2401,6 +2870,27 @@ class ChainScheduler:
         if scope and not _url_in_scope(cand_url, scope):
             out = {"allowed": False, "reason": "chain_candidate_out_of_scope", "url": cand_url[:300], "scope": list(scope)}
             self.decisions.append(self._decision_record(out, prerequisite, candidate))
+            self._log_activity("chain_denied", reason=out["reason"], candidate=cand_url[:300])
+            return out
+        stage = ""
+        if isinstance(candidate, Mapping):
+            stage = str(candidate.get("stage") or candidate.get("chain_stage") or candidate.get("category") or "default")[:80]
+        stage = stage or "default"
+        dedup_key = self.chain_dedup_key(prerequisite, candidate, stage=stage)
+        if dedup_key in self._scheduled_keys:
+            out = {
+                "allowed": False,
+                "reason": "chain_duplicate",
+                "depth": depth_i,
+                "dedup_key": dedup_key,
+                "candidate": cand_url[:300],
+                "stage": stage,
+            }
+            self.decisions.append(self._decision_record(out, prerequisite, candidate))
+            self._log_activity(
+                "chain_denied", reason=out["reason"], dedup_key=dedup_key,
+                candidate=cand_url[:300], stage=stage,
+            )
             return out
         req_cost = 1
         if isinstance(candidate, Mapping):
@@ -2413,10 +2903,12 @@ class ChainScheduler:
         if tasks_used + 1 > self.limits["max_tasks"]:
             out = {"allowed": False, "reason": "chain_budget_exhausted", "budget": {"tasks": tasks_used, "max_tasks": self.limits["max_tasks"]}}
             self.decisions.append(self._decision_record(out, prerequisite, candidate))
+            self._log_activity("chain_denied", reason=out["reason"], budget=out["budget"])
             return out
         if req_used + req_cost > self.limits["max_requests"]:
             out = {"allowed": False, "reason": "chain_request_budget_exhausted", "budget": {"requests": req_used, "max_requests": self.limits["max_requests"]}}
             self.decisions.append(self._decision_record(out, prerequisite, candidate))
+            self._log_activity("chain_denied", reason=out["reason"], budget=out["budget"])
             return out
         out = {
             "allowed": True,
@@ -2428,10 +2920,44 @@ class ChainScheduler:
                 "requests": self.limits["max_requests"] - req_used - req_cost,
             },
             "prerequisite_id": prereq.get("prerequisite_id"),
+            "dedup_key": dedup_key,
+            "chain_stage": stage,
         }
         if consume:
             self.used["tasks"] = tasks_used + 1
             self.used["requests"] = req_used + req_cost
+            self._scheduled_keys.add(dedup_key)
+            self._chain_counter += 1
+            requested_chain_id = ""
+            if isinstance(candidate, Mapping):
+                requested_chain_id = str(candidate.get("chain_id") or "")
+            chain_id = requested_chain_id[:80] or f"chain-{self._chain_counter:04d}"
+            record = self._build_provenance(
+                chain_id, prerequisite, prereq, candidate, depth_i, stage, dedup_key, req_cost
+            )
+            record["prerequisite_bound_evidence_count"] = len(prereq.get("bound_evidence") or [])
+            self.provenance.append(record)
+            if len(self.provenance) > self.max_activity_entries:
+                self.provenance = self.provenance[-self.max_activity_entries:]
+            out["chain_id"] = chain_id
+            out["provenance"] = record
+            self._log_activity(
+                "chain_scheduled",
+                chain_id=chain_id,
+                root_finding=record["root_finding"],
+                parent_chain_ids=record["parent_chain_ids"],
+                depth=depth_i,
+                prerequisite_id=record["prerequisite_id"],
+                candidate=cand_url[:300],
+                stage=stage,
+                dedup_key=dedup_key,
+                request_cost=req_cost,
+            )
+        else:
+            self._log_activity(
+                "chain_allowed_check", depth=depth_i, prerequisite_id=prereq.get("prerequisite_id"),
+                candidate=cand_url[:300], stage=stage,
+            )
         self.decisions.append(self._decision_record(out, prerequisite, candidate))
         return out
 
@@ -2446,7 +2972,310 @@ class ChainScheduler:
             "depth": out.get("depth"),
             "candidate": str((candidate.get("url") if isinstance(candidate, Mapping) else candidate) or "")[:300],
             "prerequisite_id": out.get("prerequisite_id") or (prerequisite.get("id") if isinstance(prerequisite, Mapping) else ""),
+            "chain_id": out.get("chain_id"),
+            "stage": out.get("chain_stage"),
+            "dedup_key": out.get("dedup_key"),
         }
+
+    # -- bounded filter-behavior / WAF-polyglot research planning -----------
+    def plan_filter_behavior_probes(
+        self,
+        response: Any = None,
+        *,
+        target_url: str = "",
+        authorized: Any = False,
+        context: Any = None,
+        scope_origins: Optional[Sequence[str]] = None,
+        limit: int = 3,
+    ) -> Dict[str, Any]:
+        """Map WAF-like responses to bounded same-origin benign probes.
+
+        Only plans when an explicit authorized context flag is true. Never
+        performs network sends and never emits destructive payloads.
+        """
+        auth = _authorized_context_flag(authorized, context)
+        if response is None and isinstance(context, Mapping):
+            response = context.get("response") if context.get("response") is not None else context.get("filter_response")
+        trigger = detect_filter_behavior(response)
+        target = str(target_url or "")
+        if not target and isinstance(response, Mapping):
+            target = str(response.get("url") or response.get("target") or "")
+        if not target and isinstance(context, Mapping):
+            target = str(context.get("target_url") or context.get("target") or context.get("url") or "")
+        scope = list(scope_origins) if scope_origins is not None else list(self.scope_origins)
+        if not trigger.get("triggered"):
+            out = {
+                "triggered": False,
+                "allowed": False,
+                "authorized": bool(auth),
+                "reason": "no_filter_behavior",
+                "trigger": trigger,
+                "target": target[:300],
+                "probes": [],
+                "max_probes": 0,
+                "bounded": True,
+                "same_origin_only": True,
+                "non_destructive": True,
+                "network_sends": 0,
+            }
+            self._log_activity("filter_probe_plan", allowed=False, reason=out["reason"], triggered=False)
+            return out
+        if not auth:
+            out = {
+                "triggered": True,
+                "allowed": False,
+                "authorized": False,
+                "reason": "filter_probe_requires_authorization",
+                "trigger": trigger,
+                "target": target[:300],
+                "probes": [],
+                "max_probes": 0,
+                "bounded": True,
+                "same_origin_only": True,
+                "non_destructive": True,
+                "network_sends": 0,
+            }
+            self._log_activity(
+                "filter_probe_plan", allowed=False, reason=out["reason"],
+                triggered=True, status=trigger.get("status"),
+            )
+            return out
+        origin = _origin_of_url(target)
+        if not target or not origin:
+            out = {
+                "triggered": True,
+                "allowed": False,
+                "authorized": True,
+                "reason": "filter_probe_target_missing",
+                "trigger": trigger,
+                "target": target[:300],
+                "probes": [],
+                "max_probes": 0,
+                "bounded": True,
+                "same_origin_only": True,
+                "non_destructive": True,
+                "network_sends": 0,
+            }
+            self._log_activity("filter_probe_plan", allowed=False, reason=out["reason"], triggered=True)
+            return out
+        if scope and not _url_in_scope(target, scope):
+            out = {
+                "triggered": True,
+                "allowed": False,
+                "authorized": True,
+                "reason": "filter_probe_out_of_scope",
+                "trigger": trigger,
+                "target": target[:300],
+                "scope": scope[:10],
+                "probes": [],
+                "max_probes": 0,
+                "bounded": True,
+                "same_origin_only": True,
+                "non_destructive": True,
+                "network_sends": 0,
+            }
+            self._log_activity("filter_probe_plan", allowed=False, reason=out["reason"], triggered=True, target=target[:300])
+            return out
+        try:
+            cap = max(1, min(int(limit or 3), 4))
+        except Exception:
+            cap = 3
+        probe_specs = [
+            ("quote_differential", "'", "single quote differential probe", "status/length/encoding delta vs baseline"),
+            ("angle_differential", "<zipia>", "angle bracket non-executing marker", "encoding/strip/block delta vs baseline"),
+            ("ssti_math_canary", "{{7*7}}", "safe template math canary", "49 evaluation or filter block delta"),
+            ("encoded_quote_differential", "%27", "encoded quote differential probe", "decoding/filter differential vs baseline"),
+        ]
+        probes: List[Dict[str, Any]] = []
+        for idx, (name, payload, technique, expected) in enumerate(probe_specs[:cap]):
+            probes.append(
+                {
+                    "probe_id": f"filter-probe-{idx + 1}",
+                    "name": name,
+                    "target": target[:300],
+                    "origin": origin,
+                    "method": "GET",
+                    "payload": payload,
+                    "technique": technique,
+                    "expected_behavior": expected,
+                    "trigger_status": trigger.get("status"),
+                    "authorized": True,
+                    "same_origin": True,
+                    "non_destructive": True,
+                    "destructive": False,
+                    "network_sends": 0,
+                }
+            )
+        out = {
+            "triggered": True,
+            "allowed": True,
+            "authorized": True,
+            "reason": "authorized_bounded_filter_probe_plan",
+            "trigger": trigger,
+            "target": target[:300],
+            "origin": origin,
+            "probes": probes,
+            "max_probes": len(probes),
+            "bounded": True,
+            "same_origin_only": True,
+            "non_destructive": True,
+            "destructive": False,
+            "network_sends": 0,
+            "generated_at": _utcnow_iso(),
+        }
+        self._log_activity(
+            "filter_probe_plan", allowed=True, reason=out["reason"], trigger_status=trigger.get("status"),
+            probe_count=len(probes), target=target[:300], origin=origin,
+        )
+        return out
+
+    # Alias for discoverability.
+    filter_behavior_probes = plan_filter_behavior_probes
+
+    def plan_waf_polyglot_research(
+        self,
+        *,
+        target: str = "",
+        target_url: str = "",
+        response: Any = None,
+        authorized: Any = False,
+        context: Any = None,
+        scope_origins: Optional[Sequence[str]] = None,
+        limit: int = 4,
+    ) -> Dict[str, Any]:
+        """Return bounded WAF/polyglot research metadata; never sends traffic."""
+        auth = _authorized_context_flag(authorized, context)
+        target_val = str(target_url or target or "")
+        if not target_val and isinstance(response, Mapping):
+            target_val = str(response.get("url") or response.get("target") or "")
+        if not target_val and isinstance(context, Mapping):
+            target_val = str(context.get("target_url") or context.get("target") or context.get("url") or "")
+        if response is None and isinstance(context, Mapping):
+            response = context.get("response") if context.get("response") is not None else context.get("filter_response")
+        trigger = detect_filter_behavior(response)
+        scope = list(scope_origins) if scope_origins is not None else list(self.scope_origins)
+        try:
+            cap = max(1, min(int(limit or 4), 6))
+        except Exception:
+            cap = 4
+        if not auth:
+            out = {
+                "allowed": False,
+                "authorized": False,
+                "reason": "research_requires_authorization",
+                "target": target_val[:300],
+                "trigger": trigger,
+                "bounded": True,
+                "max_probes": 0,
+                "network_sends": 0,
+                "destructive": False,
+                "same_origin_only": True,
+                "filter_behavior_probes": [],
+                "polyglot_research": [],
+                "research_questions": [],
+                "generated_at": _utcnow_iso(),
+            }
+            self._log_activity("waf_polyglot_research_plan", allowed=False, reason=out["reason"])
+            return out
+        origin = _origin_of_url(target_val)
+        if not target_val or not origin or (scope and not _url_in_scope(target_val, scope)):
+            out = {
+                "allowed": False,
+                "authorized": True,
+                "reason": "research_out_of_scope" if scope and not _url_in_scope(target_val, scope) else "research_target_missing",
+                "target": target_val[:300],
+                "trigger": trigger,
+                "bounded": True,
+                "max_probes": 0,
+                "network_sends": 0,
+                "destructive": False,
+                "same_origin_only": True,
+                "filter_behavior_probes": [],
+                "polyglot_research": [],
+                "research_questions": [],
+                "generated_at": _utcnow_iso(),
+            }
+            self._log_activity("waf_polyglot_research_plan", allowed=False, reason=out["reason"], target=target_val[:300])
+            return out
+        probe_plan = self.plan_filter_behavior_probes(
+            response,
+            target_url=target_val,
+            authorized=True,
+            scope_origins=scope,
+            limit=min(cap, 3),
+        )
+        poly_specs = [
+            {
+                "research_id": "poly-1",
+                "name": "ssti_math_canary",
+                "payload": "{{7*7}}",
+                "families": ["ssti"],
+                "purpose": "safe template math evaluation canary",
+                "expected": "49 evaluation or filter block differential",
+                "non_destructive": True,
+            },
+            {
+                "research_id": "poly-2",
+                "name": "context_breakout_benign",
+                "payload": "'\"<zipia>",
+                "families": ["sqli", "xss"],
+                "purpose": "benign quote/angle context transformation check",
+                "expected": "encoding/strip/block differential only",
+                "non_destructive": True,
+            },
+            {
+                "research_id": "poly-3",
+                "name": "encoded_math_canary",
+                "payload": "%7B%7B7*7%7D%7D",
+                "families": ["ssti"],
+                "purpose": "encoded canary filter/decoding differential",
+                "expected": "decoded evaluation or block differential",
+                "non_destructive": True,
+            },
+        ]
+        poly = []
+        for spec in poly_specs[: max(1, min(cap, 4))]:
+            item = dict(spec)
+            item.update(
+                {
+                    "target": target_val[:300],
+                    "origin": origin,
+                    "authorized": True,
+                    "same_origin": True,
+                    "network_sends": 0,
+                    "destructive": False,
+                }
+            )
+            poly.append(item)
+        out = {
+            "allowed": True,
+            "authorized": True,
+            "reason": "authorized_bounded_research_plan",
+            "target": target_val[:300],
+            "origin": origin,
+            "trigger": trigger,
+            "bounded": True,
+            "max_probes": len(probe_plan.get("probes") or []),
+            "network_sends": 0,
+            "destructive": False,
+            "same_origin_only": True,
+            "filter_behavior_probes": list(probe_plan.get("probes") or []),
+            "polyglot_research": poly,
+            "research_questions": [
+                "Which benign characters are transformed vs rejected for the same-origin target?",
+                "Does a safe math canary evaluate or get blocked/encoded?",
+                "Is filter behavior stable across bounded encoded variants (no destructive payloads)?",
+            ][: max(1, min(cap, 3))],
+            "generated_at": _utcnow_iso(),
+        }
+        self._log_activity(
+            "waf_polyglot_research_plan", allowed=True, reason=out["reason"],
+            trigger_status=trigger.get("status"), probe_count=len(out["filter_behavior_probes"]),
+            polyglot_count=len(poly), target=target_val[:300], network_sends=0,
+        )
+        return out
+
+    waf_polyglot_research_plan = plan_waf_polyglot_research
 
 
 class AdaptiveExplorationScheduler:
@@ -2467,6 +3296,40 @@ class AdaptiveExplorationScheduler:
         self.chain_scheduler = ChainScheduler(
             self.scope_origins, max_depth=max_chain_depth, resource_budget=resource_budget
         )
+        rb = dict(resource_budget or {})
+        self.max_activity_entries = max(1, int(rb.get("max_activity_entries", 500) or 500))
+        self.activity_log: List[Dict[str, Any]] = []
+        self.last_phase: Optional[Dict[str, Any]] = None
+        self.last_plan: Optional[Dict[str, Any]] = None
+
+    def _log_activity(self, event: str, **fields: Any) -> Dict[str, Any]:
+        entry: Dict[str, Any] = {"at": _utcnow_iso(), "event": str(event)[:60]}
+        for key, val in fields.items():
+            if isinstance(val, (dict, list, tuple)):
+                try:
+                    entry[key] = json.loads(json.dumps(val, ensure_ascii=False, default=str))
+                except Exception:
+                    entry[key] = str(val)[:200]
+            elif isinstance(val, str):
+                entry[key] = val[:300]
+            else:
+                entry[key] = val
+        self.activity_log.append(entry)
+        if len(self.activity_log) > self.max_activity_entries:
+            self.activity_log = self.activity_log[-self.max_activity_entries:]
+        return entry
+
+    def activity(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        entries = self.activity_log
+        if limit is not None:
+            try:
+                entries = self.activity_log[-max(0, int(limit)):]
+            except Exception:
+                entries = self.activity_log
+        return [dict(e) for e in entries]
+
+    def activity_log_entries(self) -> List[Dict[str, Any]]:
+        return self.activity()
 
     def phase_for(
         self,
@@ -2480,7 +3343,7 @@ class AdaptiveExplorationScheduler:
         pending_gaps = self.ledger.gaps() if self.ledger is not None else None
         if coverage is None and self.ledger is not None:
             coverage = self.ledger.summary().get("coverage_pct")
-        return select_exploration_phase(
+        phase_state = select_exploration_phase(
             iteration,
             total,
             progress=progress,
@@ -2488,6 +3351,105 @@ class AdaptiveExplorationScheduler:
             evidence=evidence,
             pending_gaps=pending_gaps,
         )
+        self.last_phase = phase_state
+        self._log_activity(
+            "phase_selected",
+            phase=phase_state.get("phase"),
+            progress=phase_state.get("progress"),
+            novelty_allocation=(phase_state.get("allocations") or {}).get("novelty"),
+            evidence_count=phase_state.get("evidence_count"),
+            pending_gaps=phase_state.get("pending_gaps"),
+        )
+        return phase_state
+
+    def novelty_allocation(self, phase_state: Optional[Mapping[str, Any]] = None) -> float:
+        state = phase_state if isinstance(phase_state, Mapping) else (self.last_phase or {})
+        allocations = state.get("allocations") if isinstance(state, Mapping) else {}
+        if isinstance(allocations, Mapping) and allocations.get("novelty") is not None:
+            try:
+                return float(allocations.get("novelty"))
+            except Exception:
+                return 0.0
+        if isinstance(state, Mapping) and state.get("novelty_allocation") is not None:
+            try:
+                return float(state.get("novelty_allocation"))
+            except Exception:
+                return 0.0
+        return 0.0
+
+    def gap_tasks(self, *, limit: int = 8, phase: Optional[str] = None) -> List[Dict[str, Any]]:
+        if self.ledger is None:
+            return []
+        phase_name = phase or str((self.last_phase or {}).get("phase") or "middle")
+        generated = self.ledger.generate_gap_tasks(limit=limit, phase=phase_name)
+        if generated:
+            return generated
+        # Duplicate-task prevention means already-issued gaps are not re-emitted
+        # by generate_gap_tasks; the scheduler view returns the open queue.
+        try:
+            open_tasks = self.ledger.open_gap_tasks(limit=limit, phase=phase_name)
+            if open_tasks:
+                return open_tasks
+            return self.ledger.open_gap_tasks(limit=limit)
+        except Exception:
+            return []
+
+    def plan_filter_investigation(
+        self,
+        response: Any = None,
+        *,
+        target_url: str = "",
+        authorized: Any = False,
+        context: Any = None,
+        limit: int = 4,
+    ) -> Dict[str, Any]:
+        """Plan bounded filter-behavior investigation tasks for this target."""
+        target = target_url or self.target_url
+        research = self.chain_scheduler.plan_waf_polyglot_research(
+            target_url=target,
+            response=response,
+            authorized=authorized,
+            context=context,
+            scope_origins=self.scope_origins,
+            limit=limit,
+        )
+        tasks: List[Dict[str, Any]] = []
+        for probe in research.get("filter_behavior_probes") or []:
+            tasks.append(
+                {
+                    "summary": f"Filter behavior probe [{probe.get('name')}] on {probe.get('target')}"[:240],
+                    "direction": "probe",
+                    "target": probe.get("target"),
+                    "method": probe.get("method") or "GET",
+                    "param": "",
+                    "location": "query",
+                    "category": "filter_behavior",
+                    "focus": "identify benign filter transformation without destructive payloads",
+                    "priority": 6,
+                    "dedupe_key": f"filter_behavior:{probe.get('probe_id')}:{probe.get('target')}",
+                    "source": "filter_behavior",
+                    "gap_type": "filter_behavior_probe",
+                    "target_spec": {
+                        "url": probe.get("target"),
+                        "method": probe.get("method") or "GET",
+                        "payload": probe.get("payload"),
+                        "category": "filter_behavior",
+                        "authorized": bool(research.get("authorized")),
+                        "non_destructive": True,
+                        "same_origin": True,
+                    },
+                    "policy_source": "filter_behavior_research",
+                }
+            )
+        research["tasks"] = tasks
+        self._log_activity(
+            "filter_investigation_planned",
+            allowed=bool(research.get("allowed")),
+            reason=research.get("reason"),
+            task_count=len(tasks),
+            target=str(target or "")[:300],
+        )
+        return research
 
     def plan(
         self,
@@ -2497,15 +3459,51 @@ class AdaptiveExplorationScheduler:
         progress: Optional[float] = None,
         evidence: Any = None,
         limit: int = 8,
+        response: Optional[Mapping[str, Any]] = None,
+        filter_response: Optional[Mapping[str, Any]] = None,
+        authorized: Any = False,
+        context: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         phase_state = self.phase_for(iteration, total, progress=progress, evidence=evidence)
         tasks: List[Dict[str, Any]] = []
         if self.ledger is not None:
             tasks = self.ledger.generate_gap_tasks(limit=limit, phase=phase_state["phase"])
-        return {"phase": phase_state, "tasks": tasks, "chain_scheduler": self.chain_scheduler}
+        trigger_response = filter_response if filter_response is not None else response
+        if trigger_response is not None:
+            investigation = self.plan_filter_investigation(
+                trigger_response,
+                target_url=self.target_url,
+                authorized=authorized,
+                context=context,
+                limit=limit,
+            )
+            filter_tasks = list(investigation.get("tasks") or [])
+            if filter_tasks:
+                if phase_state["phase"] == "middle":
+                    tasks = filter_tasks[: max(1, limit // 2)] + tasks
+                else:
+                    tasks = tasks + filter_tasks[: max(1, limit // 2)]
+                tasks = tasks[: max(1, int(limit or 8))]
+        plan_out = {
+            "phase": phase_state,
+            "tasks": tasks,
+            "chain_scheduler": self.chain_scheduler,
+            "novelty_allocation": (phase_state.get("allocations") or {}).get("novelty"),
+            "gap_tasks": tasks,
+            "activity_log": self.activity(limit=50),
+        }
+        self.last_plan = plan_out
+        self._log_activity(
+            "plan_generated",
+            phase=phase_state.get("phase"),
+            task_count=len(tasks),
+            novelty_allocation=plan_out["novelty_allocation"],
+        )
+        plan_out["activity_log"] = self.activity(limit=50)
+        return plan_out
 
     def can_chain(self, prerequisite: Any, candidate: Any, *, depth: int = 1, consume: bool = False, ledger: Optional[CoverageLedger] = None) -> Dict[str, Any]:
-        return self.chain_scheduler.check(
+        out = self.chain_scheduler.check(
             prerequisite,
             candidate,
             depth=depth,
@@ -2513,6 +3511,14 @@ class AdaptiveExplorationScheduler:
             ledger=ledger or self.ledger,
             consume=consume,
         )
+        self._log_activity(
+            "chain_decision",
+            allowed=bool(out.get("allowed")),
+            reason=out.get("reason"),
+            depth=depth,
+            chain_id=out.get("chain_id"),
+        )
+        return out
 
 
 def build_state_graph(
@@ -4125,7 +5131,7 @@ def build_graph_html(
 
 
 
-def start_graph_server(
+def _legacy_start_graph_server(
     output_dir: str,
     host: str = "0.0.0.0",
     port: int = 0,
@@ -4450,3 +5456,17 @@ def start_graph_server(
         "activity": activity,
         "state": state,
     }
+
+
+# v7 full-stack workspace UI/backend (new module zipia_web.py is canonical).
+# Rebind the public names after the legacy embedded implementation so all
+# existing imports/call sites automatically use the new live workspace.
+from zipia_web import (  # noqa: E402
+    build_graph_html as _zipia_web_build_graph_html,
+    graph_ui_payload as _zipia_web_graph_ui_payload,
+    start_graph_server as _zipia_web_start_graph_server,
+)
+
+build_graph_html = _zipia_web_build_graph_html
+graph_ui_payload = _zipia_web_graph_ui_payload
+start_graph_server = _zipia_web_start_graph_server

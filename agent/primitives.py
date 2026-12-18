@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+from urllib.parse import unquote
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -491,6 +492,28 @@ def primitive_tests_from_discovery(
     return headers_out
 
 
+VOLATILE_RESPONSE_HEADERS = {
+    "date",
+    "content-length",
+    "etag",
+    "last-modified",
+    "vary",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "age",
+    "expires",
+    "cache-control",
+    "x-request-id",
+    "x-trace-id",
+    "x-correlation-id",
+    "server-timing",
+    "alt-svc",
+    "nel",
+    "report-to",
+}
+
+
 def evaluate_primitive_response(
     baseline: Optional[Dict[str, Any]],
     response: Optional[Dict[str, Any]],
@@ -508,17 +531,48 @@ def evaluate_primitive_response(
     if primitive == "header":
         low_h = {str(k).lower(): str(v) for k, v in headers.items()}
         base_h = {str(k).lower(): str(v) for k, v in (baseline_headers or {}).items()}
-        changed = [k for k in set(low_h) | set(base_h) if low_h.get(k) != base_h.get(k)]
-        if changed:
-            extra_signals.append("header_injection_response_change")
-        for k, v in low_h.items():
-            if payload and len(payload) >= 4 and payload in v:
-                extra_signals.append(f"header_canary_reflected:{k}")
-        if "header_injection_response_change" in extra_signals or any(s.startswith("header_canary_reflected:") for s in extra_signals):
+        changed = [
+            k
+            for k in set(low_h) | set(base_h)
+            if k not in VOLATILE_RESPONSE_HEADERS and low_h.get(k) != base_h.get(k)
+        ]
+        reflected_headers = [
+            k for k, v in low_h.items() if payload and len(payload) >= 4 and payload in str(v)
+        ]
+        body_text = str(resp.get("body") or "")
+        body_reflected = bool(
+            payload and len(payload) >= 4 and (payload in body_text or unquote(payload) in body_text)
+        )
+        predicates = {
+            str(p.get("name")): bool(p.get("passed"))
+            for p in (judgment.get("predicates") or [])
+            if isinstance(p, dict)
+        }
+        behavior_changed = bool(
+            predicates.get("status_changed")
+            or predicates.get("body_changed")
+            or predicates.get("shape_changed")
+            or predicates.get("new_error_signature")
+            or predicates.get("new_error_header")
+        )
+        for k in reflected_headers:
+            extra_signals.append(f"header_canary_reflected:{k}")
+        if body_reflected and not reflected_headers:
+            extra_signals.append("header_injection_body_reflection")
+        if reflected_headers or body_reflected:
             if judgment.get("evidence_level") != "strong":
                 judgment["evidence_level"] = "strong"
                 judgment["decision"] = "escalate_targeted"
-                judgment["rationale"] = "request header canary changed/reflected in response headers"
+                judgment["rationale"] = "request header canary reflected in the response"
+        elif changed and behavior_changed:
+            # Non-volatile header change plus a real status/body delta is a
+            # conditional observation, never a standalone strong/verified hit.
+            extra_signals.append("header_injection_behavior_change")
+            if judgment.get("evidence_level") in (None, "none", "inert"):
+                judgment["evidence_level"] = "weak"
+                judgment["decision"] = "conditional_variant"
+                judgment["rationale"] = "request header changed response headers together with a body/status delta"
+        # Header diff alone (especially volatile headers) never creates a signal.
     elif primitive == "cookie_jwt":
         status = int(resp.get("status") or 0)
         base_status = int((baseline or {}).get("status") or 0)

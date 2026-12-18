@@ -26,6 +26,11 @@ FILES = [
     "zipia_wordlists.py",
     "zipia_mapping.py",
     "zipia_discovery.py",
+    "zipia_web.py",
+    "zipia_coverage.py",
+    "zipia_evidence.py",
+    "zipia_state.py",
+    "zipia_frontier.py",
     "zipia_input.py",
     "zipia_egress.py",
 ]

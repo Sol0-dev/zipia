@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -35,7 +36,7 @@ from .findings import (
     evidence_request_ok,
     evidence_response_ok,
 )
-from .graph import AssetGraph, ExplorationGraph, TraceStore, atomic_write_json, utcnow
+from .graph import AssetGraph, ExplorationGraph, TraceStore, atomic_write_json, cleanup_stale_temp_files, utcnow
 from .planner import Planner
 from .retester import Retester
 from .vault import KnowledgeVault
@@ -353,12 +354,18 @@ class TaskRunner:
         self.task_id = config.task_id or f"{stamp}-{uuid.uuid4().hex[:8]}"
         self.task_dir = os.path.abspath(config.work_dir or os.path.join(os.getcwd(), "runs", f"task_{self.task_id}"))
         os.makedirs(self.task_dir, mode=0o700, exist_ok=True)
+        os.makedirs(os.path.join(self.task_dir, "state"), exist_ok=True)
         os.makedirs(os.path.join(self.task_dir, "agent"), exist_ok=True)
         os.makedirs(os.path.join(self.task_dir, "findings"), exist_ok=True)
         os.makedirs(os.path.join(self.task_dir, "traces"), exist_ok=True)
         self.company = config.company or "default"
         self.company_dir = os.path.abspath(config.company_dir) if config.company_dir else os.path.join(self.task_dir, "company")
         os.makedirs(self.company_dir, mode=0o700, exist_ok=True)
+        try:
+            cleanup_stale_temp_files(self.task_dir)
+            cleanup_stale_temp_files(self.company_dir)
+        except Exception:
+            pass
         self.vault = KnowledgeVault(
             os.path.join(self.company_dir, "vault.json"),
             company=self.company,
@@ -441,6 +448,120 @@ class TaskRunner:
         except Exception:
             pass
         self._activate_seed_scope()
+
+    def _root_task_key(self) -> str:
+        tid = str(getattr(self.config, "task_id", "") or "")
+        if not tid:
+            tid = os.path.basename(os.path.abspath(self.task_dir))
+        return f"task:{tid}"
+
+    def _mark_root_interrupted(self) -> None:
+        try:
+            graph = self.exploration_graph
+            if graph.status == "running":
+                graph.set_status("interrupted", reason="interrupted_by_operator", source="orchestrator")
+        except Exception:
+            pass
+        store = getattr(self.executor, "state_store", None)
+        if store is not None:
+            try:
+                key = self._root_task_key()
+                existing = store.get_task(key) if hasattr(store, "get_task") else None
+                if isinstance(existing, dict) and str(existing.get("status") or "").lower() == "interrupted":
+                    return
+                store.record_interrupted_task(
+                    key,
+                    reason="interrupted_by_operator",
+                    details={"source": "orchestrator"},
+                )
+            except Exception:
+                try:
+                    store.complete_task(
+                        self._root_task_key(),
+                        status="interrupted",
+                        result={"status": "interrupted"},
+                    )
+                except Exception:
+                    pass
+
+    def _reconcile_terminal_state(self) -> None:
+        """Reconcile running intent nodes/todos/task_state with terminal graph."""
+        graph = self.exploration_graph
+        if graph.status == "running":
+            return
+        store = getattr(self.executor, "state_store", None)
+        if store is not None:
+            try:
+                ts = store.task_state() if hasattr(store, "task_state") else {}
+                tasks = ts.get("tasks") if isinstance(ts, dict) else {}
+                if isinstance(tasks, dict):
+                    for node in list(graph.nodes.values()):
+                        if not isinstance(node, dict) or node.get("kind") != "intent":
+                            continue
+                        nid = str(node.get("id") or "")
+                        if not nid:
+                            continue
+                        tid = nid if nid.startswith("intent:") else f"intent:{nid}"
+                        tentry = tasks.get(tid)
+                        if not isinstance(tentry, dict):
+                            continue
+                        tst = str(tentry.get("status") or "").lower()
+                        if tst in ("in_progress", "running"):
+                            nst = str(node.get("status") or "").lower()
+                            if nst in ("completed", "failed", "cancelled"):
+                                new_status = nst
+                            elif graph.status in ("interrupted", "failed"):
+                                new_status = "cancelled"
+                            else:
+                                new_status = "failed"
+                            try:
+                                store.complete_task(tid, status=new_status, result={"status": new_status, "reconciled": True})
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+        changed = False
+        try:
+            todos = graph.todos
+            if isinstance(todos, list):
+                for todo in todos:
+                    if isinstance(todo, dict) and str(todo.get("status") or "").lower() in ("in_progress", "doing", "active", "running"):
+                        if graph.status in ("interrupted", "failed", "cancelled"):
+                            todo["status"] = "cancelled"
+                        else:
+                            todo["status"] = "completed"
+                        todo["reconciled_at"] = utcnow()
+                        changed = True
+        except Exception:
+            pass
+        if changed:
+            try:
+                graph.save()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _ignore_signals_for_finalization() -> Dict[int, Any]:
+        prev: Dict[int, Any] = {}
+        if threading.current_thread() is not threading.main_thread():
+            return prev
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                prev[sig] = signal.getsignal(sig)
+                signal.signal(sig, signal.SIG_IGN)
+            except Exception:
+                pass
+        return prev
+
+    @staticmethod
+    def _restore_signals(prev: Dict[int, Any]) -> None:
+        if not prev or threading.current_thread() is not threading.main_thread():
+            return
+        for sig, handler in prev.items():
+            try:
+                signal.signal(sig, handler)
+            except Exception:
+                pass
 
     def _sync_finding_nodes(self) -> int:
         """Mirror finding-store verification/POE/retest state onto graph nodes."""
@@ -886,11 +1007,12 @@ class TaskRunner:
                 if graph.status == "running":
                     graph.wait_for_change(graph.revision, timeout=0.02)
         except KeyboardInterrupt:
-            # Operator pressed Ctrl+C: stop gracefully and still write the report.
+            # Operator pressed Ctrl+C/SIGTERM: stop gracefully and still write the report.
             self._operator_interrupt = True
             self._stop.set()
             if graph.status == "running":
                 graph.set_status("interrupted", reason="interrupted_by_operator", source="orchestrator")
+            self._mark_root_interrupted()
         finally:
             graceful_done = graph.status == "done" and not self._operator_interrupt
             if not graceful_done:
@@ -939,6 +1061,11 @@ class TaskRunner:
             # leave queued intents behind in the final snapshot.
             if graph.status != "running" and graph.queued_count() > 0:
                 graph.cancel_queued(graph.closed_reason or graph.status, source="orchestrator")
+            if graph.status == "interrupted":
+                self._mark_root_interrupted()
+        # Shield finalization from a second interrupt signal until reports are written.
+        _prev_signals = self._ignore_signals_for_finalization()
+        self._reconcile_terminal_state()
 
         # Retester agent re-runs verified findings later.
         retest_summary: Optional[Dict[str, Any]] = None
@@ -1319,6 +1446,8 @@ class TaskRunner:
             atomic_write_json(os.path.join(self.task_dir, "agent", "summary.json"), summary, mode=0o600)
         except Exception:
             pass
+        self._reconcile_terminal_state()
+        self._restore_signals(_prev_signals)
         return summary
 
     def _mapping_metrics(
